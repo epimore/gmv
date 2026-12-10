@@ -1,74 +1,145 @@
+# AVAI 独立服务配置；从 gmv 仓库根目录启动：./target/debug/avai start -c avai/config.yml
+# 相对文件/目录路径按进程实际工作目录解析，不以本 YAML 所在目录为基准；后台启动应使用明确工作目录或绝对路径。
+# Guard endpoint 是业务控制面；management_socket 是同机 Agent 管理入口；模型/反馈策略默认不放行托管模型或采样。
+# 本文件只列现有启用项，省略项按源码默认值处理；不要将部署建议误作启动时已完成能力校验。
+# 公共日志配置；level 为全局过滤，specify 可按 crate 覆盖。路径相对进程工作目录。
 log:
+  # 全局日志等级；常用 error / warn / info / debug / trace。
   level: warn
+  # 是否输出到控制台：true / false。
   stdout: true
+  # 本服务日志前缀，与 Guard/Agent 日志区分。
   prefix: avai
+  # 日志目录，运行用户需要写权限；不是模型或反馈目录。
   store_path: ./logs
+  # 按 crate 设置日志等级；下方 avai=info 覆盖全局 warn。
   specify:
     - crate_name: avai
       level: info
 
+# 业务控制面：AVAI 向 Guard 注册、上报状态/事件；与本机 Agent 管理 socket 不同。
 guard:
+  # Guard 可达的 gRPC HTTP(S) 地址，对应 guard/server/config.yml 的 guard.grpc.bind_addr；跨机不能填对方的 127.0.0.1。
   endpoint: http://127.0.0.1:18080
 
+# 节点身份、业务 RPC、上传数据面和任务执行配置；AVAI 是独立服务，不绑定 Stream 生命周期。
 server:
+  # 非空安装域 ID；与管理本机的 Agent installation_id 保持一致，不等同于 host_id；Agent 安装清单只声明本机组件。
   installation_id: local-installation
+  # 非空本机组件 ID；须与 Agent manifest 对应 component_id 一致，不是 Guard 注册 node_id。
   management_component_id: avai
+  # 本机组件/模型管理 gRPC over Unix socket 的绝对规范路径，不含 . 或 ..；对应 Agent manifest 的 management_socket。
+  # 父目录需预先具备运行用户写权限；socket 权限为 0600，Agent 需有访问权限。当前管理实现仅支持 Unix，不能直接替换成 TCP URL 或 Windows Pipe。
   management_socket: /run/gmv/avai-management.sock
+  # 非空主机 ID；与同机 Agent host_id 一致，多台 Host 的 ID 应各自稳定且不同。
   host_id: local-host
+  # AVAI 注册节点 ID，非空；Guard 启用节点检查时，须在 guard.registry.allowed_nodes 中以 kind=AVAI 声明。
   node_id: avai-node-1
+  # 上报给 Guard 的业务 gRPC 可达主机；不是 bind 地址，当前业务 RPC 实际绑定 0.0.0.0:grpc_port。跨机应使用可达 IP/主机名。
   host: 127.0.0.1
+  # 业务 AvaiControl gRPC 端口，1..65535；与 management_socket 上的本机管理 RPC 分开。
   grpc_port: 19080
+  # 图片直传 HTTP 实际监听 IP:端口；0.0.0.0 仅用于监听，不能作为客户端访问地址。
   upload_listen_addr: 0.0.0.0:19083
+  # 返回给上传方的 HTTP(S) 基址，须能到达 upload_listen_addr 或其代理；禁止携带账号、query、fragment。跨机需改为上传方可达地址。
   upload_public_url: http://127.0.0.1:19083
+  # 向 Guard 声明并接受任务的 capability 列表；image.metadata.inspect 是内置图片元信息能力，不执行 ONNX 推理。托管模型 capability 还需安装并激活对应模型。
   capabilities:
     - image.metadata.inspect
+  # AVAI 自有任务/上传 SQLite 数据库文件；运行用户可写，不与 Guard/GMVC 数据库混用。
   task_database_path: ./data/avai.db
+  # 上传图片及任务输入对象根目录，运行用户可写；不得与 feedback.spool_root 相互包含。
   object_root: ./data/objects
+  # 任务队列容量，正整数；容量限制不代表任务已执行成功。
   task_queue_size: 128
+  # 并发任务 worker 数，正整数，且不得小于 model.native_worker_count。
   task_worker_count: 2
+  # 是否允许普通 ImageUrl 解析到内网/回环等非公网地址；false 拒绝这些目标。仅接受无凭据的 HTTP(S) 图片 URL。
   allow_private_image_urls: false
+  # 受控资源 grant 的 HTTP(S) 图片入口主机白名单，仅填主机名/IP，不含 scheme 或端口；空列表拒绝该 HTTP 回退，不影响合法本地 UDS/Pipe grant。
   allowed_internal_hosts: []
 
+# AVAI 采样与本机证据 spool；上传 GMVC 由同机 Agent 完成，还需配置 Agent feedback 和 GMVC 的接收策略。
 feedback:
+  # 采样总开关 true / false；开启后仍需 capability 命中且 sample_permyriad>0 才会采样。
   enabled: false
+  # 反馈证据目录，非空且不能包含 ..；不能是符号链接目录，不能与 server.object_root 或 model.root 相互包含。
   spool_root: ./data/feedback-spool
+  # 允许采样的 capability 精确白名单，须与实际任务能力对应；空列表表示不采样任何能力。
   capabilities: []
+  # 稳定哈希采样率，整数 0..10000；0 不采样，10000 为命中白名单的任务全采样。
   sample_permyriad: 0
+  # 待处理反馈条目数上限，正整数；与字节上限共同约束本机 spool。
   max_pending_items: 1024
+  # 反馈证据总字节数预算，正整数；不是单次网络上传大小。
   max_total_bytes: 536870912
+  # 反馈条目有效期，毫秒，必须大于 0。
   ttl_ms: 86400000
+  # 本机反馈 RPC 每块证据字节数，1..1048576；Agent 分块读取后上传 Center。
   evidence_chunk_bytes: 65536
+  # 本机反馈 ACK 去重回执容量，正整数。
   ack_receipt_capacity: 4096
+  # 反馈 ACK 回执保留时间，毫秒，必须大于 0；与下方模型 operation 回执不同。
   ack_receipt_retention_ms: 86400000
 
+# 独立模型生命周期：导入、验包、加载、切换、卸载及恢复；不要求重新安装 AVAI 软件包。
 model:
+  # 非空模型 SQLite 数据库路径；与 server.task_database_path 分开保存模型权威事实。
   database_path: ./data/avai-model.db
+  # 非空模型包/安装状态根目录，运行用户可写；不能与 feedback.spool_root 相互包含。
   root: ./data/models
+  # 非空受信模型交接根目录，对应 Agent model_delivery.import_roots 中本 AVAI component_id 的目录；通过管理 RPC 从该边界导入。
   trusted_import_root: ./data/model-import
+  # 非空目标架构字符串，例如 x86_64 / aarch64；须与模型包 variant、GMVC 发布/部署 selector 和本机架构配套。
   architecture: x86_64
+  # 允许的 runtime ID；当前原生推理实现为 onnx-cpu，启用时还需 release 相邻 ORT 原生库。空列表不初始化 ONNX runtime，并非允许所有运行时。
   allowed_runtime_ids: []
+  # 模型变体非空 accelerator 的允许列表，例如 cpu；需与模型包及 GMVC selector 精确一致。
   allowed_accelerators:
     - cpu
+  # 允许的结果 schema 列表，元素为 {name: schema名称, version: 正整数}；匹配模型 manifest，空列表拒绝托管模型 schema。
   allowed_result_schemas: []
+  # 允许的 SPDX 许可证标识精确列表，例如 Apache-2.0；空列表不批准任何托管模型许可证。
   approved_spdx: []
+  # 本机具备授权材料的 license_ref 精确列表；模型声明非空 license_ref 时必须命中，空列表仅允许模型不声明该引用。
   available_license_refs: []
+  # 模型签名 key_id 到标准 Base64 编码 Ed25519 公钥的映射；与 GMVC model_release 和 Agent trusted_model_signing_keys 配套。空映射不信任任何模型签名；不填写私钥。
   trusted_signing_keys: {}
+  # 单个 manifest.yaml 最大字节数，必须大于 0。
   max_manifest_bytes: 262144
+  # manifest.files 声明文件数上限，必须大于 0。
   max_file_count: 256
+  # manifest 与其声明文件累计字节数上限，必须大于 0；不同于 tar 压缩/传输对象大小。
   max_package_bytes: 4294967296
+  # 模型声明内存及已加载模型累计内存预算，单位 MB，必须大于 0；不是 OS 实测占用值。
   max_memory_mb: 16384
+  # 模型声明显存及已加载模型累计显存预算，单位 MB；允许为 0，此时不能接受声明正显存需求的模型。
   max_vram_mb: 16384
+  # 同时加载模型数上限，正整数；包含为切换/回滚保留的已加载模型。
   max_loaded_models: 8
+  # ONNX 原生 executor worker 数，1..64，且不大于 server.task_worker_count。
   native_worker_count: 1
+  # 原生 executor 的有界排队容量，正整数。
   native_queue_capacity: 8
+  # ORT 单个算子内部线程数，正整数；与 native_worker_count 分别限制不同层级并发。
   ort_intra_threads: 1
+  # ORT 算子间线程数，正整数。
   ort_inter_threads: 1
+  # 原生 executor 收尾等待上限，毫秒，1..60000；超时不能视为优雅关闭。
   native_shutdown_timeout_ms: 5000
+  # 输入张量元素数量上限，正整数；校验模型执行契约及原生 runtime 配置。
   max_input_tensor_elements: 16777216
+  # 输入张量原始数据字节数上限，正整数；不同于编码图片大小。
   max_input_tensor_bytes: 67108864
+  # 单次执行输出张量个数上限，正整数。
   max_output_tensor_count: 16
+  # 单次执行输出张量累计元素数上限，正整数。
   max_output_tensor_elements: 16777216
+  # 单次执行输出张量累计原始字节数上限，正整数；不是最终 JSON 文本大小。
   max_output_tensor_bytes: 67108864
+  # 本机模型管理操作持久化回执容量，1..4096；用于重复请求、重启恢复和状态查询。
   operation_receipt_capacity: 4096
+  # 模型管理回执保留期，毫秒，至少 86400000（24 小时）。
   operation_retention_ms: 86400000
+  # 模型状态变更并发数，当前实现只接受 1，不能通过增加该值开启并行切换。
   mutation_concurrency: 1

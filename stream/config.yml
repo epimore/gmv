@@ -1,9 +1,20 @@
+# Stream 配置：从 gmv 根执行 ./target/debug/gmv-stream start -c stream/config.yml。
+# Guard/Session/AVAI/Agent 均为独立服务；Stream 的 RTP、HTTP 和 gRPC 是三个不同入口。
+# 前台相对路径按进程工作目录解析；--daemon 的 CWD 为可执行文件目录，部署建议使用绝对路径。
+
+# 公共日志配置；level 取 off/error/warn/info/debug/trace，specify 可覆盖指定 crate。
 log:
+  # 全局日志过滤等级；不是服务运行状态。
   level: warn
+  # true/false：是否输出到标准输出，前台排障通常保持 true。
   stdout: true
+  # true/false：是否写入日志文件。
   file: true
+  # 日志文件/记录前缀；不同组件宜使用不同名称。
   prefix: stream
+  # 日志存储目录，运行用户需要写权限；相对路径遵循进程工作目录。
   store_path: ./logs
+  # 按 crate_name 匹配的日志覆盖项；每项 level 使用同一组日志等级。
   specify:
     - crate_name: gmv_stream
       level: info
@@ -12,31 +23,54 @@ log:
     - crate_name: h2 #h2日志等级
       level: warn #日志等级
 guard:
+  # Stream → Guard 节点注册/心跳/事件的网络 gRPC 地址，须对应 Guard.grpc.bind_addr 的可达 http(s) URL。
+  # 不是 Guard HTTP/UI 地址，也不是 management_socket；跨 Host 不可用 127.0.0.1 连接另一台服务器。
   endpoint: http://127.0.0.1:18080 # guard内部gRPC地址，stream向guard注册、上报事件
 
 server:
+  # 非空且稳定的安装域 ID，与所属 Agent/Session/AVAI 安装域对应；不等于 Host ID。
   installation_id: local-installation #一套独立安装/升级边界的稳定ID，与同机gmv-center-agent/Avai保持一致
+  # 非空 Stream 节点 ID；Guard 开启 node_check_enabled 时，必须匹配 allowed_nodes 中 kind=STREAM 的 id。
   name: s1 #服务标识身份,流媒体集群唯一标识，guard注册时节点ID
+  # 非空逻辑组件 ID，与本机 Agent manifest 对应 Stream.component_id 一致。
   management_component_id: stream
+  # Agent → 本机 Stream 的组件管理 gRPC over Unix socket；与网络 grpc listener 分开。
+  # 必须是无 . / .. 段的绝对路径，与 Agent manifest 中 management_socket 相同；省略/null 可不启动该接口。
+  # 父目录需运行用户可写，socket 为 0600；/run/gmv 需安装/systemd 准备，当前管理实现仅 Unix。
   management_socket: /run/gmv/stream-management.sock
   http:
+    # 本机 HTTP listener 的 IP:端口；端口为 1..65535，不得与 gRPC 或媒体端口/范围冲突。
     listen_addr: 0.0.0.0:28570 #本机HTTP实际监听地址
+    # 向播放器/调用方公布的 http(s) URL，可含代理路径，不得含凭据、query 或 fragment。
+    # IP/域名必须被调用方访问，不能将 0.0.0.0 绑定地址当作公开地址；TLS scheme 与本机 TLS 开关独立。
     public_url: http://192.168.0.9:28570 #播放、WebSocket和节点HTTP endpoint使用的完整对外URL
+    # 仅控制本机 HTTP listener；true 时 certificate_path/private_key_path 均必填且须可读。
     tls:
       enabled: false #仅控制本机HTTP监听TLS；若由Nginx终止HTTPS，可保持false并将public_url配置为https
+      # 本机 HTTP TLS 服务端证书路径；代理终止 HTTPS 时可关闭本机 TLS。
       certificate_path: ""
+      # 与证书配套的私钥路径，不作为公开媒体资源提供。
       private_key_path: ""
   grpc:
+    # Stream control gRPC 的本机监听地址，端口为 1..65535；不是媒体 RTP 入口。
     listen_addr: 0.0.0.0:19082 #本机control gRPC实际监听地址
+    # 供 Guard/其他节点连接的 http(s) 根 URL，不含凭据、业务路径、query 或 fragment。
+    # scheme 可经代理与本机 TLS 配置不同，但最终地址必须确实转发至此 listener。
     advertised_url: http://192.168.0.9:19082 #注册给guard和其它节点的完整可达地址；scheme独立于本机TLS
+    # 只控制本机 control gRPC TLS；true 时证书/私钥路径均必填。
     tls:
       enabled: false #仅控制本机control gRPC监听TLS；启用时要求配置证书
       certificate_path: ""
       private_key_path: ""
+  # 媒体 RTP 数据入口，设备可达；HTTP/gRPC 只承载控制，不代理 RTP 字节。
   media:
+    # 枚举 single/multi；single 使用固定 port；multi 使用 port_range + reservation_timeout_secs。
     mode: single # 服务启动时绑定固定TCP/UDP端口
+    # 本机 RTP 绑定 IP，可用 0.0.0.0 监听全部 IPv4 网卡。
     listen_ip: 0.0.0.0 #本机RTP socket实际bind IP
+    # 写入 allocation/SDP 的非空主机名或 IP，不含 scheme 或路径；设备必须实际可达。
     advertised_host: 192.168.0.9 #写入allocation endpoint和SDP的设备可达主机
+    # single 模式 TCP/UDP 固定端口，硬校验为 1..65535，不能与 HTTP/gRPC 端口冲突。
     port: 28568
   # multi模式需用以下结构完整替换上面的media块，不要混用port与port_range：
   # media:
@@ -47,6 +81,8 @@ server:
   #     start: 28600 # 首尾均包含；生产需同步开放完整TCP/UDP范围
   #     end: 28663
   #   reservation_timeout_secs: 30 # 首个有效RTP包到达前的本地保留期限
+# 媒体流生命周期超时配置；每流请求可以覆盖默认值，但仍受相同范围校验。
+# multi 模式范围必须 start>=1024、start<=end，端点均包含，最多 1024 个端口；保留超时必须大于 0 秒。
 stream: #Stream 数据面生命周期；单流内部覆盖优先于本配置，不属于 Guard/Player 启动超时
   in_wait_timeout: 4 #单位秒；连续无 RTP 包判死时间，范围 1-30，建议 2-8
   out_idle_timeout: 20 #单位秒；output/viewer session 延迟释放时间，范围 12-120，建议 15-60

@@ -1,9 +1,20 @@
+# Guard Server 配置说明：从 gmv 仓库根执行 ./target/debug/gmv-guard-server start -c guard/server/config.yml。
+# 以下配置只属于 Guard；GMVC Server/Agent 配置独立。bool 取 true/false。
+# 前台模式相对路径按当前工作目录解析；--daemon 会切换到可执行文件目录，部署宜使用绝对路径。
+
+# 公共日志配置；level 取 off/error/warn/info/debug/trace，specify 可覆盖指定 crate。
 log:
+  # 全局日志过滤等级；不是服务运行状态。
   level: warn
+  # true/false：是否输出到标准输出，前台排障通常保持 true。
   stdout: true
+  # true/false：是否写入日志文件。
   file: true
+  # 日志文件/记录前缀；不同组件宜使用不同名称。
   prefix: guard
+  # 日志存储目录，运行用户需要写权限；相对路径遵循进程工作目录。
   store_path: ./logs
+  # 按 crate_name 匹配的日志覆盖项；每项 level 使用同一组日志等级。
   specify:
     - crate_name: gmv_guard_server
       level: info
@@ -14,38 +25,70 @@ log:
     - crate_name: h2 #h2日志等级
       level: warn #日志等级
 
+# Guard 控制面配置；HTTP 为浏览器/API，grpc 为节点注册/心跳，management_socket 为本机组件管理。
 guard:
+  # 非空逻辑组件 ID；须与 Agent install-manifest 中该 Guard 的 component_id 相同。
   management_component_id: guard
+  # 可选的本机组件管理 gRPC over Unix socket；省略或 null 不启动该入口。
+  # 必须是绝对路径且不含 . 或 .. 路径段；须与 Agent manifest 对应组件的 management_socket 相同。
+  # 父目录需要 Guard 用户写权限；socket 为 0600，同用户 Agent 可访问；/run/gmv 需由安装/systemd 准备。
+  # 这不是下方 grpc.bind_addr，也不是 Agent.guard_endpoint；当前管理实现仅 Unix，不能直接填写 Windows Pipe 名。
   management_socket: /run/gmv/guard-management.sock
+  # Guard UI/API HTTP 入口；端口须未被占用，节点内部 gRPC 不通过该入口。
   http:
+    # 本机监听 IP:端口；0.0.0.0 表示所有 IPv4 网卡，127.0.0.1 仅本机，不是客户端访问地址。
     bind_addr: 0.0.0.0:8080
+    # 允许的浏览器 Origin，过滤空项后不能为空；填写完整 scheme://host:port，匹配实际 UI 访问来源。
+    # Guard UI 开发端口默认 5174；GMVC UI 的 Origin 与认证配置独立。
     origins:
       - http://127.0.0.1:5174
       - http://localhost:5174
       - http://127.0.0.1:8080
+    # Guard UI 静态构建目录，不是 GMVC UI；相对路径按 Guard 进程 CWD 解析。
     ui_dist_dir: guard/ui/dist
+    # 仅控制 Guard 自身 HTTP listener 的 TLS；enabled 为 true 时证书和私钥路径都必须非空。
     tls:
+      # true/false；false 为明文 HTTP，反向代理终止 HTTPS 时可保持 false。
       enabled: false
+      # 服务端证书文件路径；TLS 启用时须可读，证书名称须匹配浏览器访问主机。
       certificate_path: ""
+      # 与服务端证书配套的私钥文件路径；TLS 启用时须可读，不将私钥放入 UI 静态目录。
       private_key_path: ""
     # 仅在 nginx/OpenResty 已验证浏览器侧 HTTPS ALPN 协商为 h2 后设为 true。
+    # true/false：部署已验证媒体 HTTPS 的 HTTP/2 能力声明；不是 TLS 开关。
     media_https_http2_verified: false
+    # true/false；最终 Secure 标记为本字段或 http.tls.enabled，外部 HTTPS 代理场景需与实际部署对应。
     session_cookie_secure: false #公网由Nginx终止HTTPS时设为true；本机tls.enabled=true时自动生效
+    # 浏览器会话有效期，单位秒，必须大于 0。
     session_ttl_sec: 28800
+    # 失败登录计数窗口，单位秒，必须大于 0。
     login_window_sec: 60
+    # 窗口内允许的失败登录计数上限，整数且必须大于 0。
     max_failed_attempts: 5
 
+  # 供 Session/Stream/AVAI/Agent 等节点访问的网络 gRPC 入口；与 Unix 组件管理入口分开。
   grpc:
+    # 本机监听 IP:端口；各节点 guard.endpoint / Agent.guard_endpoint 指向此入口的可达 http(s) 地址。
+    # 跨 Host 部署需监听可达网卡并配置网络/TLS；远端不能连接本机的 127.0.0.1。
     bind_addr: 127.0.0.1:18080
+    # 向节点协商的心跳周期，单位毫秒，必须大于 0。
     heartbeat_interval_ms: 5000
+    # 节点心跳超时，单位毫秒；必须至少为 heartbeat_interval_ms 的 3 倍。
     heartbeat_timeout_ms: 20000
+    # 节点 gRPC 的 TLS，与 http.tls 独立；启用时证书和私钥路径均必填。
     tls:
       enabled: false # TLS 默认启用；开发/受控内网可显式关闭。
+      # gRPC 服务端证书文件路径；节点使用的 https endpoint 及信任配置须配套。
       certificate_path: ""
+      # 与 gRPC 证书配套的私钥文件路径，运行用户须可读。
       private_key_path: ""
 
+  # 节点注册准入；不等于 GMVC 用户权限或 MQTT Broker ACL。
   registry:
     node_check_enabled: true # true时仅允许allowed_nodes中声明的节点注册
+    # 当前 kind 配置解析仅支持下列四类；node_check_enabled=true 时对 Agent 也不豁免，尚不能用本清单放行 GMV-CENTER-AGENT。
+    # 每项 id/kind 非空、id 唯一；kind 为 SESSION-GB28181/SESSION-ONVIF/STREAM/AVAI，大小写不敏感。
+    # GB28181 id 对应 Session.server.session.domain_id，Stream id 对应 server.name，AVAI id 对应 server.node_id。
     allowed_nodes:
       - id: "51010000002000000001"
         kind: SESSION-GB28181 # SESSION-GB28181 | SESSION-ONVIF | STREAM | AVAI
@@ -56,17 +99,30 @@ guard:
       - id: "avai-node-1"
         kind: AVAI
 
+  # Guard 自有业务数据库；与 Session 业务库、GMVC MySQL、Agent/AVAI SQLite 是不同 owner。
   database:
+    # 枚举 sqlite/mysql；本文件当前选 sqlite，无需为 Guard 额外启动 MySQL。
+    # binary 必须编入对应 db-sqlite / db-mysql feature；改 backend 时应同时核对连接参数与已有数据。
     backend: sqlite # sqlite | mysql
+    # true/false：启动时是否执行 Guard 自有 schema migration；false 时需已准备兼容 schema。
     auto_migrate: true
+    # 两个 backend 共用的连接池参数；下面时间单位均为秒，不把 0 解释成无限期。
     pool:
+      # 最大连接数，必须大于 0。
       max_connections: 10
+      # 最小空闲连接数，范围 0..=max_connections。
       min_connections: 0
+      # 等待获取数据库连接的超时秒数，必须大于 0。
       connection_timeout_sec: 8
+      # 连接最大生命周期秒数，直接传给连接池；按数据库服务端连接策略设置。
       max_lifetime_sec: 1800
+      # 空闲连接回收时间，单位秒。
       idle_timeout_sec: 60
+      # true/false：取出连接时是否执行健康检查，会增加额外数据库开销。
       check_health: false
     sqlite:
+      # Guard SQLite 文件路径；父目录需可写；相对路径不是相对于此 yml 文件。
+      # 不要与 Session/AVAI/Agent 的 SQLite 文件共用同一路径。
       path: data/guard.db
     # mysql:
     #   host: 127.0.0.1
@@ -85,10 +141,16 @@ guard:
     #     ssl_client_cert_file: path/to/client.crt
     #     ssl_client_key_file: path/to/client.key
 
+  # 本地管理员首次初始化；数据库用户存在后，配置密码不覆盖已有用户密码。
   bootstrap:
     admin:
       # 仅 guard_user 为空时写入一次，之后不会覆盖数据库用户。
+      # 首次初始化账号及配置账号登录来源限制的匹配名称；与 GMVC 账号相互独立。
       username: admin
+      # true 时 pass 使用公共密码解密格式；false 时按明文密码源读取，不是 TLS 开关。
       pass_crypto_enable: false # 密码是否加密，默认不加密。
+      # 仅首次空用户库初始化时消费；不得把实际密码复制到公开文档、日志或 Issue。
       pass: "zaq12345" # 空库首次启动前必须设置；已有用户后可留空，避免长期保存 bootstrap 密码。
+      # true 只允许配置账号从实际 loopback 连接登录；false 取消该来源限制，仍须密码认证。
+      # 按实际 socket peer 地址判断，不信任代理头；配置变更需重启。
       local_login_only: false # 仅从配置文件读取；修改后需重启 guard 生效。

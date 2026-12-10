@@ -1,9 +1,20 @@
+# Session GB28181 配置：从 gmv 根执行 ./target/debug/gmv-session-gb28181 start -c session/gb28181/config.yml。
+# 它是设备接入/信令与抓拍 owner；Session/Stream/AVAI 是平行服务，不共用私有数据库。
+# 前台模式相对路径按进程工作目录解析；--daemon 的 CWD 为可执行文件目录，部署建议使用绝对路径。
+
+# 公共日志配置；level 取 off/error/warn/info/debug/trace，specify 可覆盖指定 crate。
 log:
+    # 全局日志过滤等级；不是服务运行状态。
     level: warn
+    # true/false：是否输出到标准输出，前台排障通常保持 true。
     stdout: true
+    # true/false：是否写入日志文件。
     file: true
+    # 日志文件/记录前缀；不同组件宜使用不同名称。
     prefix: session
+    # 日志存储目录，运行用户需要写权限；相对路径遵循进程工作目录。
     store_path: ./logs
+    # 按 crate_name 匹配的日志覆盖项；每项 level 使用同一组日志等级。
     specify:
         - crate_name: gmv_session_gb28181
           level: info
@@ -18,86 +29,144 @@ log:
         - crate_name: h2 #h2日志等级
           level: warn #日志等级
 
+# Session 自己的图片/录像 HTTP 数据入口；Guard 不代传大文件。
 http:
+    # 实际监听 IP:端口，端口必须为 1..65535；0.0.0.0 是绑定地址，不应作为设备访问地址。
     listen_addr: 0.0.0.0:28567 #本机HTTP/HTTPS实际监听地址
+    # 对外完整 http(s) URL，可含代理路径；不得含凭据、query 或 fragment，须被调用方实际访问。
+    # scheme 与本机 TLS 开关独立：代理终止 HTTPS 时可宣告 https 而本机仍监听 HTTP。
     public_url: http://192.168.0.9:28567 #节点HTTP endpoint及图片/录像默认访问前缀使用的完整对外URL
+    # Session HTTP listener TLS；true 时 certificate_path/private_key_path 都必须非空且文件可读。
     tls:
         enabled: false #仅控制本机HTTP监听TLS；若由Nginx终止HTTPS，可保持false并将public_url配置为https
+        # HTTP 服务端证书文件；TLS 关闭时可为空。
         certificate_path: ""
+        # 与证书配套的私钥路径；只用于服务端 TLS，不属于图片资源目录。
         private_key_path: ""
+    # Session → 同机 AVAI 的图片数据面，不是 Agent 的组件管理 socket；启用时消息长度上限必须大于 0。
+    # Unix 使用 UDS，Windows 使用 Named Pipe；跨 Host 图片交付使用实际发布且获授权的 HTTP endpoint。
     image_source_local:
         enabled: true #同机Session向AVAI交付图片的首选数据面；Unix使用UDS，Windows使用Named Pipe
+        # Unix 图片 socket 的受控根目录；启用 Unix 数据面时不能为空，socket_path 必须位于该根内。
         socket_root: ./run
+        # Unix 图片 socket 路径；Guard 的 management_socket 绝对路径规则不适用于此图片配置。
         socket_path: ./run/session-image.sock
+        # Windows Pipe namespace；与 pipe_name 组合为 \\.\pipe\<namespace>-<name>，不是文件系统目录。
         pipe_namespace: gmv
+        # Windows Pipe 名；两段各为 1..64 个 ASCII 字母/数字/点/短横线/下划线，须与图片 endpoint 配套。
         pipe_name: session-image
         max_message_size: 20971520 #完整消息上限，需大于允许的最大图片及protobuf开销
 
+# Session GB28181 自有协议/业务库，使用模块幂等 schema 初始化；不复用 Guard 的 migration ledger。
 db:
+    # 枚举 mysql/sqlite；当前选择 mysql，sqlite 块在切换为 sqlite 后才用于连接。
+    # 对应 binary 须启用 db-mysql / db-sqlite；不能与 Guard/AVAI/Agent 共用同一 SQLite 文件。
     backend: mysql # mysql|sqlite；SQLite 使用独立 session-gb28181.db 文件
     pool:
         max_connections: 16 # 最大连接数；按节点实际并发监控后调整
         min_connections: 0 # 空闲时不预占数据库连接
+        # 取连接等待超时，单位秒，必须大于 0；不是设备注册或媒体超时。
         connection_timeout_sec: 8
+        # 池连接最大生命周期，单位秒，直接传给连接池。
         max_lifetime_sec: 1800
+        # 空闲连接回收时间，单位秒。
         idle_timeout_sec: 60
+        # true/false：每次从池中取连接时是否检查健康。
         check_health: false
     sqlite:
+        # 独立 Session SQLite 文件路径；仅 backend=sqlite 时使用，父目录须可写。
         path: ./sqlite/session-gb28181.db
+    # 仅 backend=mysql 时使用；host/database/username/pass 必须非空，port 为 1..65535。
     mysql:
         host: 127.0.0.1
         port: 3306
         database: gmv
         username: root
+        # true：pass 是公共加密密码源；false：明文密码源。此开关与数据库 TLS 无关。
         pass_crypto_enable: false #密码是否加密，默认不加密
+        # 数据库认证密码源；禁止写入日志、公开文档或截图。
         pass: zaq12345 #密码的密文
         ssl_mode: disabled # disabled|preferred|required|verify_ca|verify_identity
         attrs:
             log_global_sql_level: debug #记录全局sql,默认debug,此处将被log.level过滤
+            # 慢 SQL 阈值，单位秒，配置时必须大于 0；日志还受 log.level 过滤。
             log_slow_sql_timeout_sec: 3 #以警告等级记录超过3秒的SQL
+            # 连接会话时区字符串；与数据库/业务时间语义保持一致。
             timezone: "+8:00"
+            # MySQL 连接字符集，例如 utf8mb4；不是文件编码开关。
             charset: utf8mb4
             # ssl_ca_crt_file: path/to/ca.crt
             # ssl_client_cert_file: path/to/client.crt
             # ssl_client_key_file: path/to/client.key
 guard:
+    # Session 主动连接 Guard.grpc.bind_addr 的可达 http(s) 地址；http 表示明文 gRPC，https 表示 TLS。
+    # 不是 Guard HTTP 8080，也不是本机管理 socket；跨 Host 不可使用 127.0.0.1 指向另一台机器。
     endpoint: http://127.0.0.1:18080 # guard 内部gRPC地址，session向guard注册、上报事件、申请路由
 
 server:
+    # Session 受控业务 gRPC listener；与上方 guard.endpoint 的远端 Guard listener 分开。
     grpc:
+        # 非空逻辑组件 ID；对应本机 Agent manifest 中 Session 的 component_id。
         management_component_id: session
+        # Agent → 本机 Session 的组件管理 gRPC over Unix socket；必须为无 . / .. 段的绝对路径。
+        # 对应 Agent manifest 的 management_socket；省略/null 不启用；父目录需可写，0600 socket 按服务用户控制访问。
+        # 当前组件管理通道是 Unix 实现；与 Windows 图片 Pipe 不是同一接口。
         management_socket: /run/gmv/session-management.sock
+        # 实际本机监听 IP:端口，端口必须非零；仅绑定 loopback 时远端 Guard/Stream 无法直连。
         listen_addr: 127.0.0.1:19081 #本机control gRPC实际监听地址
+        # 发布给其他节点使用的 http(s) 根 URL，不含凭据、业务路径、query、fragment；填写可达地址。
         advertised_url: http://127.0.0.1:19081 #注册给guard和Stream回调使用的完整可达地址；scheme独立于本机TLS
+        # 仅控制此 Session listener 的 TLS；启用时证书及私钥路径均必填。
         tls:
             enabled: false #仅控制本机control gRPC监听TLS；启用时要求配置证书
             certificate_path: ""
             private_key_path: ""
     session:
+        # 非空安装域身份；同一安装域的组件/Agent 保持一致；不等同于 Host ID 或节点 ID。
         installation_id: local-installation #一套独立安装/升级边界的稳定ID，与同机gmv-center-agent/Avai保持一致
+        # SIP 域字符串，需与接入设备配置对应；不等于 Guard HTTP 域名。
         domain: "3402000000" #服务端sip域 5101000000 3402000000
+        # 必须是 20 位十进制数字字符串；同时作为向 Guard 注册的 Session 节点 ID，匹配 Guard allowed_nodes。
         domain_id: "34020000002000000001" #服务端sip域ID,guard注册时节点ID 51010000002000000001 34020000002000000001
+        # 本机 SIP TCP/UDP 实际绑定 IPv4 地址；应填写所在网卡的地址，不是 HTTP public_url。
         lan_ip: 172.18.38.186 # 不能写成0.0.0.0或者127.0.0.1,必须是网卡上的地址
+        # SIP 对外宣告使用的 IPv4 地址，设备须可达；NAT 场景与端口转发配套。
         wan_ip: 192.168.0.9 # 公网IP
+        # u16 配置字段；当前源码仅反序列化，没有实际消费者，调整它不会改变 SIP 监听端口。
         lan_port: 35600 #lan端口
+        # 当前 SIP 实际绑定使用 lan_ip + wan_port，且在对外 SIP 地址中使用；部署选择 1..65535 可用端口。
         wan_port: 35600 #wan端口
+        # 硬校验范围 0..36500 天；0 永久保留，只清理终态历史，不代表活动会话超时。
         dialog_history_retention_days: 0 #终态dialog保留天数，0表示永久保存
+    # Session 向设备发出抓拍命令并接收图片；运行用户需要写入 storage_path。
     pics:
         push_url: http://127.0.0.1:28567/edge/upload/picture # 设备抓拍图片上传地址前缀，由session-gb28181直接接收
+        # 抓拍图片的非空本地存储目录，相对路径按 Session CWD 解析。
         storage_path: ./pics/raw
+        # 非空存储格式/后缀；例如 jpeg，需与设备实际图像类型匹配；当前配置层不限定格式枚举。
         storage_format: jpeg
+        # 默认抓拍张数，u8 且必须大于 0，即 1..255；请求提供数量时覆盖此默认值。
         num: 1
+        # 默认抓拍间隔，单位秒，u8 且必须为 1..255；具体执行能力由设备支持情况决定。
         interval: 1
+        # 单次图片上传最大字节数，必须大于 0；同时考虑设备图片和本地数据面消息上限。
         max_upload_bytes: 10485760
         public_base_url: "" #公网代理前缀，例如 https://gmv.example.com/session-1；留空则使用Session直连地址
+        # 受控图片访问票据有效期，单位秒，必须大于 0；不等于图片永久保存期限。
         access_ticket_ttl_secs: 300
     alarm:
         enable: false #是否开启告警事件上报guard，默认false
+        # 硬校验只允许 1/2/3/4，1 最高、4 最低；与设备告警等级含义对应。
         priority: 4 #告警等级 1-4,默认最低4
+    # 云端录像文件与访问票据配置；文件事实和删除归 Session，不归 Guard/Agent。
     download:
         storage_path: ./videos/down #云端录像共享存储根目录；Session持有任务、文件读取与删除事实
+        # 存储逻辑身份，用于录像存储关联；同一路存储应保持稳定，不填任意远程路径。
         storage_id: cloud-recording-main
         public_base_url: "" #公网代理前缀，例如 https://gmv.example.com/recordings/session-1；留空则使用Session直连地址
+        # 写入录像时保留的最小空闲磁盘字节数，u64 非负；不是单文件大小上限。
         min_free_bytes: 2147483648
+        # 录像访问票据空闲有效期，单位秒，必须大于 0。
         access_ticket_idle_ttl_secs: 300
+        # 票据总有效期上限，单位秒，必须不小于 access_ticket_idle_ttl_secs。
         access_ticket_max_ttl_secs: 21600
