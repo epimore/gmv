@@ -336,7 +336,7 @@ impl IntegrationRepository {
         last_error_code: Option<&str>,
         last_error_summary: Option<&str>,
         now_ms: i64,
-    ) -> GuardResult<()> {
+    ) -> GuardResult<bool> {
         dispatch_integration!(
             self,
             update_mqtt_runtime_state(

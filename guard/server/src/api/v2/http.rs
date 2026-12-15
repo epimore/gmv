@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use base::err;
 use base::exception::GlobalError;
 use base::log::debug;
@@ -5787,13 +5787,15 @@ async fn get_integration_mqtt(
 
 async fn integration_mqtt_runtime(
     State(state): State<HttpState>,
+    publisher: Option<Extension<crate::mqttc::MqttPublisher>>,
     headers: HeaderMap,
 ) -> Result<Json<MqttRuntimeResponse>, HttpError> {
     require_role(&state.auth, &headers, Role::Viewer)?;
     let config = require_integration_repository(&state)?
         .mqtt_runtime_config()
         .await?;
-    let broker_connected = mqtt_broker_connected(config.as_ref());
+    let broker_connected = publisher.is_some_and(|publisher| publisher.is_available())
+        && mqtt_broker_connected(config.as_ref());
     Ok(Json(MqttRuntimeResponse {
         configured: config.is_some(),
         broker_connected,

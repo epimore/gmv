@@ -185,19 +185,9 @@ pub async fn start_guard(
     );
     let mqtt_publisher = mqtt_manager.publisher();
     let mqtt_cancel = runtime.cancel.clone();
-    let mqtt_shutdown = mqtt_cancel.clone();
     background_tasks.push((
         "mqtt-runtime-manager",
-        runtime.spawn("guard-mqtt-runtime-manager", async move {
-            if let Err(error) = mqtt_manager.run(mqtt_cancel).await {
-                error!(
-                    "MQTT runtime manager failed: action=mqtt_runtime, stage=manager, outcome=failed, reason={error}"
-                );
-                if !mqtt_shutdown.is_cancelled() {
-                    GlobalRuntime::request_shutdown_with_error();
-                }
-            }
-        })?,
+        runtime.spawn("guard-mqtt-runtime-manager", mqtt_manager.run(mqtt_cancel))?,
     ));
     let event_forwarder = Some(
         EventForwarder::new(persistent.outbox_repository(), Vec::new())
@@ -212,7 +202,7 @@ pub async fn start_guard(
     let mut delivery = DeliveryRouter::default();
     delivery = delivery.with(
         crate::store::model::OutboxDestinationKind::Mqtt,
-        Arc::new(mqtt_publisher),
+        Arc::new(mqtt_publisher.clone()),
     );
     if let Some(cipher) = integration_secrets.clone() {
         delivery = delivery.with(
@@ -240,6 +230,7 @@ pub async fn start_guard(
         integration_secrets,
         event_forwarder.clone(),
         node_control.clone(),
+        mqtt_publisher,
         runtime.cancel.clone(),
     );
     let rpc = node_rpc::serve(

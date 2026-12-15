@@ -469,13 +469,14 @@ macro_rules! impl_integration_store {
                 last_error_code: Option<&str>,
                 last_error_summary: Option<&str>,
                 now_ms: i64,
-            ) -> GuardResult<()> {
+            ) -> GuardResult<bool> {
                 let mut transaction = self.pool().begin().await.map_err(database_error)?;
                 let result = base_db::sqlx::query("UPDATE guard_mqtt_runtime_state SET active_revision=?,apply_state=?,last_error_code=?,last_error_summary=?,last_transition_at_ms=? WHERE slot='business' AND desired_revision=?")
                     .bind(active_revision).bind(apply_state.as_str()).bind(last_error_code).bind(last_error_summary).bind(now_ms).bind(desired_revision)
                     .execute(&mut *transaction).await.map_err(database_error)?;
                 if result.rows_affected() == 0 {
-                    return Err(GuardError::Conflict("MQTT desired revision changed while applying".to_string()));
+                    transaction.rollback().await.map_err(database_error)?;
+                    return Ok(false);
                 }
                 if let Some(active_revision) = active_revision {
                     base_db::sqlx::query("DELETE FROM guard_mqtt_runtime_revision WHERE slot='business' AND revision<>? AND revision<>?")
@@ -485,7 +486,7 @@ macro_rules! impl_integration_store {
                         .bind(desired_revision).execute(&mut *transaction).await.map_err(database_error)?;
                 }
                 transaction.commit().await.map_err(database_error)?;
-                Ok(())
+                Ok(true)
             }
 
             pub async fn list_integration_mappings(

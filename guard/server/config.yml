@@ -34,6 +34,7 @@ guard:
   # Linux 父目录需可写、socket 为 0600，/run/gmv 由安装/systemd 准备；Windows Pipe 仅允许当前用户和 SYSTEM，拒绝远程客户端。
   # 这不是下方 grpc.bind_addr 或 Agent.guard_endpoint；不接受 TCP URL 或远程 Pipe。
   # Windows 管理地址示例：management_socket: '\\.\pipe\gmv-guard-management'
+  # Linux 管理地址示例：sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /run/gmv
   management_socket: /run/gmv/guard-management.sock
   # Guard UI/API HTTP 入口；端口须未被占用，节点内部 gRPC 不通过该入口。
   http:

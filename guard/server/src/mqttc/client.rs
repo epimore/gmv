@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use base::tokio::sync::mpsc;
+use base::tokio::sync::{mpsc, oneshot};
 use base::tokio_util::sync::CancellationToken;
 use base_rpc::RetryPolicy;
 
@@ -123,15 +123,15 @@ impl MqttRuntime {
     }
 
     pub async fn run(self, cancel: CancellationToken) -> GuardResult<()> {
-        self.run_loop(cancel, None, None).await
+        self.run_loop(cancel, None, None, None).await
     }
 
     pub async fn run_with_ready(
         self,
         cancel: CancellationToken,
-        ready: base::tokio::sync::oneshot::Sender<()>,
+        ready: oneshot::Sender<()>,
     ) -> GuardResult<()> {
-        self.run_loop(cancel, None, Some(ready)).await
+        self.run_loop(cancel, None, Some(ready), None).await
     }
 
     pub async fn run_commands(
@@ -151,12 +151,13 @@ impl MqttRuntime {
             integrations,
             cancel,
             None,
+            None,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn run_commands_with_ready(
+    pub(super) async fn run_commands_with_ready(
         mut self,
         topics: Vec<String>,
         policy: MqttCommandPolicy,
@@ -164,7 +165,8 @@ impl MqttRuntime {
         executor: MqttCommandExecutor,
         integrations: IntegrationRepository,
         cancel: CancellationToken,
-        ready: Option<base::tokio::sync::oneshot::Sender<()>>,
+        ready: Option<oneshot::Sender<()>>,
+        activate: Option<oneshot::Receiver<()>>,
     ) -> GuardResult<()> {
         if topics.is_empty() {
             return Err(GuardError::InvalidConfig(
@@ -193,6 +195,7 @@ impl MqttRuntime {
                 integrations,
             }),
             ready,
+            activate,
         )
         .await
     }
@@ -201,7 +204,8 @@ impl MqttRuntime {
         mut self,
         cancel: CancellationToken,
         mut commands: Option<CommandRuntime>,
-        mut ready: Option<base::tokio::sync::oneshot::Sender<()>>,
+        mut ready: Option<oneshot::Sender<()>>,
+        mut activate: Option<oneshot::Receiver<()>>,
     ) -> GuardResult<()> {
         let runtime = self
             .runtime
@@ -209,40 +213,45 @@ impl MqttRuntime {
             .expect("Guard MQTT runtime is initialized");
         let (events_tx, mut events_rx) = mpsc::channel(256);
         let driver_cancel = cancel.child_token();
-        let driver = base::tokio::spawn(runtime.run(driver_cancel.clone(), events_tx));
-        loop {
-            base::tokio::select! {
-                _ = cancel.cancelled() => break,
-                event = events_rx.recv() => match event {
-                    Some(base_mqtt::MqttEvent::Connected) => {
-                        if let Some(ready) = ready.take() {
-                            let _ = ready.send(());
+        let driver = runtime.run(driver_cancel.clone(), events_tx);
+        let stop_on_disconnect = ready.is_some();
+        let consumer = async move {
+            loop {
+                base::tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    event = events_rx.recv() => match event {
+                        Some(base_mqtt::MqttEvent::Connected) => {
+                            if let Some(ready) = ready.take() {
+                                let _ = ready.send(());
+                            }
                         }
-                    }
-                    Some(base_mqtt::MqttEvent::Disconnected(reason)) => {
-                        base::log::warn!("MQTT runtime disconnected: {reason}");
-                    }
-                    Some(base_mqtt::MqttEvent::Publish { topic, payload, .. }) => {
-                        if let Some(commands) = commands.as_mut()
-                            && let Err(error) = commands.handle(&topic, &payload).await
-                        {
-                            base::log::warn!("MQTT command rejected: topic={topic}, reason={error}");
+                        Some(base_mqtt::MqttEvent::Disconnected(_)) if stop_on_disconnect => break,
+                        Some(base_mqtt::MqttEvent::Disconnected(_)) => {
+                            base::log::warn!("MQTT runtime disconnected");
                         }
+                        Some(base_mqtt::MqttEvent::Publish { topic, payload, .. }) => {
+                            if let Some(activate) = activate.take() {
+                                base::tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => break,
+                                    result = activate => if result.is_err() { break; },
+                                }
+                            }
+                            if let Some(commands) = commands.as_mut()
+                                && let Err(error) = commands.handle(&topic, &payload).await
+                            {
+                                base::log::warn!("MQTT command rejected: topic={topic}, reason={error}");
+                            }
+                        }
+                        None => break,
                     }
-                    None => break,
                 }
             }
-        }
-        driver_cancel.cancel();
-        match driver.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(GuardError::Conflict(format!(
-                "MQTT event loop failed: {error}"
-            ))),
-            Err(error) => Err(GuardError::Conflict(format!(
-                "MQTT event loop join failed: {error}"
-            ))),
-        }
+            driver_cancel.cancel();
+        };
+        let (result, ()) = base::tokio::join!(driver, consumer);
+        result.map_err(|_| GuardError::Conflict("MQTT event loop failed".to_string()))
     }
 }
 

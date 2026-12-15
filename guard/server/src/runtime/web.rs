@@ -6,6 +6,7 @@ use crate::api::v2::http::HttpState;
 use crate::app_config::GuardAppConfig;
 use crate::auth::AuthState;
 use crate::core::{GuardError, GuardResult};
+use crate::mqttc::MqttPublisher;
 use crate::runtime::application_router;
 use crate::runtime::event_forwarder::EventForwarder;
 use crate::runtime::node_rpc::NodeControlHub;
@@ -86,6 +87,7 @@ pub async fn serve(
     integration_secrets: Option<crate::integration::secret::IntegrationSecretManager>,
     event_forwarder: Option<EventForwarder>,
     node_control: NodeControlHub,
+    mqtt_publisher: MqttPublisher,
     cancel: CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     config.validate()?;
@@ -109,7 +111,8 @@ pub async fn serve(
             media_https_http2_verified: config.media_https_http2_verified,
         },
         config.ui_dist_dir.clone(),
-    );
+    )
+    .layer(axum::Extension(mqtt_publisher));
     listener.set_nonblocking(true)?;
     let handle = axum_server::Handle::new();
     let shutdown = handle.clone();
