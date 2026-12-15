@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use avai::model::{ExecutionLimits, PackagePolicy};
@@ -16,6 +16,8 @@ use super::{external_error, global_error};
 pub(super) struct GuardConf {
     #[serde(default = "default_guard_endpoint")]
     pub(super) endpoint: String,
+    #[serde(default)]
+    pub(super) takeover: bool,
 }
 
 impl CheckFromConf for GuardConf {
@@ -41,6 +43,10 @@ pub(super) struct ServerConf {
     pub(super) host: String,
     #[serde(default = "default_grpc_port")]
     pub(super) grpc_port: u16,
+    #[serde(default = "default_grpc_bind_ip")]
+    pub(super) grpc_bind_ip: IpAddr,
+    #[serde(default)]
+    pub(super) grpc_tls: Option<base::web::ServerTlsFiles>,
     #[serde(default = "default_capabilities")]
     pub(super) capabilities: Vec<String>,
     #[serde(default = "default_task_database_path")]
@@ -51,6 +57,8 @@ pub(super) struct ServerConf {
     pub(super) uds_socket_root: String,
     #[serde(default = "default_upload_listen_addr")]
     pub(super) upload_listen_addr: SocketAddr,
+    #[serde(default)]
+    pub(super) upload_tls: Option<base::web::ServerTlsFiles>,
     #[serde(default = "default_upload_public_url")]
     pub(super) upload_public_url: String,
     #[serde(default = "default_max_image_bytes")]
@@ -271,6 +279,10 @@ fn default_node_id() -> String {
 
 fn default_host() -> String {
     "127.0.0.1".to_string()
+}
+
+fn default_grpc_bind_ip() -> IpAddr {
+    Ipv4Addr::UNSPECIFIED.into()
 }
 
 fn default_grpc_port() -> u16 {

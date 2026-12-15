@@ -141,6 +141,7 @@ impl Daemon<StreamBootstrap> for App {
                 receive_endpoint.port,
             );
             node.installation_id = installation_id;
+            node.takeover = guard.takeover;
             node.endpoints.retain(|endpoint| endpoint.name != "rtp");
             node.endpoints.push(receive_endpoint.clone());
             node.started_at_epoch_ms = started_at_epoch_ms;

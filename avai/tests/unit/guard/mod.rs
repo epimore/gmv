@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn avai_registers_filters_capabilities_and_handles_idempotent_tasks() {
-    let node = AvaiGuardNode::new(
+    let mut node = AvaiGuardNode::new(
         "avai-1",
         "inst-1",
         "127.0.0.1",
@@ -16,6 +16,12 @@ fn avai_registers_filters_capabilities_and_handles_idempotent_tasks() {
     });
     assert_eq!(register.identity.unwrap().kind, NodeKind::Avai as i32);
     assert_eq!(register.capabilities, vec!["ai.vehicle".to_string()]);
+    assert!(!register.takeover);
+    node.takeover = true;
+    assert!(
+        node.register_request(NodeResourceSnapshot::default())
+            .takeover
+    );
     let heartbeat = node.heartbeat_message(1, 1000, 0);
     assert!(matches!(
         heartbeat.payload,

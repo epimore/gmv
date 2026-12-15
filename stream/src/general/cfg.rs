@@ -403,6 +403,8 @@ impl CheckFromConf for ServerConf {
 pub struct GuardConf {
     #[serde(default = "default_guard_endpoint")]
     pub endpoint: String,
+    #[serde(default)]
+    pub takeover: bool,
 }
 serde_default!(
     default_guard_endpoint,

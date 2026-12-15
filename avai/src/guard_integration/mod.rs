@@ -32,6 +32,7 @@ pub struct AvaiGuardNode {
     pub capabilities: Vec<String>,
     pub installation_id: String,
     pub host_id: String,
+    pub takeover: bool,
 }
 
 impl AvaiGuardNode {
@@ -64,6 +65,7 @@ impl AvaiGuardNode {
             capabilities,
             installation_id: String::new(),
             host_id: String::new(),
+            takeover: false,
         }
     }
 
@@ -77,7 +79,7 @@ impl AvaiGuardNode {
             startup_snapshot: Some(snapshot),
             host_metrics: None,
             zone: String::new(),
-            takeover: cfg!(debug_assertions),
+            takeover: self.takeover,
             config: self.config_summary(),
             installation_id: self.installation_id.clone(),
             host_id: self.host_id.clone(),

@@ -21,6 +21,7 @@ log:
 guard:
   # Guard 可达的 gRPC HTTP(S) 地址，对应 guard/server/config.yml 的 guard.grpc.bind_addr；跨机不能填对方的 127.0.0.1。
   endpoint: http://127.0.0.1:18080
+  takeover: false
 
 # 节点身份、业务 RPC、上传数据面和任务执行配置；AVAI 是独立服务，不绑定 Stream 生命周期。
 server:
@@ -36,12 +37,15 @@ server:
   host_id: local-host
   # AVAI 注册节点 ID，非空；Guard 启用节点检查时，须在 guard.registry.allowed_nodes 中以 kind=AVAI 声明。
   node_id: avai-node-1
-  # 上报给 Guard 的业务 gRPC 可达主机；不是 bind 地址，当前业务 RPC 实际绑定 0.0.0.0:grpc_port。跨机应使用可达 IP/主机名。
+  # 上报给 Guard 的业务 gRPC 可达主机；不是 bind 地址。跨机应使用可达 IP/主机名。
   host: 127.0.0.1
+  grpc_bind_ip: 0.0.0.0
   # 业务 AvaiControl gRPC 端口，1..65535；与 management_socket 上的本机管理 RPC 分开。
   grpc_port: 19080
+  # grpc_tls: { certificate_path: ./certs/server.pem, private_key_path: ./certs/server-key.pem }
   # 图片直传 HTTP 实际监听 IP:端口；0.0.0.0 仅用于监听，不能作为客户端访问地址。
   upload_listen_addr: 0.0.0.0:19083
+  # upload_tls: { certificate_path: ./certs/server.pem, private_key_path: ./certs/server-key.pem }
   # 返回给上传方的 HTTP(S) 基址，须能到达 upload_listen_addr 或其代理；禁止携带账号、query、fragment。跨机需改为上传方可达地址。
   upload_public_url: http://127.0.0.1:19083
   # 向 Guard 声明并接受任务的 capability 列表；image.metadata.inspect 是内置图片元信息能力，不执行 ONNX 推理。托管模型 capability 还需安装并激活对应模型。

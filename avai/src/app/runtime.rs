@@ -41,15 +41,12 @@ impl Daemon<Bootstrap> for App {
             ));
         }
         let grpc_listener =
-            TcpListener::bind(("0.0.0.0", server.grpc_port)).map_err(external_error)?;
+            TcpListener::bind((server.grpc_bind_ip, server.grpc_port)).map_err(external_error)?;
         grpc_listener
             .set_nonblocking(true)
             .map_err(external_error)?;
         let upload_listener =
             TcpListener::bind(server.upload_listen_addr).map_err(external_error)?;
-        upload_listener
-            .set_nonblocking(true)
-            .map_err(external_error)?;
         let grpc_addr = grpc_listener
             .local_addr()
             .map_err(external_error)?
@@ -65,6 +62,16 @@ impl Daemon<Bootstrap> for App {
         let separator = "=".repeat(banner_width);
         let version = Self::cli_basic().version;
         let title = format!("[GMV:AVAI]   Version: {version}");
+        let grpc_protocol = if server.grpc_tls.is_some() {
+            "gRPC/TLS"
+        } else {
+            "gRPC"
+        };
+        let upload_protocol = if server.upload_tls.is_some() {
+            "HTTPS"
+        } else {
+            "HTTP"
+        };
         base::log::info!(
             r#"
 {separator}
@@ -73,8 +80,8 @@ impl Daemon<Bootstrap> for App {
 ┌──────────────────┬{address_border}┬──────────────┬──────────────┐
 │ Service          │ {address_header:<address_width$} │ Protocols    │  Status      │
 ├──────────────────┼{address_border}┼──────────────┼──────────────┤
-│ AVAI RPC         │ {grpc_addr:<address_width$} │ gRPC         │ 🟢 Listening │
-│ AVAI Upload HTTP │ {upload_addr:<address_width$} │ HTTP         │ 🟢 Listening │
+│ AVAI RPC         │ {grpc_addr:<address_width$} │ {grpc_protocol:<12} │ 🟢 Listening │
+│ AVAI Upload HTTP │ {upload_addr:<address_width$} │ {upload_protocol:<12} │ 🟢 Listening │
 └──────────────────┴{address_border}┴──────────────┴──────────────┘"#
         );
         Ok((
@@ -115,6 +122,28 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
         model,
         mut feedback,
     } = app;
+    let upload_tls = match &server.upload_tls {
+        Some(tls) => Some(tls.load().await.map_err(external_error)?),
+        None => None,
+    };
+    let grpc_tls = server
+        .grpc_tls
+        .as_ref()
+        .map(|tls| {
+            base_rpc::load_server_tls_from_files(&base_rpc::TlsFileConfig {
+                certificate_path: Some(tls.certificate_path.clone()),
+                private_key_path: Some(tls.private_key_path.clone()),
+                ..Default::default()
+            })
+        })
+        .transpose()
+        .map_err(external_error)?;
+    let grpc_uses_tls = grpc_tls.is_some();
+    let mut grpc_server = base_rpc::build_server(&base_rpc::RpcServerConfig {
+        tls: grpc_tls,
+        ..Default::default()
+    })
+    .map_err(external_error)?;
     let capabilities = server.capabilities.clone();
     let task_database_path = PathBuf::from(&server.task_database_path);
     let object_root = PathBuf::from(&server.object_root);
@@ -129,6 +158,8 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
     node.installation_id = server.installation_id;
     node.host_id = server.host_id;
     node.started_at_epoch_ms = now_epoch_ms();
+    node.takeover = guard.takeover;
+    node.endpoints[0].scheme = base_rpc::rpc_scheme(grpc_uses_tls).to_string();
     let package_policy = model.package_policy()?;
     let execution_limits = package_policy.execution_limits;
     let model_repository = ModelRepository::open(
@@ -277,14 +308,16 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
         None
     };
 
-    let upload_listener = base::tokio::net::TcpListener::from_std(bootstrap.upload_listener)
-        .map_err(external_error)?;
     let upload_cancel = cancel.clone();
     let upload_app = avai::upload::routes(uploads.clone());
     let upload_task = runtime.spawn("avai-upload-http", async move {
-        if let Err(error) = axum::serve(upload_listener, upload_app)
-            .with_graceful_shutdown(async move { upload_cancel.cancelled().await })
-            .await
+        if let Err(error) = base::web::serve(
+            bootstrap.upload_listener,
+            upload_app,
+            upload_tls,
+            upload_cancel,
+        )
+        .await
         {
             base::log::error!("Avai upload HTTP server failed: {error}");
             GlobalRuntime::request_shutdown_with_error();
@@ -324,7 +357,7 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
         address
     );
     manager.mark_runtime_ready();
-    let serve_result = tonic::transport::Server::builder()
+    let serve_result = grpc_server
         .add_service(AvaiControlServer::new(rpc))
         .serve_with_incoming_shutdown(incoming, async move { shutdown.cancelled().await })
         .await;

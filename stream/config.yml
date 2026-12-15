@@ -26,6 +26,7 @@ guard:
   # Stream → Guard 节点注册/心跳/事件的网络 gRPC 地址，须对应 Guard.grpc.bind_addr 的可达 http(s) URL。
   # 不是 Guard HTTP/UI 地址，也不是 management_socket；跨 Host 不可用 127.0.0.1 连接另一台服务器。
   endpoint: http://127.0.0.1:18080 # guard内部gRPC地址，stream向guard注册、上报事件
+  takeover: false
 
 server:
   # 非空且稳定的安装域 ID，与所属 Agent/Session/AVAI 安装域对应；不等于 Host ID。

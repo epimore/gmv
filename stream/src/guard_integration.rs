@@ -206,6 +206,7 @@ pub struct StreamGuardNode {
     pub capabilities: Vec<String>,
     pub host_id: String,
     pub installation_id: String,
+    pub takeover: bool,
 }
 
 impl StreamGuardNode {
@@ -259,6 +260,7 @@ impl StreamGuardNode {
                 "broadcast".to_string(),
             ],
             installation_id: String::new(),
+            takeover: false,
         }
     }
 
@@ -272,7 +274,7 @@ impl StreamGuardNode {
             startup_snapshot: Some(snapshot),
             host_metrics: None,
             zone: String::new(),
-            takeover: cfg!(debug_assertions),
+            takeover: self.takeover,
             config: self.config_summary(),
             installation_id: self.installation_id.clone(),
             host_id: String::new(),
@@ -3028,7 +3030,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_registers_heartbeats_starts_idempotently_and_snapshots() {
-        let node = StreamGuardNode::new(
+        let mut node = StreamGuardNode::new(
             "stream-1",
             "inst-1",
             "127.0.0.1",
@@ -3044,6 +3046,12 @@ mod tests {
         assert_eq!(register.identity.unwrap().kind, NodeKind::Stream as i32);
         assert!(register.capabilities.contains(&"live".to_string()));
         assert_eq!(register.endpoints.len(), 2);
+        assert!(!register.takeover);
+        node.takeover = true;
+        assert!(
+            node.register_request(NodeResourceSnapshot::default())
+                .takeover
+        );
 
         let heartbeat = node.heartbeat_message(1, 1000, 0);
         assert!(matches!(
