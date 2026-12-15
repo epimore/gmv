@@ -76,13 +76,7 @@ impl CheckFromConf for SessionGrpcConf {
             ));
         }
         if let Some(socket) = &self.management_socket
-            && (!socket.is_absolute()
-                || socket.components().any(|part| {
-                    matches!(
-                        part,
-                        std::path::Component::CurDir | std::path::Component::ParentDir
-                    )
-                }))
+            && !gmv_nodec::component_management::local_transport::valid_management_endpoint(socket)
         {
             return Err(FieldCheckError::BizError(
                 "server.grpc.management_socket必须是规范化绝对路径".to_string(),

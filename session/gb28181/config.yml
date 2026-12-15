@@ -108,9 +108,10 @@ server:
     grpc:
         # 非空逻辑组件 ID；对应本机 Agent manifest 中 Session 的 component_id。
         management_component_id: session
-        # Agent → 本机 Session 的组件管理 gRPC over Unix socket；必须为无 . / .. 段的绝对路径。
-        # 对应 Agent manifest 的 management_socket；省略/null 不启用；父目录需可写，0600 socket 按服务用户控制访问。
-        # 当前组件管理通道是 Unix 实现；与 Windows 图片 Pipe 不是同一接口。
+        # Agent → 本机 Session 的组件管理 gRPC；Linux 为无 . / .. 的绝对 UDS 路径，Windows 为本机 Named Pipe。
+        # 对应 Agent manifest.management_socket；省略/null 不启用；Linux 目录需可写、socket 为 0600，Windows 按当前用户/SYSTEM DACL 限制访问。
+        # 与上方图片 Local Stream 是不同的通道和 Pipe 名，不复用图片消息 framing。
+        # Windows 管理地址示例：management_socket: '\\.\pipe\gmv-session-management'
         management_socket: /run/gmv/session-management.sock
         # 实际本机监听 IP:端口，端口必须非零；仅绑定 loopback 时远端 Guard/Stream 无法直连。
         listen_addr: 127.0.0.1:19081 #本机control gRPC实际监听地址

@@ -8,7 +8,7 @@ use avai::model::{
     ModelManager, ModelManagerConfig, ModelRepository, ONNX_CPU_RUNTIME, OnnxCpuConfig,
     OnnxCpuProvider, RuntimeProvider,
 };
-use avai::model_management::{AvaiModelManagementRpc, ModelManagementConfig, serve_uds};
+use avai::model_management::{AvaiModelManagementRpc, ModelManagementConfig, serve_local};
 use avai::observability::Observability;
 use avai::source::SourcePolicy;
 use avai::task::{AvaiDrainBehavior, TaskManager, TaskManagerConfig};
@@ -268,7 +268,7 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
         .map_err(external_error)?;
         let management_cancel = cancel.clone();
         Some(runtime.spawn("avai-local-management", async move {
-            if let Err(error) = serve_uds(&socket, owner, model_rpc, management_cancel).await {
+            if let Err(error) = serve_local(&socket, owner, model_rpc, management_cancel).await {
                 base::log::error!("Avai local management failed: {error}");
                 GlobalRuntime::request_shutdown_with_error();
             }

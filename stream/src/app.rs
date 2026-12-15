@@ -18,7 +18,7 @@ use crate::guard_integration::{
     StreamControlAdapter, StreamControlRpc, StreamGuardNode, init_guard_channel,
     init_guard_event_sender,
 };
-use gmv_nodec::component_management::{ComponentRuntimeHealth, ManagedDrainOwner, serve_uds};
+use gmv_nodec::component_management::{ComponentRuntimeHealth, ManagedDrainOwner, serve_local};
 use gmv_nodec::{NodeReporter, NodeReporterConfig, generate_instance_id};
 use gmv_protocol::common::v1::{Endpoint, EndpointMode};
 use gmv_protocol::guard::v1::NodeResourceSnapshot;
@@ -172,7 +172,7 @@ impl Daemon<StreamBootstrap> for App {
                 ));
                 let management_cancel = network_rt.cancel.clone();
                 network_rt.spawn("stream-component-management", async move {
-                    if let Err(error) = serve_uds(&socket, owner, management_cancel).await {
+                    if let Err(error) = serve_local(&socket, owner, management_cancel).await {
                         error!("stream component management failed: {error}");
                         GlobalRuntime::request_shutdown_with_error();
                     }

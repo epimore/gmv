@@ -30,9 +30,10 @@ guard:
   # 非空逻辑组件 ID；须与 Agent install-manifest 中该 Guard 的 component_id 相同。
   management_component_id: guard
   # 可选的本机组件管理 gRPC over Unix socket；省略或 null 不启动该入口。
-  # 必须是绝对路径且不含 . 或 .. 路径段；须与 Agent manifest 对应组件的 management_socket 相同。
-  # 父目录需要 Guard 用户写权限；socket 为 0600，同用户 Agent 可访问；/run/gmv 需由安装/systemd 准备。
-  # 这不是下方 grpc.bind_addr，也不是 Agent.guard_endpoint；当前管理实现仅 Unix，不能直接填写 Windows Pipe 名。
+  # Linux 为不含 . 或 .. 的绝对 UDS 路径；Windows 为本机 Named Pipe；须与 Agent manifest 的 management_socket 相同。
+  # Linux 父目录需可写、socket 为 0600，/run/gmv 由安装/systemd 准备；Windows Pipe 仅允许当前用户和 SYSTEM，拒绝远程客户端。
+  # 这不是下方 grpc.bind_addr 或 Agent.guard_endpoint；不接受 TCP URL 或远程 Pipe。
+  # Windows 管理地址示例：management_socket: '\\.\pipe\gmv-guard-management'
   management_socket: /run/gmv/guard-management.sock
   # Guard UI/API HTTP 入口；端口须未被占用，节点内部 gRPC 不通过该入口。
   http:

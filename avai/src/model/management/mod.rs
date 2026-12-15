@@ -140,20 +140,21 @@ fn now_epoch_ms() -> i64 {
         })
 }
 
-#[cfg(unix)]
-pub async fn serve_uds<O: gmv_nodec::component_management::ComponentDrainOwner>(
+pub async fn serve_local<O: gmv_nodec::component_management::ComponentDrainOwner>(
     socket: &Path,
     owner: Arc<O>,
     model_rpc: AvaiModelManagementRpc,
     cancel: base::tokio_util::sync::CancellationToken,
 ) -> base::exception::GlobalResult<()> {
     use crate::feedback::AvaiFeedbackRpc;
-    use gmv_nodec::component_management::{ComponentManagementRpc, OwnedUdsListener};
+    use gmv_nodec::component_management::{
+        ComponentManagementRpc, local_transport::OwnedLocalListener,
+    };
     use gmv_protocol::avai::feedback::v1::avai_feedback_server::AvaiFeedbackServer;
     use gmv_protocol::avai::model_management::v1::avai_model_management_server::AvaiModelManagementServer;
     use gmv_protocol::component_management::v1::component_management_server::ComponentManagementServer;
 
-    let owned = OwnedUdsListener::bind(socket).await?;
+    let owned = OwnedLocalListener::bind(socket).await?;
     let incoming = owned.incoming();
     let feedback_rpc = AvaiFeedbackRpc::new(model_rpc.tasks.feedback_manager());
     let result = tonic::transport::Server::builder()
@@ -167,3 +168,6 @@ pub async fn serve_uds<O: gmv_nodec::component_management::ComponentDrainOwner>(
     owned.cleanup()?;
     result.map_err(|error| base::exception::GlobalError::from_external_error(error, |_| {}))
 }
+
+#[cfg(unix)]
+pub use serve_local as serve_uds;

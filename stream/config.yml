@@ -34,9 +34,10 @@ server:
   name: s1 #服务标识身份,流媒体集群唯一标识，guard注册时节点ID
   # 非空逻辑组件 ID，与本机 Agent manifest 对应 Stream.component_id 一致。
   management_component_id: stream
-  # Agent → 本机 Stream 的组件管理 gRPC over Unix socket；与网络 grpc listener 分开。
-  # 必须是无 . / .. 段的绝对路径，与 Agent manifest 中 management_socket 相同；省略/null 可不启动该接口。
-  # 父目录需运行用户可写，socket 为 0600；/run/gmv 需安装/systemd 准备，当前管理实现仅 Unix。
+  # Agent → 本机 Stream 的组件管理 gRPC；Linux 使用 UDS，Windows 使用本机 Named Pipe，与网络 grpc listener 分开。
+  # Linux 为无 . / .. 的绝对路径；Windows 见下方示例；与 Agent manifest.management_socket 相同，省略/null 可不启动。
+  # Linux 父目录需可写，socket 为 0600；Windows Pipe 仅当前用户/SYSTEM 可访问，不接受远端连接。
+  # Windows 管理地址示例：management_socket: '\\.\pipe\gmv-stream-management'
   management_socket: /run/gmv/stream-management.sock
   http:
     # 本机 HTTP listener 的 IP:端口；端口为 1..65535，不得与 gRPC 或媒体端口/范围冲突。

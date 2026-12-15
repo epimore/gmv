@@ -9,7 +9,7 @@ use base::log::{debug, error, info, warn};
 use base::logger;
 use base::logger::episode::{EpisodeDecision, FailureEpisode};
 use base::utils::rt::{GlobalRuntime, RuntimeType};
-use gmv_nodec::component_management::{UnsupportedDrainOwner, serve_uds};
+use gmv_nodec::component_management::{UnsupportedDrainOwner, serve_local};
 use sha2::{Digest, Sha256};
 
 use crate::api::v2::ApiV2;
@@ -106,7 +106,7 @@ pub async fn start_guard(
         ));
         let management_cancel = runtime.cancel.clone();
         runtime.spawn("guard-component-management", async move {
-            if let Err(error) = serve_uds(&socket, owner, management_cancel).await {
+            if let Err(error) = serve_local(&socket, owner, management_cancel).await {
                 base::log::error!("Guard component management failed: {error}");
                 GlobalRuntime::request_shutdown_with_error();
             }

@@ -16,7 +16,7 @@ use crate::guard_integration::{
     init_guard_event_sender,
 };
 use crate::register::core::Register;
-use gmv_nodec::component_management::{UnsupportedDrainOwner, serve_uds};
+use gmv_nodec::component_management::{UnsupportedDrainOwner, serve_local};
 use gmv_nodec::{NodeReporter, NodeReporterConfig, generate_instance_id};
 use gmv_protocol::common::v1::{Endpoint, EndpointMode};
 use gmv_protocol::guard::v1::NodeResourceSnapshot;
@@ -134,7 +134,7 @@ impl
                 let owner = Arc::new(UnsupportedDrainOwner::new(management_component_id));
                 let management_cancel = service_rt.cancel.clone();
                 if let Err(err) = service_rt.spawn("session-component-management", async move {
-                    if let Err(error) = serve_uds(&socket, owner, management_cancel).await {
+                    if let Err(error) = serve_local(&socket, owner, management_cancel).await {
                         error!("session component management failed: {error}");
                         GlobalRuntime::request_shutdown_with_error();
                     }

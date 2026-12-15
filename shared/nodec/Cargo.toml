@@ -17,4 +17,8 @@ tokio-stream = "0.1"
 uuid = { version = "1.23", features = ["v7"] }
 
 [dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading"] }

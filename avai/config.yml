@@ -28,8 +28,9 @@ server:
   installation_id: local-installation
   # 非空本机组件 ID；须与 Agent manifest 对应 component_id 一致，不是 Guard 注册 node_id。
   management_component_id: avai
-  # 本机组件/模型管理 gRPC over Unix socket 的绝对规范路径，不含 . 或 ..；对应 Agent manifest 的 management_socket。
-  # 父目录需预先具备运行用户写权限；socket 权限为 0600，Agent 需有访问权限。当前管理实现仅支持 Unix，不能直接替换成 TCP URL 或 Windows Pipe。
+  # 本机组件/模型/反馈管理 gRPC；Linux 为无 . / .. 的绝对 UDS 路径，Windows 为本机 Named Pipe；对应 Agent manifest.management_socket。
+  # Linux 父目录需可写、socket 为 0600；Windows Pipe 只允许当前用户/SYSTEM，拒绝远端；不接受 TCP URL 或普通 Windows 文件路径。
+  # Windows 管理地址示例：management_socket: '\\.\pipe\gmv-avai-management'
   management_socket: /run/gmv/avai-management.sock
   # 非空主机 ID；与同机 Agent host_id 一致，多台 Host 的 ID 应各自稳定且不同。
   host_id: local-host

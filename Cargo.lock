@@ -1523,11 +1523,14 @@ dependencies = [
  "base",
  "base_rpc",
  "gmv-protocol",
+ "hyper-util",
  "sys_metrics",
  "tokio",
  "tokio-stream",
  "tonic",
+ "tower",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

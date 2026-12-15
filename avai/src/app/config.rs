@@ -205,13 +205,7 @@ impl CheckFromConf for ServerConf {
             ));
         }
         if let Some(socket) = &self.management_socket
-            && (!socket.is_absolute()
-                || socket.components().any(|part| {
-                    matches!(
-                        part,
-                        std::path::Component::CurDir | std::path::Component::ParentDir
-                    )
-                }))
+            && !gmv_nodec::component_management::local_transport::valid_management_endpoint(socket)
         {
             return Err(FieldCheckError::BizError(
                 "server.management_socket must be an absolute normalized path".to_string(),

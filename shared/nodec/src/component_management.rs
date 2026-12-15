@@ -1,5 +1,10 @@
+#[cfg(unix)]
+use std::path::PathBuf;
+
+pub mod local_transport;
+
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -888,6 +893,27 @@ impl<O: ComponentDrainOwner> ComponentManagement for ComponentManagementRpc<O> {
 }
 
 #[cfg(unix)]
+pub use serve_uds as serve_local;
+
+#[cfg(windows)]
+pub async fn serve_local<O: ComponentDrainOwner>(
+    socket: &Path,
+    owner: Arc<O>,
+    cancel: CancellationToken,
+) -> base::exception::GlobalResult<()> {
+    let owned = local_transport::OwnedLocalListener::bind(socket).await?;
+    let incoming = owned.incoming();
+    let result = tonic::transport::Server::builder()
+        .add_service(ComponentManagementServer::new(ComponentManagementRpc::new(
+            owner,
+        )))
+        .serve_with_incoming_shutdown(incoming, async move { cancel.cancelled().await })
+        .await;
+    owned.cleanup()?;
+    result.map_err(|error| base::exception::GlobalError::from_external_error(error, |_| {}))
+}
+
+#[cfg(unix)]
 pub async fn serve_uds<O: ComponentDrainOwner>(
     socket: &Path,
     owner: Arc<O>,
@@ -1032,8 +1058,11 @@ fn io_error(error: std::io::Error) -> base::exception::GlobalError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    #[cfg(unix)]
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    #[cfg(unix)]
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(1);
 
     fn probe_request(component_id: &str) -> ComponentProbeRequest {
