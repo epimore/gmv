@@ -1,10 +1,11 @@
 <template>
   <div class="page-grid viewport-card-page has-summary-cards" v-loading="loading">
-    <MetricCard class="span-3" label="就绪节点" :value="readyCount" trend="可调度" :hint="`${nodes.length} 个节点`" />
-    <MetricCard class="span-3" label="异常节点" :value="warningCount" trend="需关注" hint="健康或调度异常" />
-    <MetricCard class="span-3" label="离线节点" :value="offlineCount" trend="连接中断" hint="离线" />
-    <MetricCard class="span-3" label="当前任务" :value="currentTaskCount" :trend="`执行 ${runningTaskCount}`"
-      :hint="`排队 ${queuedTaskCount}`" />
+    <MetricCard class="span-3" label="就绪节点" :value="nodesAvailable ? readyCount : '—'" trend="可调度" :hint="nodesAvailable ? `${nodes.length} 个节点` : '节点状态暂不可用'" />
+    <MetricCard class="span-3" label="异常节点" :value="nodesAvailable ? warningCount : '—'" trend="需关注" hint="健康或调度异常" />
+    <MetricCard class="span-3" label="离线节点" :value="nodesAvailable ? offlineCount : '—'" trend="连接中断" hint="离线" />
+    <MetricCard class="span-3" label="当前任务" :value="nodesAvailable && leasesAvailable ? currentTaskCount : '—'"
+      :trend="nodesAvailable && leasesAvailable ? `执行 ${runningTaskCount}` : '暂不可用'"
+      :hint="nodesAvailable && leasesAvailable ? `排队 ${queuedTaskCount}` : '无法确认节点的租约负载'" />
 
     <GlassPanel class="span-12 fill-panel">
       <div class="health-tabs-wrap">
@@ -16,7 +17,7 @@
                 aria-label="任务拥堵查询条件">
                 <el-form-item label="类型">
                   <el-select v-model="taskFilterDraft.kind" clearable placeholder="全部类型">
-                    <el-option v-for="kind in kindOptions" :key="kind" :label="kind" :value="kind" />
+                    <el-option v-for="kind in kindOptions" :key="kind" :label="nodeKindLabel(kind)" :value="kind" />
                   </el-select>
                 </el-form-item>
                 <el-form-item label="监控状态">
@@ -38,13 +39,15 @@
             </div>
 
             <div class="health-tab-body">
-              <div v-if="taskPageRows.length" class="node-load-list" role="list" aria-label="节点任务负载">
+              <el-empty v-if="!nodesAvailable" description="节点状态暂不可用" />
+              <el-empty v-else-if="!leasesAvailable" description="租约数据暂不可用，仍可查看节点矩阵" />
+              <div v-else-if="taskPageRows.length" class="node-load-list" role="list" aria-label="节点任务负载">
                 <article v-for="item in taskPageRows" :key="item.node.node_id" class="node-load-row"
                   :class="`is-${item.alertLevel}`" :data-node-id="item.node.node_id"
                   :data-alert-level="item.alertLevel" role="listitem">
                   <div class="node-load-identity">
                     <b class="code">{{ item.node.node_id }}</b>
-                    <small>{{ item.node.kind }}</small>
+                    <small>{{ nodeKindLabel(item.node.kind) }}</small>
                   </div>
                   <div class="node-load-state">
                     <StatusPill :label="item.node.health_label" :tone="item.node.health" />
@@ -78,7 +81,7 @@
                 aria-label="节点矩阵查询条件">
                 <el-form-item label="类型">
                   <el-select v-model="matrixFilterDraft.kind" clearable placeholder="全部类型">
-                    <el-option v-for="kind in kindOptions" :key="kind" :label="kind" :value="kind" />
+                    <el-option v-for="kind in kindOptions" :key="kind" :label="nodeKindLabel(kind)" :value="kind" />
                   </el-select>
                 </el-form-item>
                 <el-form-item label="监控状态">
@@ -101,14 +104,18 @@
 
             <div class="health-tab-body">
               <el-table class="node-matrix-table" :data="matrixPageRows" height="100%" highlight-current-row
-                empty-text="暂无符合条件的节点" @row-click="openNodeDetail">
+                :empty-text="!nodesAvailable ? '节点状态暂不可用' : nodes.length ? '暂无符合条件的节点' : '暂无已知节点'" @row-click="openNodeDetail">
                 <el-table-column prop="node_id" label="节点 ID" min-width="170" show-overflow-tooltip />
-                <el-table-column prop="kind" label="类型" min-width="130" show-overflow-tooltip />
+                <el-table-column label="类型" min-width="105" show-overflow-tooltip><template #default="{ row }">
+                    {{ nodeKindLabel(row.kind) }}</template></el-table-column>
                 <el-table-column label="协议" min-width="110" show-overflow-tooltip><template #default="{ row }">{{ row.protocol || '-'
                     }}</template></el-table-column>
+                <el-table-column prop="connection_label" label="连接" min-width="100" />
                 <el-table-column label="健康" min-width="110"><template #default="{ row }">
                     <StatusPill :label="row.health_label" :tone="row.health" />
                   </template></el-table-column>
+                <el-table-column label="最后心跳" min-width="175"><template #default="{ row }">
+                    {{ formatDateTime(row.last_seen_at_ms) }}</template></el-table-column>
                 <el-table-column label="CPU" min-width="145"><template #default="{ row }"><el-progress
                       :percentage="Math.round(row.host_metrics.cpu_usage_percent)" /></template></el-table-column>
                 <el-table-column label="内存" min-width="145"><template #default="{ row }"><el-progress
@@ -136,13 +143,13 @@
           <div class="node-detail-field is-wide"><span class="node-detail-label">节点 ID</span><b
               class="node-detail-value code">{{ selected.node_id }}</b></div>
           <div class="node-detail-field is-wide"><span class="node-detail-label">类型</span><b
-              class="node-detail-value">{{ selected.kind || '-' }}</b></div>
+              class="node-detail-value">{{ nodeKindLabel(selected.kind) || '-' }}</b></div>
           <div class="node-detail-field is-wide"><span class="node-detail-label">协议</span><b
               class="node-detail-value">{{ selected.protocol || '-' }}</b></div>
           <div class="node-detail-field"><span class="node-detail-label">健康</span><div class="node-detail-value">
               <StatusPill :label="selected.health_label" :tone="selected.health" />
             </div></div>
-          <div class="node-detail-field"><span class="node-detail-label">连接</span><b
+          <div class="node-detail-field"><span class="node-detail-label">{{ selected.kind === 'gmv-center-agent' ? 'Agent → Guard' : '连接' }}</span><b
               class="node-detail-value">{{ selected.connection_label }}</b></div>
           <div class="node-detail-field"><span class="node-detail-label">调度</span><b
               class="node-detail-value">{{ selected.scheduling_label }}</b></div>
@@ -156,6 +163,14 @@
               class="node-detail-value">{{ selected.host_metrics.process_threads }}</b></div>
           <div class="node-detail-field is-wide"><span class="node-detail-label">最后心跳</span><b
               class="node-detail-value">{{ formatDateTime(selected.last_seen_at_ms) }}</b></div>
+          <div v-if="selected.kind === 'avai'" class="node-detail-field is-wide">
+            <span class="node-detail-label">AVAI 运行任务</span><b class="node-detail-value">{{ avaiRunningTasks }}</b>
+          </div>
+          <div v-if="selected.kind === 'gmv-center-agent'" class="node-detail-field is-wide is-stacked">
+            <span class="node-detail-label">Agent → Center</span><div class="node-detail-value">
+              <StatusPill :label="centerLink.label" :tone="centerLink.tone" />
+            </div>
+          </div>
           <div class="node-detail-field is-wide is-stacked"><span class="node-detail-label">Load（1m / 5m / 15m）</span><b
               class="node-detail-value">{{ selected.host_metrics.load_average_1m.toFixed(2) }} / {{
                 selected.host_metrics.load_average_5m.toFixed(2) }} / {{ selected.host_metrics.load_average_15m.toFixed(2) }}</b></div>
@@ -182,21 +197,21 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import { ElMessage } from 'element-plus';
-import { errorMessage, listLeases, listNodes, type LeaseInfo, type NodeInfo } from '@/api/client';
+import { listAvaiInstallations, listLeases, listNodes, type AvaiInstallationInfo, type LeaseInfo, type NodeInfo } from '@/api/client';
 import GlassPanel from '@/components/GlassPanel.vue';
 import MetricCard from '@/components/MetricCard.vue';
 import StatusPill from '@/components/StatusPill.vue';
 import { formatDateTime } from '@/utils/dateTime';
-
-type AlertLevel = 'offline' | 'warning' | 'ready';
+import { nodeHealthLevel, nodeKindLabel, type NodeHealthLevel } from '@/utils/nodeHealth';
 interface NodeTaskLoad {
   node: NodeInfo;
   running: number;
   queued: number;
   total: number;
-  alertLevel: AlertLevel;
+  alertLevel: NodeHealthLevel;
 }
 
 interface NodeFilters {
@@ -209,11 +224,16 @@ const PAGE_SIZE = 10;
 const naturalCollator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
 
 const loading = ref(false);
+const route = useRoute();
 const leases = ref<LeaseInfo[]>([]);
 const nodes = ref<NodeInfo[]>([]);
+const nodesAvailable = ref(false);
+const leasesAvailable = ref(false);
 const selected = ref<NodeInfo>();
 const nodeDetailVisible = ref(false);
-const activeTab = ref<'tasks' | 'matrix'>('tasks');
+const activeTab = ref<'tasks' | 'matrix'>('matrix');
+const agentStatus = ref<AvaiInstallationInfo>();
+const agentStatusLoading = ref(false);
 const taskPage = ref(1);
 const matrixPage = ref(1);
 const taskFilterDraft = reactive<NodeFilters>({ kind: '', health: '', nodeId: '' });
@@ -221,14 +241,8 @@ const taskFilters = reactive<NodeFilters>({ kind: '', health: '', nodeId: '' });
 const matrixFilterDraft = reactive<NodeFilters>({ kind: '', health: '', nodeId: '' });
 const matrixFilters = reactive<NodeFilters>({ kind: '', health: '', nodeId: '' });
 
-function alertLevel(node: NodeInfo): AlertLevel {
-  if (node.health === 'OFFLINE' || node.connection !== 'CONNECTED') return 'offline';
-  if (node.health !== 'READY' || node.scheduling !== 'ENABLED') return 'warning';
-  return 'ready';
-}
-
 function compareNodes(left: NodeInfo, right: NodeInfo) {
-  const alertPriority = Number(alertLevel(left) === 'ready') - Number(alertLevel(right) === 'ready');
+  const alertPriority = Number(nodeHealthLevel(left) === 'ready') - Number(nodeHealthLevel(right) === 'ready');
   return alertPriority
     || naturalCollator.compare(left.kind, right.kind)
     || naturalCollator.compare(left.node_id, right.node_id);
@@ -252,7 +266,7 @@ const nodeLoads = computed<NodeTaskLoad[]>(() => {
   return nodes.value
     .map((node) => {
       const count = counts.get(node.node_id) ?? { running: 0, queued: 0 };
-      return { node, ...count, total: count.running + count.queued, alertLevel: alertLevel(node) };
+      return { node, ...count, total: count.running + count.queued, alertLevel: nodeHealthLevel(node) };
     })
     .sort((left, right) => compareNodes(left.node, right.node));
 });
@@ -275,6 +289,22 @@ const runningTaskCount = computed(() => nodeLoads.value.reduce((sum, item) => su
 const queuedTaskCount = computed(() => nodeLoads.value.reduce((sum, item) => sum + item.queued, 0));
 const currentTaskCount = computed(() => runningTaskCount.value + queuedTaskCount.value);
 const businessMetrics = computed(() => selected.value ? Object.entries(selected.value.business_metrics).map(([key, value]) => key + '=' + value).join(', ') || '-' : '-');
+const avaiRunningTasks = computed(() => {
+  if (selected.value?.connection !== 'CONNECTED' || selected.value.health === 'OFFLINE') return '节点离线，当前值不可用';
+  return selected.value.business_metrics.running_tasks ?? '未上报';
+});
+const centerLink = computed(() => {
+  if (agentStatusLoading.value) return { label: '查询中', tone: 'info' };
+  if (!agentStatus.value?.status_available) return { label: '状态不可用', tone: 'info' };
+  if (agentStatus.value.stale) return { label: '状态已过期', tone: 'warning' };
+  switch (agentStatus.value.center_connection) {
+    case 'CONNECTED': return { label: 'MQTT 已连接，Center 就绪未确认', tone: 'info' };
+    case 'CONNECTING': return { label: '正在连接 MQTT', tone: 'warning' };
+    case 'DEGRADED': return { label: 'MQTT 连接异常', tone: 'warning' };
+    case 'DISABLED': return { label: '未启用 Center 连接', tone: 'info' };
+    default: return { label: '状态未知', tone: 'info' };
+  }
+});
 const nodeDetailTitle = computed(() => `实例围栏 · ${selected.value?.display_name || selected.value?.node_id || '-'}`);
 
 function taskWidth(count: number) { return `${count / maxTaskCount.value * 100}%`; }
@@ -291,16 +321,43 @@ async function load() {
   loading.value = true;
   try {
     const selectedNodeId = selected.value?.node_id;
-    const [nextLeases, nextNodes] = await Promise.all([listLeases(), listNodes()]);
-    leases.value = nextLeases;
-    nodes.value = nextNodes;
-    selected.value = nextNodes.find((node) => node.node_id === selectedNodeId) ?? nextNodes[0];
-  } catch (error) {
-    ElMessage.error(errorMessage(error, '系统健康数据加载失败'));
+    const [nextNodes, nextLeases] = await Promise.allSettled([listNodes(), listLeases()]);
+    nodesAvailable.value = nextNodes.status === 'fulfilled';
+    leasesAvailable.value = nextLeases.status === 'fulfilled';
+    nodes.value = nextNodes.status === 'fulfilled' ? nextNodes.value : [];
+    leases.value = nextLeases.status === 'fulfilled' ? nextLeases.value : [];
+    selected.value = nodes.value.find((node) => node.node_id === selectedNodeId);
+    if (!selected.value) nodeDetailVisible.value = false;
+    if (!nodesAvailable.value || !leasesAvailable.value) ElMessage.warning('部分系统健康数据暂不可用');
   } finally {
     loading.value = false;
   }
 }
+
+watch(() => route.query.kind, (kind) => {
+  matrixFilterDraft.kind = typeof kind === 'string' ? kind : '';
+  queryMatrixFilters();
+  activeTab.value = 'matrix';
+}, { immediate: true });
+
+watch([nodeDetailVisible, selected], async ([visible, node], _previous, onCleanup) => {
+  agentStatus.value = undefined;
+  agentStatusLoading.value = false;
+  if (!visible || node?.kind !== 'gmv-center-agent' || node.connection !== 'CONNECTED') return;
+  let cancelled = false;
+  onCleanup(() => { cancelled = true; });
+  agentStatusLoading.value = true;
+  try {
+    const installations = await listAvaiInstallations();
+    if (!cancelled) agentStatus.value = installations.find((installation) =>
+      installation.gmv_center_agent_nodes.some((agent) =>
+        agent.node_id === node.node_id && agent.instance_id === node.instance_id));
+  } catch {
+    if (!cancelled) agentStatus.value = undefined;
+  } finally {
+    if (!cancelled) agentStatusLoading.value = false;
+  }
+});
 
 onMounted(() => { void load(); });
 </script>

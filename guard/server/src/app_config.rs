@@ -211,6 +211,7 @@ fn parse_allowed_node_kind(kind: &str) -> Option<(crate::core::NodeKind, &'stati
         "session-onvif" => Some((crate::core::NodeKind::Session, "session-onvif")),
         "stream" => Some((crate::core::NodeKind::Stream, "stream")),
         "avai" => Some((crate::core::NodeKind::Avai, "avai")),
+        "gmv-center-agent" => Some((crate::core::NodeKind::GmvCenterAgent, "gmv-center-agent")),
         _ => None,
     }
 }
@@ -755,10 +756,16 @@ mod tests {
     fn allowed_node_kind_accepts_uppercase_canonical_values() {
         let config = RegistryConfig {
             node_check_enabled: true,
-            allowed_nodes: vec![AllowedNodeConfig {
-                id: "session-gb-1".to_string(),
-                kind: "SESSION-GB28181".to_string(),
-            }],
+            allowed_nodes: vec![
+                AllowedNodeConfig {
+                    id: "session-gb-1".to_string(),
+                    kind: "SESSION-GB28181".to_string(),
+                },
+                AllowedNodeConfig {
+                    id: "agent-1".to_string(),
+                    kind: "GMV-CENTER-AGENT".to_string(),
+                },
+            ],
         };
 
         config.validate().unwrap();
@@ -766,6 +773,9 @@ mod tests {
         let node = policy.allowed_nodes.get("session-gb-1").unwrap();
         assert_eq!(node.kind, crate::core::NodeKind::Session);
         assert_eq!(node.service, "session-gb28181");
+        let agent = policy.allowed_nodes.get("agent-1").unwrap();
+        assert_eq!(agent.kind, crate::core::NodeKind::GmvCenterAgent);
+        assert_eq!(agent.service, "gmv-center-agent");
     }
 
     #[test]

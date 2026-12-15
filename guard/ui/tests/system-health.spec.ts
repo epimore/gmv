@@ -108,11 +108,12 @@ test('系统健康按页签查询、排序并分页展示节点', async ({ page 
   await page.goto('/system/health');
 
   await expect(page.getByRole('heading', { name: '系统健康', level: 1 })).toBeVisible();
-  await expect(page.getByRole('tab', { name: '任务拥堵' })).toHaveAttribute('aria-selected', 'true');
-  await expect(page.getByRole('tab', { name: '节点矩阵' })).toHaveAttribute('aria-selected', 'false');
+  await expect(page.getByRole('tab', { name: '节点矩阵' })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tab', { name: '任务拥堵' })).toHaveAttribute('aria-selected', 'false');
   await expect(page.locator('.el-drawer')).not.toBeVisible();
   await expect(page.getByRole('menuitem', { name: '节点监控' })).toHaveCount(0);
 
+  await page.getByRole('tab', { name: '任务拥堵' }).click();
   const taskPanel = page.getByRole('tabpanel', { name: '任务拥堵' });
   const taskFilters = taskPanel.locator('.task-filters');
   await expect(taskFilters.locator('.el-form-item')).toHaveCount(4);
@@ -210,7 +211,9 @@ test('系统健康按页签查询、排序并分页展示节点', async ({ page 
     '节点 ID',
     '类型',
     '协议',
+    '连接',
     '健康',
+    '最后心跳',
     'CPU',
     '内存',
     '磁盘 IO',
@@ -261,4 +264,78 @@ test('系统健康按页签查询、排序并分页展示节点', async ({ page 
     scrollWidth: document.documentElement.scrollWidth,
   }));
   expect(layout.scrollWidth).toBe(layout.innerWidth);
+});
+
+test('Dashboard 的常规服务状态可跳转到 AVAI 节点详情', async ({ page }) => {
+  await mockSystemHealth(page);
+  await page.route('**/api/v2/integrations/outbox?limit=200', (route) => route.fulfill({ json: [] }));
+  await page.route('**/api/v2/nodes', (route) => route.fulfill({ json: [
+    node('session-1', 'READY', 'CONNECTED', 'ENABLED', 'session'),
+    node('stream-1', 'OFFLINE', 'DISCONNECTED', 'DISABLED'),
+    { ...node('avai-1', 'READY', 'CONNECTED', 'ENABLED', 'avai'), business_metrics: { running_tasks: '0' } },
+    node('avai-2', 'READY', 'CONNECTED', 'ENABLED', 'avai'),
+    node('agent-1', 'READY', 'CONNECTED', 'ENABLED', 'gmv-center-agent'),
+  ] }));
+  await page.goto('/dashboard');
+
+  for (const kind of ['Session', 'Stream', 'AVAI', 'Agent']) {
+    await expect(page.getByRole('button', { name: new RegExp(`^${kind} 就绪`) })).toBeVisible();
+  }
+  await expect(page.getByRole('button', { name: /^Stream 就绪/ })).toContainText('离线 1');
+  await expect(page.getByRole('button', { name: /智能分析/ })).toHaveCount(0);
+  await page.getByRole('button', { name: /^AVAI 就绪/ }).click();
+  await expect(page).toHaveURL(/\/system\/health\?kind=avai$/);
+  await expect(page.getByRole('row', { name: /stream-1/ })).toHaveCount(0);
+  const drawer = page.locator('.el-drawer');
+  await page.getByRole('row', { name: /avai-1/ }).click();
+  await expect(drawer.locator('.node-detail-field').filter({ hasText: 'AVAI 运行任务' })).toContainText('0');
+  await drawer.getByRole('button', { name: '关闭' }).click();
+  await page.getByRole('row', { name: /avai-2/ }).click();
+  await expect(drawer.locator('.node-detail-field').filter({ hasText: 'AVAI 运行任务' })).toContainText('未上报');
+});
+
+test('节点与租约独立加载，Agent 状态按实例显示', async ({ page }) => {
+  await mockSystemHealth(page);
+  const agent = node('agent-1', 'READY', 'CONNECTED', 'ENABLED', 'gmv-center-agent');
+  let failNodes = false;
+  let snapshotInstance = 'previous-instance';
+  let stale = false;
+  let centerConnection = 'CONNECTED';
+  await page.route('**/api/v2/nodes', (route) => failNodes
+    ? route.fulfill({ status: 503, json: {} })
+    : route.fulfill({ json: [agent] }));
+  await page.route('**/api/v2/leases', (route) => route.fulfill({ status: 503, json: {} }));
+  await page.route('**/api/v2/avai/installations', (route) => route.fulfill({ json: [{
+    gmv_center_agent_nodes: [{ node_id: agent.node_id, instance_id: snapshotInstance }],
+    center_connection: centerConnection, status_available: true, stale,
+  }] }));
+  await page.goto('/system/health');
+  await page.getByRole('tab', { name: '任务拥堵' }).click();
+  await expect(page.getByText('租约数据暂不可用，仍可查看节点矩阵')).toBeVisible();
+  await page.getByRole('tab', { name: '节点矩阵' }).click();
+
+  const drawer = page.locator('.el-drawer');
+  await page.getByRole('row', { name: /agent-1/ }).click();
+  await expect(drawer.locator('.node-detail-field').filter({ hasText: 'Agent → Guard' })).toContainText('已连接');
+  await expect(drawer.getByText('状态不可用', { exact: true })).toBeVisible();
+  await drawer.getByRole('button', { name: '关闭' }).click();
+  snapshotInstance = agent.instance_id;
+  stale = true;
+  await page.getByRole('row', { name: /agent-1/ }).click();
+  await expect(drawer.getByText('状态已过期', { exact: true })).toBeVisible();
+  await drawer.getByRole('button', { name: '关闭' }).click();
+  stale = false;
+  await page.getByRole('row', { name: /agent-1/ }).click();
+  await expect(drawer.getByText('MQTT 已连接，Center 就绪未确认')).toBeVisible();
+  await drawer.getByRole('button', { name: '关闭' }).click();
+  centerConnection = 'DEGRADED';
+  await page.getByRole('row', { name: /agent-1/ }).click();
+  await expect(drawer.getByText('MQTT 连接异常')).toBeVisible();
+  await expect(drawer.locator('.node-detail-field').filter({ hasText: 'Agent → Guard' })).toContainText('已连接');
+  await drawer.getByRole('button', { name: '关闭' }).click();
+
+  failNodes = true;
+  await page.getByRole('button', { name: '刷新', exact: true }).click();
+  await expect(page.getByRole('tabpanel', { name: '节点矩阵' }).getByText('节点状态暂不可用')).toBeVisible();
+  await expect(page.getByRole('row', { name: /agent-1/ })).toHaveCount(0);
 });

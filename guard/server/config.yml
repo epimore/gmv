@@ -88,9 +88,8 @@ guard:
   # 节点注册准入；不等于 GMVC 用户权限或 MQTT Broker ACL。
   registry:
     node_check_enabled: true # true时仅允许allowed_nodes中声明的节点注册
-    # 当前 kind 配置解析仅支持下列四类；node_check_enabled=true 时对 Agent 也不豁免，尚不能用本清单放行 GMV-CENTER-AGENT。
-    # 每项 id/kind 非空、id 唯一；kind 为 SESSION-GB28181/SESSION-ONVIF/STREAM/AVAI，大小写不敏感。
-    # GB28181 id 对应 Session.server.session.domain_id，Stream id 对应 server.name，AVAI id 对应 server.node_id。
+    # 每项 id/kind 非空、id 唯一；kind 为 SESSION-GB28181/SESSION-ONVIF/STREAM/AVAI/GMV-CENTER-AGENT，大小写不敏感。
+    # GB28181 id 对应 Session.server.session.domain_id，Stream id 对应 server.name，AVAI id 对应 server.node_id，Agent id 对应 Agent 的 node_id。
     allowed_nodes:
       - id: "51010000002000000001"
         kind: SESSION-GB28181 # SESSION-GB28181 | SESSION-ONVIF | STREAM | AVAI
@@ -100,6 +99,8 @@ guard:
         kind: STREAM # SESSION-GB28181 | SESSION-ONVIF | STREAM | AVAI
       - id: "avai-node-1"
         kind: AVAI
+      # - id: "agent-node-1"
+      #   kind: GMV-CENTER-AGENT
 
   # Guard 自有业务数据库；与 Session 业务库、GMVC MySQL、Agent/AVAI SQLite 是不同 owner。
   database:

@@ -26,6 +26,27 @@
       :hint="item.hint"
     />
 
+    <GlassPanel class="span-12" title="注册服务状态" subtitle="按 Guard 节点类型汇总 · 点击查看节点和最近心跳">
+      <el-empty v-if="!nodesAvailable" description="节点状态暂不可用" />
+      <el-empty v-else-if="!serviceGroups.length" description="暂无已知节点" />
+      <div v-else class="capability-grid">
+        <button
+          v-for="group in serviceGroups"
+          :key="group.kind"
+          class="capability-card"
+          type="button"
+          @click="router.push({ path: '/system/health', query: { kind: group.kind } })"
+        >
+          <b>{{ nodeKindLabel(group.kind) }}</b>
+          <div class="capability-foot">
+            <StatusPill :label="`就绪 ${group.ready}`" tone="ready" />
+            <StatusPill :label="`异常 ${group.warning}`" :tone="group.warning ? 'warning' : 'info'" />
+            <StatusPill :label="`离线 ${group.offline}`" :tone="group.offline ? 'offline' : 'info'" />
+          </div>
+        </button>
+      </div>
+    </GlassPanel>
+
     <GlassPanel
       class="span-7"
       title="边端能力矩阵"
@@ -153,6 +174,7 @@ import GlassPanel from "@/components/GlassPanel.vue";
 import MetricCard from "@/components/MetricCard.vue";
 import StatusPill from "@/components/StatusPill.vue";
 import { useExperimentalFeaturesStore } from "@/stores/experimentalFeatures";
+import { nodeHealthLevel, nodeKindLabel, type NodeHealthLevel } from "@/utils/nodeHealth";
 import { formatDateTime } from "@/utils/dateTime";
 
 type Tone = "ready" | "warning" | "danger" | "info";
@@ -198,11 +220,21 @@ const eventsAvailable = ref(true);
 
 const readyNodes = computed(() => nodes.value.filter(isNodeReady));
 const offlineNodes = computed(() =>
-  nodes.value.filter((node) => node.connection !== "CONNECTED" || node.health === "OFFLINE"),
+  nodes.value.filter((node) => nodeHealthLevel(node) === "offline"),
 );
 const degradedNodes = computed(() =>
-  nodes.value.filter((node) => !isNodeReady(node) && !offlineNodes.value.includes(node)),
+  nodes.value.filter((node) => nodeHealthLevel(node) === "warning"),
 );
+const serviceGroups = computed(() => {
+  const groups = new Map<string, Record<NodeHealthLevel, number>>();
+  for (const node of nodes.value) {
+    const counts = groups.get(node.kind) ?? { ready: 0, warning: 0, offline: 0 };
+    counts[nodeHealthLevel(node)] += 1;
+    groups.set(node.kind, counts);
+  }
+  return [...groups].map(([kind, counts]) => ({ kind, ...counts }))
+    .sort((left, right) => nodeKindLabel(left.kind).localeCompare(nodeKindLabel(right.kind)));
+});
 const runningAiTasks = computed(() => aiTasks.value.filter((item) => item.state === "running"));
 const activeLeases = computed(() =>
   leases.value.filter((item) => item.state === "allocated" || item.state === "confirmed"),
@@ -493,9 +525,7 @@ const recentAlertsSubtitle = computed(() =>
 );
 
 function isNodeReady(node: NodeInfo): boolean {
-  return (
-    node.connection === "CONNECTED" && node.health === "READY" && node.scheduling === "ENABLED"
-  );
+  return nodeHealthLevel(node) === "ready";
 }
 function nodeMatches(node: NodeInfo, terms: string[]): boolean {
   const source = [node.kind, node.service, node.protocol, ...node.capabilities]

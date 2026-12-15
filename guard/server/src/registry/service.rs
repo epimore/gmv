@@ -290,4 +290,37 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn agent_registration_requires_matching_allowlist_entry() {
+        let registry = RegistryService::with_policy(
+            InMemoryGuardStore::default(),
+            RegistryPolicy {
+                node_check_enabled: true,
+                allowed_nodes: std::collections::HashMap::from([(
+                    "domain-1".to_string(),
+                    AllowedNode {
+                        kind: NodeKind::GmvCenterAgent,
+                        service: "gmv-center-agent".to_string(),
+                    },
+                )]),
+            },
+        );
+        let mut unlisted = request("instance-a", NodeKind::GmvCenterAgent, false);
+        unlisted.identity.node_id = "agent-unlisted".to_string();
+        assert!(matches!(
+            registry.register(unlisted),
+            Err(GuardError::InvalidIdentity(_))
+        ));
+        assert!(matches!(
+            registry.register(request("instance-a", NodeKind::Stream, false)),
+            Err(GuardError::InvalidIdentity(_))
+        ));
+        assert_eq!(
+            registry
+                .register(request("instance-a", NodeKind::GmvCenterAgent, false))
+                .unwrap(),
+            RegisterDecision::Accepted
+        );
+    }
 }

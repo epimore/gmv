@@ -159,6 +159,9 @@ impl NodeControlHub {
         if snapshot.host_id != host_id {
             return Err("gmv-center-agent status host mismatch".to_string());
         }
+        if snapshot.gmv_center_agent_instance_id != expected_instance_id {
+            return Err("gmv-center-agent status instance mismatch".to_string());
+        }
         Ok(snapshot)
     }
 
@@ -936,6 +939,7 @@ mod tests {
                 payload: GmvCenterAgentStatusSnapshot {
                     installation_id: "installation-1".to_string(),
                     host_id: "host-1".to_string(),
+                    gmv_center_agent_instance_id: "instance-1".to_string(),
                     center_connection: CenterConnectionState::Connected as i32,
                     ..GmvCenterAgentStatusSnapshot::default()
                 }
@@ -976,48 +980,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gmv_center_agent_query_rejects_a_snapshot_for_another_installation() {
-        let hub = NodeControlHub::default();
-        let (sender, mut receiver) = mpsc::channel(1);
-        hub.attach(&owner(), sender);
-        let query_hub = hub.clone();
-        let query = base::tokio::spawn(async move {
-            query_hub
-                .query_gmv_center_agent_status(
-                    "gmv-center-agent-1",
-                    "instance-1",
-                    "installation-1",
-                    "host-1",
-                    Duration::from_secs(1),
-                )
-                .await
-        });
-        let outbound = receiver.recv().await.unwrap().unwrap();
-        let guard_to_node_message::Payload::Command(command) = outbound.payload.unwrap() else {
-            panic!("expected gmv_center_agent status command");
-        };
-        hub.resolve(
-            "gmv-center-agent-1",
-            CommandResult {
-                command_id: command.command_id,
-                status: CommandStatus::Succeeded as i32,
-                payload: GmvCenterAgentStatusSnapshot {
-                    installation_id: "installation-2".to_string(),
-                    host_id: "host-1".to_string(),
-                    ..GmvCenterAgentStatusSnapshot::default()
-                }
-                .encode_to_vec(),
-                ..CommandResult::default()
-            },
-        );
+    async fn gmv_center_agent_query_rejects_a_snapshot_with_a_mismatched_identity() {
+        for (installation, host, instance, reason) in [
+            (
+                "installation-2",
+                "host-1",
+                "instance-1",
+                "installation mismatch",
+            ),
+            ("installation-1", "host-2", "instance-1", "host mismatch"),
+            (
+                "installation-1",
+                "host-1",
+                "instance-2",
+                "instance mismatch",
+            ),
+        ] {
+            let hub = NodeControlHub::default();
+            let (sender, mut receiver) = mpsc::channel(1);
+            hub.attach(&owner(), sender);
+            let query_hub = hub.clone();
+            let query = base::tokio::spawn(async move {
+                query_hub
+                    .query_gmv_center_agent_status(
+                        "gmv-center-agent-1",
+                        "instance-1",
+                        "installation-1",
+                        "host-1",
+                        Duration::from_secs(1),
+                    )
+                    .await
+            });
+            let outbound = receiver.recv().await.unwrap().unwrap();
+            let guard_to_node_message::Payload::Command(command) = outbound.payload.unwrap() else {
+                panic!("expected gmv_center_agent status command");
+            };
+            hub.resolve(
+                "gmv-center-agent-1",
+                CommandResult {
+                    command_id: command.command_id,
+                    status: CommandStatus::Succeeded as i32,
+                    payload: GmvCenterAgentStatusSnapshot {
+                        installation_id: installation.to_string(),
+                        host_id: host.to_string(),
+                        gmv_center_agent_instance_id: instance.to_string(),
+                        ..GmvCenterAgentStatusSnapshot::default()
+                    }
+                    .encode_to_vec(),
+                    ..CommandResult::default()
+                },
+            );
 
-        assert!(
-            query
-                .await
-                .unwrap()
-                .unwrap_err()
-                .contains("installation mismatch")
-        );
-        assert!(hub.pending.lock().is_empty());
+            assert!(query.await.unwrap().unwrap_err().contains(reason));
+            assert!(hub.pending.lock().is_empty());
+        }
     }
 }
