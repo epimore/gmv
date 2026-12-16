@@ -294,6 +294,33 @@ test('Dashboard 的常规服务状态可跳转到 AVAI 节点详情', async ({ p
   await expect(drawer.locator('.node-detail-field').filter({ hasText: 'AVAI 运行任务' })).toContainText('未上报');
 });
 
+test('Dashboard 的 AVAI 能力卡区分节点接入和任务数据', async ({ page }) => {
+  await mockSystemHealth(page);
+  await page.addInitScript(() => localStorage.setItem('gmv.preview.experimental_features.admin', 'true'));
+  await page.route('**/api/v2/nodes', (route) => route.fulfill({ json: [
+    node('avai-1', 'READY', 'CONNECTED', 'ENABLED', 'avai'),
+  ] }));
+  await page.route('**/api/v2/integrations/outbox?limit=200', (route) => route.fulfill({ json: [] }));
+  await page.route('**/api/v2/events?*', (route) => route.fulfill({ json: { items: [] } }));
+  await page.route('**/api/v2/streams', (route) => route.fulfill({ json: [] }));
+  await page.route('**/api/v2/avai/installations', (route) => route.fulfill({ json: [] }));
+  let tasksAvailable = false;
+  await page.route('**/api/v2/ai/tasks', (route) => tasksAvailable
+    ? route.fulfill({ json: [] })
+    : route.fulfill({ status: 503, json: {} }));
+  await page.goto('/dashboard');
+
+  const avai = page.getByRole('button', { name: /AVAI · 智能分析/ });
+  await expect(avai).toContainText('节点已接入');
+  await expect(avai).toContainText('任务数据不可用');
+  await expect(avai).not.toContainText('运行 0 个任务');
+  tasksAvailable = true;
+  await page.getByRole('button', { name: '刷新状态' }).click();
+  await expect(avai).toContainText('运行 0 个任务');
+  await avai.click();
+  await expect(page).toHaveURL(/\/ai$/);
+});
+
 test('节点与租约独立加载，Agent 状态按实例显示', async ({ page }) => {
   await mockSystemHealth(page);
   const agent = node('agent-1', 'READY', 'CONNECTED', 'ENABLED', 'gmv-center-agent');
