@@ -8,7 +8,7 @@ use crate::auth::Secret;
 use crate::core::{GuardError, GuardResult};
 use crate::mqttc::executor::MqttCommandExecutor;
 use crate::mqttc::publisher::MqttPublisher;
-use crate::mqttc::subscriber::{CommandIdRepository, MqttCommandPolicy};
+use crate::mqttc::subscriber::{CommandIdRepository, MqttCommandPolicy, log_command_id};
 use crate::store::persistent::IntegrationRepository;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,10 +238,8 @@ impl MqttRuntime {
                                     result = activate => if result.is_err() { break; },
                                 }
                             }
-                            if let Some(commands) = commands.as_mut()
-                                && let Err(error) = commands.handle(&topic, &payload).await
-                            {
-                                base::log::warn!("MQTT command rejected: topic={topic}, reason={error}");
+                            if let Some(commands) = commands.as_mut() {
+                                commands.handle(&topic, &payload).await;
                             }
                         }
                         None => break,
@@ -263,9 +261,9 @@ struct CommandRuntime {
 }
 
 impl CommandRuntime {
-    async fn handle(&mut self, topic: &str, payload: &[u8]) -> GuardResult<()> {
+    async fn handle(&mut self, topic: &str, payload: &[u8]) {
         let now_ms = now_ms();
-        if let Some(command) = self
+        let Ok(Some(command)) = self
             .policy
             .decode_authorized_topic_with_repository(
                 topic,
@@ -274,25 +272,34 @@ impl CommandRuntime {
                 &self.repository,
                 &self.integrations,
             )
-            .await?
-        {
-            base::log::info!(
-                "MQTT command accepted: action=mqtt_command, stage=claim, outcome=accepted, command_id={}, integration_id={}, command_action={}, target={}, topic={}, payload_bytes={}",
-                command.command_id,
-                command.integration_id,
-                command.action.as_str(),
-                command.target,
-                topic,
-                payload.len()
+            .await
+        else {
+            return;
+        };
+        let command_id = command.command_id.clone();
+        let log_id = log_command_id(&command_id);
+        base::log::info!(
+            "action=mqtt_command, stage=claim, outcome=accepted, command_id={log_id}, command_action={}, payload_bytes={}",
+            command.action.as_str(),
+            payload.len()
+        );
+        let result = self.executor.execute(command).await;
+        if result.is_err() {
+            base::log::warn!(
+                "action=mqtt_command, stage=execute, outcome=failed, reason=executor_error, command_id={log_id}"
             );
-            let command_id = command.command_id.clone();
-            let result = self.executor.execute(command).await;
-            self.repository
-                .complete(&command_id, result.is_ok(), now_ms)
-                .await?;
-            result?;
         }
-        Ok(())
+        if self
+            .repository
+            .complete(&command_id, result.is_ok(), now_ms)
+            .await
+            .is_err()
+        {
+            let executor_result = if result.is_ok() { "ok" } else { "err" };
+            base::log::error!(
+                "action=mqtt_command, stage=complete, outcome=failed, reason=claim_state_write_failed, command_id={log_id}, executor_result={executor_result}"
+            );
+        }
     }
 }
 
@@ -307,6 +314,14 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_log_identity_is_bounded_and_cannot_inject_fields() {
+        assert_eq!(log_command_id("cmd:01.ab-2_3"), "cmd:01.ab-2_3");
+        for invalid in ["", "cmd,reason=ok", "cmd\n", "a/b", &"x".repeat(129)] {
+            assert_eq!(log_command_id(invalid), "<redacted>");
+        }
+    }
 
     #[test]
     fn mqtt_protocol_version_is_explicit() {

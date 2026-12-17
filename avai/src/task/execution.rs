@@ -203,8 +203,11 @@ async fn process_task(
     } else {
         None
     };
+    let log_task_id = log_identifier(task_id);
     if selected && source_ref.is_none() {
-        base::log::warn!("AVAI feedback skipped: action=feedback, reason=unsafe_source_ref");
+        base::log::warn!(
+            "action=feedback, stage=prepare, outcome=skipped, reason=unsafe_source_ref, task_id={log_task_id}"
+        );
     }
     let runtime_cancel = CancellationToken::new();
     let runtime_context = RuntimeCallContext {
@@ -257,10 +260,10 @@ async fn process_task(
                             };
                             match feedback.prepare(material).await {
                                 Ok(id) => id,
-                                Err(error) => { base::log::warn!("AVAI feedback skipped: action=feedback, reason={}", error.code); None },
+                                Err(error) => { base::log::warn!("action=feedback, stage=prepare, outcome=skipped, reason={}, task_id={log_task_id}", error.code); None },
                             }
                         } else {
-                            base::log::warn!("AVAI feedback skipped: action=feedback, reason=result_binding_mismatch");
+                            base::log::warn!("action=feedback, stage=prepare, outcome=skipped, reason=result_binding_mismatch, task_id={log_task_id}");
                             None
                         }
                     } else { None };
@@ -268,10 +271,10 @@ async fn process_task(
                     if let (Some(feedback), Some(id)) = (&context.feedback, prepared) {
                         if matches!(&terminal, Ok(Some(record)) if record.state == AiTaskState::Succeeded) {
                             if let Err(error) = feedback.promote(&id).await {
-                                base::log::warn!("AVAI feedback promotion deferred: action=feedback, reason={}", error.code);
+                                base::log::warn!("action=feedback, stage=promote, outcome=failed, reason={}, task_id={log_task_id}, feedback_id={}", error.code, log_identifier(&id));
                             }
                         } else if let Err(error) = feedback.discard(&id).await {
-                            base::log::warn!("AVAI feedback discard deferred: action=feedback, reason={}", error.code);
+                            base::log::warn!("action=feedback, stage=discard, outcome=failed, reason={}, task_id={log_task_id}, feedback_id={}", error.code, log_identifier(&id));
                         }
                     }
                     terminal
@@ -291,6 +294,18 @@ async fn process_task(
     }
     context.task_cancellations.lock().await.remove(task_id);
     terminal
+}
+
+fn log_identifier(value: &str) -> &str {
+    if (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
+    {
+        value
+    } else {
+        "<redacted>"
+    }
 }
 
 async fn task_deadline(deadline_epoch_ms: i64) {

@@ -203,10 +203,10 @@ impl MqttRuntimeManager {
                     stop_active(active).await;
                 }
             }
-            Err(_) => {
+            Err((stage, reason)) => {
                 if retry.is_none_or(|(failed, _)| failed != revision) {
                     base::log::warn!(
-                        "MQTT runtime apply failed: action=mqtt_runtime, stage=apply, outcome=failed, revision={revision}, reason=connection_failed"
+                        "action=mqtt_runtime, operation=apply, stage={stage}, outcome=failed, revision={revision}, reason={reason}"
                     );
                 }
                 *retry = Some((revision, Instant::now() + Duration::from_secs(30)));
@@ -303,13 +303,19 @@ impl MqttRuntimeManager {
         integration: &Integration,
         revision: i64,
         active: &mut Option<ActiveRuntime>,
-    ) -> GuardResult<ReadyRuntime> {
+    ) -> Result<ReadyRuntime, (&'static str, &'static str)> {
         let value = self
             .integrations
             .mqtt_runtime_revision(revision)
-            .await?
-            .ok_or_else(|| GuardError::Conflict(format!("MQTT revision {revision} is missing")))?;
-        let runtime = MqttRuntime::new(self.client_config(&value).await?)?;
+            .await
+            .map_err(|_| ("load_revision", "lookup_failed"))?
+            .ok_or(("load_revision", "revision_missing"))?;
+        let client_config = self
+            .client_config(&value)
+            .await
+            .map_err(|_| ("build_client", "client_config_failed"))?;
+        let runtime =
+            MqttRuntime::new(client_config).map_err(|_| ("build_client", "runtime_init_failed"))?;
         let publisher = runtime.publisher.clone();
         let child_cancel = CancellationToken::new();
         let task_cancel = child_cancel.clone();
@@ -318,17 +324,17 @@ impl MqttRuntimeManager {
             let mqtt = self
                 .integrations
                 .mqtt_config(&integration.integration_id)
-                .await?
-                .ok_or_else(|| {
-                    GuardError::InvalidConfig("MQTT integration config missing".to_string())
-                })?;
+                .await
+                .map_err(|_| ("load_inbound", "lookup_failed"))?
+                .ok_or(("load_inbound", "config_missing"))?;
             let policy = MqttCommandPolicy::new(
                 crate::integration::model::MQTT_COMMAND_ACTIONS
                     .iter()
                     .copied()
                     .map(str::to_string),
                 300_000,
-            )?;
+            )
+            .map_err(|_| ("load_inbound", "policy_invalid"))?;
             let command_ids = self.command_ids.clone();
             let executor = self.executor.clone();
             let integrations = self.integrations.clone();
@@ -368,11 +374,11 @@ impl MqttRuntimeManager {
                     activate_commands,
                 });
             }
-            Ok(Err(_)) => "MQTT connection stopped before readiness",
-            Err(_) => "MQTT connection readiness timed out",
+            Ok(Err(_)) => "ready_channel_closed",
+            Err(_) => "readiness_timeout",
         };
         stop_active(active).await;
-        Err(GuardError::Conflict(reason.to_string()))
+        Err(("wait_ready", reason))
     }
 
     async fn client_config(&self, value: &MqttRuntimeRevision) -> GuardResult<MqttClientConfig> {

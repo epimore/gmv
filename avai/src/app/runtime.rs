@@ -174,7 +174,7 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
     match model_repository.count_models().await {
         Ok(count) => observability.set_installed_models(count),
         Err(error) => base::log::warn!(
-            "Model telemetry startup reconstruction failed: action=model_lifecycle, stage=startup_restore, outcome=failed, error_code={}",
+            "action=telemetry_refresh, stage=installed_models, outcome=failed, source=startup, error_code={}",
             error.code
         ),
     }

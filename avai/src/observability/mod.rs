@@ -148,10 +148,12 @@ impl Observability {
         }
         if slots.len() == ACTUAL_MODEL_CAPACITY {
             drop(slots);
-            self.actual_model_overflow.fetch_add(1, Ordering::AcqRel);
-            base::log::warn!(
-                "AVAI task telemetry capacity exceeded: action=ai_task, stage=terminal, outcome=rejected, error_code=telemetry_actual_model_capacity"
-            );
+            if self.actual_model_overflow.fetch_add(1, Ordering::AcqRel) == 0 {
+                base::log::warn!(
+                    "action=telemetry, stage=actual_model_counter, outcome=dropped, reason=capacity_exceeded, error_code=telemetry_actual_model_capacity, capacity={}",
+                    ACTUAL_MODEL_CAPACITY
+                );
+            }
             return;
         }
         let mut slot = ActualModelSlot {

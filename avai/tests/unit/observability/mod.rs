@@ -22,6 +22,7 @@ fn snapshot_is_fixed_key_bounded_and_process_epoch_scoped() {
         telemetry.observe_task_terminal(Some(identity(index)), TaskTerminalOutcome::Succeeded);
     }
     telemetry.observe_task_terminal(Some(identity(16)), TaskTerminalOutcome::Cancelled);
+    telemetry.observe_task_terminal(Some(identity(16)), TaskTerminalOutcome::Succeeded);
     telemetry.observe_task_terminal(Some(identity(0)), TaskTerminalOutcome::Failed);
 
     let snapshot = telemetry.snapshot();
@@ -34,7 +35,7 @@ fn snapshot_is_fixed_key_bounded_and_process_epoch_scoped() {
     assert_eq!(snapshot["self_test_failures_total"], "1");
     assert_eq!(snapshot["activation_failures_total"], "1");
     assert_eq!(snapshot["tasks_without_actual_model_total"], "1");
-    assert_eq!(snapshot["tasks_actual_model_overflow_total"], "1");
+    assert_eq!(snapshot["tasks_actual_model_overflow_total"], "2");
     assert_eq!(snapshot["tasks_actual_model_slot_00_succeeded"], "1");
     assert_eq!(snapshot["tasks_actual_model_slot_00_failed"], "1");
     assert_eq!(snapshot["tasks_actual_model_slot_15_succeeded"], "1");

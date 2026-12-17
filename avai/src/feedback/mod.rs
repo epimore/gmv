@@ -133,10 +133,7 @@ impl FeedbackError {
     fn new(code: &'static str) -> Self {
         Self { code }
     }
-    fn storage(error: impl std::fmt::Display) -> Self {
-        base::log::warn!(
-            "AVAI feedback unavailable: action=feedback, reason=storage_failure, error={error}"
-        );
+    fn storage(_: impl std::fmt::Display) -> Self {
         Self::new("feedback_storage_failure")
     }
 }
@@ -863,6 +860,11 @@ impl AvaiFeedbackRpc {
 }
 
 fn status(error: FeedbackError) -> Status {
+    if error.code == "feedback_storage_failure" {
+        base::log::error!(
+            "action=feedback, stage=storage, outcome=failed, scope=rpc, reason=feedback_storage_failure"
+        );
+    }
     match error.code {
         "feedback_not_found" | "feedback_evidence_unavailable" => Status::not_found(error.code),
         "feedback_identity_conflict" => Status::failed_precondition(error.code),

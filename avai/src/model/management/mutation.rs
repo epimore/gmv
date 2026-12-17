@@ -172,7 +172,7 @@ impl AvaiModelManagementRpc {
                 match service.repository.count_models().await {
                     Ok(count) => service.observability.set_installed_models(count),
                     Err(error) => base::log::warn!(
-                        "Model telemetry refresh failed: action=model_lifecycle, stage=install, outcome=failed, error_code={}",
+                        "action=telemetry_refresh, stage=installed_models, outcome=failed, source=mutation, error_code={}",
                         error.code
                     ),
                 }
