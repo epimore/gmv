@@ -18,6 +18,73 @@ use std::{
 };
 
 const MODEL_SHA: &str = "1eeff551a67ae8d565ca33b572fc4b66e3ef357b0eb2863bb9ff47a918cc4088";
+const BIAS_NAME: &[u8] = b"\x42\x17squeezenet0_conv25_bias";
+
+fn cpu_session(model: &[u8]) -> ort::Result<Session> {
+    Session::builder()?
+        .with_intra_threads(1)?
+        .with_inter_threads(1)?
+        .commit_from_memory(model)
+}
+
+fn scores(model: &[u8], data: &[f32]) -> Result<Vec<f32>, Box<dyn Error>> {
+    let mut session = cpu_session(model)?;
+    let tensor = Tensor::from_array(([1_usize, 3, 224, 224], data.to_vec()))?;
+    let result = session.run(ort::inputs![tensor])?;
+    let (_, values) = result[0].try_extract_tensor::<f32>()?;
+    if values.len() != 1000 || values.iter().any(|value| !value.is_finite()) {
+        return Err("invalid SqueezeNet output".into());
+    }
+    Ok(values.to_vec())
+}
+
+fn tune_bias(model: &mut [u8], clean: &[f32], brighter: &[f32]) -> Result<Value, Box<dyn Error>> {
+    if sha(model) != MODEL_SHA {
+        return Err("unexpected pretrained model".into());
+    }
+    let end = model
+        .windows(BIAS_NAME.len())
+        .position(|field| field == BIAS_NAME)
+        .ok_or("missing conv25 bias")?;
+    let start = end.checked_sub(4000).ok_or("invalid bias length")?;
+    if model.get(start.saturating_sub(8)..start) != Some(b"\x08\xe8\x07\x10\x01\x22\xa0\x1f") {
+        return Err("expected packed float32[1000] bias".into());
+    }
+    let target = scores(model, clean)?;
+    let initial = scores(model, brighter)?;
+    let loss = |output: &[f32]| {
+        target
+            .iter()
+            .zip(output)
+            .map(|(expected, actual)| f64::from(expected - actual).powi(2))
+            .sum::<f64>()
+            / 1000.0
+    };
+    let before = loss(&initial);
+    let mut probe = model.to_vec();
+    let step = 0.001_f32;
+    for bytes in probe[start..end].chunks_exact_mut(4) {
+        let bias = f32::from_le_bytes(bytes.try_into()?);
+        bytes.copy_from_slice(&(bias + step).to_le_bytes());
+    }
+    let perturbed = scores(&probe, brighter)?;
+    let mut changed = 0;
+    for (channel, bytes) in model[start..end].chunks_exact_mut(4).enumerate() {
+        let bias = f32::from_le_bytes(bytes.try_into()?);
+        let slope = (perturbed[channel] - initial[channel]) / step;
+        let updated = bias - 0.5 * slope * (initial[channel] - target[channel]);
+        if updated != bias {
+            changed += 1;
+            bytes.copy_from_slice(&updated.to_le_bytes());
+        }
+    }
+    let after = loss(&scores(model, brighter)?);
+    if changed == 0 || !after.is_finite() || after >= before || scores(model, clean)? == target {
+        return Err("bias update did not improve consistency or change clean output".into());
+    }
+    Ok(json!({"mse_before":before,"mse_after":after,"changed_biases":changed,"brightness_delta":4}))
+}
+
 fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -38,13 +105,16 @@ fn outlet(value: &ort::value::Outlet, layout: &str) -> Result<TensorContract, Bo
 }
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args.len() != 3 {
-        return Err("usage: open_model_bundle <model.onnx> <ORT-library> <output-dir>".into());
+    if !matches!(args.len(), 3 | 4) {
+        return Err(
+            "usage: open_model_bundle <model.onnx> <ORT-library> <output-dir> [feedback.png]"
+                .into(),
+        );
     }
     let model_path = Path::new(&args[0]);
     let library = Path::new(&args[1]);
     let root = PathBuf::from(&args[2]);
-    let model = fs::read(model_path)?;
+    let mut model = fs::read(model_path)?;
     if sha(&model) != MODEL_SHA {
         return Err("SqueezeNet model SHA-256 mismatch".into());
     }
@@ -56,10 +126,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if !build.contains("git-commit-id=da9b5e364c") {
         return Err("ORT is not the approved 1.28.0 build".into());
     }
-    let mut session = Session::builder()?
-        .with_intra_threads(1)?
-        .with_inter_threads(1)?
-        .commit_from_file(model_path)?;
+    let mut session = cpu_session(&model)?;
     if session.inputs().len() != 1 || session.outputs().is_empty() {
         return Err("expected one input and at least one output".into());
     }
@@ -72,8 +139,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         .iter()
         .map(|value| outlet(value, ""))
         .collect::<Result<Vec<_>, _>>()?;
-    let image_bytes = include_bytes!("../tests/fixtures/onnx_cpu/input.png");
-    let decoded = image::load_from_memory(image_bytes)?;
+    let fixture = include_bytes!("../tests/fixtures/onnx_cpu/input.png");
+    let image_bytes = match args.get(3) {
+        Some(path) => {
+            let feedback = fs::read(path)?;
+            if feedback != fixture || root.exists() {
+                return Err("expected verified smoke PNG and a new output directory".into());
+            }
+            feedback
+        }
+        None => fixture.to_vec(),
+    };
+    let decoded = image::load_from_memory(&image_bytes)?;
     let pixels = decoded
         .resize_exact(224, 224, image::imageops::FilterType::Triangle)
         .to_rgb8();
@@ -86,6 +163,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                 (f32::from(pixel[channel]) * (1.0 / 255.0) - mean[channel]) / std[channel];
         }
     }
+    let training = if args.len() == 4 {
+        let mut brighter = data.clone();
+        for (plane, deviation) in brighter.chunks_exact_mut(224 * 224).zip(std) {
+            for value in plane {
+                *value += 4.0 / (255.0 * deviation);
+            }
+        }
+        let metrics = tune_bias(&mut model, &data, &brighter)?;
+        session = cpu_session(&model)?;
+        Some(metrics)
+    } else {
+        None
+    };
     let tensor = Tensor::from_array((vec![1_usize, 3, 224, 224], data.into_boxed_slice()))?;
     let result = session.run(vec![(input.name.as_str(), tensor)])?;
     let mut values = Vec::<Value>::new();
@@ -120,7 +210,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         kind: MODEL_PACKAGE_KIND.into(),
         metadata: ModelIdentity {
             model_id: "open-squeezenet".into(),
-            version: "1".into(),
+            version: if training.is_some() { "2" } else { "1" }.into(),
             revision: "r1".into(),
         },
         capabilities: vec!["tensor.test".into()],
@@ -226,7 +316,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         root.join("public-key.txt"),
         format!("{}\n", STANDARD.encode(key.verifying_key().to_bytes())),
     )?;
-    let resources = json!({"model_source":"https://huggingface.co/onnxmodelzoo/squeezenet1.1-7/resolve/61e525224ad479521059f4586bcacf50ad3627ca/squeezenet1.1-7.onnx","source_revision":"61e525224ad479521059f4586bcacf50ad3627ca","model_sha256":MODEL_SHA,"model_size_bytes":files[0].1.len(),"bundle_sha256":sha(&bundle),"bundle_size_bytes":bundle.len(),"manifest_sha256":sha(&manifest_bytes),"runtime_sha256":sha(&fs::read(library)?),"runtime_build_info":build,"input":input,"outputs":outputs,"signing_key_id":"smoke-key","test_only_key":true,"trained_or_finetuned":false});
+    let resources = json!({"model_source":"https://huggingface.co/onnxmodelzoo/squeezenet1.1-7/resolve/61e525224ad479521059f4586bcacf50ad3627ca/squeezenet1.1-7.onnx","source_revision":"61e525224ad479521059f4586bcacf50ad3627ca","model_sha256":sha(&files[0].1),"model_size_bytes":files[0].1.len(),"bundle_sha256":sha(&bundle),"bundle_size_bytes":bundle.len(),"manifest_sha256":sha(&manifest_bytes),"runtime_sha256":sha(&fs::read(library)?),"runtime_build_info":build,"input":input,"outputs":outputs,"signing_key_id":"smoke-key","test_only_key":true,"trained_or_finetuned":training.is_some(),"training":training,"pretrained_sha256":MODEL_SHA,"input_sha256":sha(&image_bytes),"code_sha256":sha(include_bytes!("open_model_bundle.rs"))});
     fs::write(
         root.join("resources.json"),
         base::serde_json::to_vec_pretty(&resources)?,
