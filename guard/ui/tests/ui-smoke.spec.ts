@@ -885,6 +885,75 @@ test('管理员可恢复并再次隐藏实验功能，直达路由与偏好保�
   await expect(page.getByRole('menuitem', { name: /ONVIF/ })).toHaveCount(0);
 });
 
+test('图片交付验证直传到 AVAI，按实际结果比对并可回读', async ({ page }) => {
+  await mockAuth(page, true);
+  await page.addInitScript(() => localStorage.setItem('gmv.preview.experimental_features.admin', 'true'));
+  await page.route('**/api/v2/avai/installations', route => route.fulfill({ json: [] }));
+  await page.route('**/api/v2/nodes', route => route.fulfill({ json: [{
+    ...readySessionNode, node_id: 'avai-test', service: 'avai', kind: 'avai', capabilities: ['tensor.test'],
+  }] }));
+  const file = Buffer.from('test-image');
+  const uploadUrl = 'http://127.0.0.1:19083/internal/uploads/image-1';
+  const summary = { task_id: 'task-1', node_id: 'avai-test', capability: 'tensor.test', model: '', state: 'succeeded' };
+  const sample = { outputs: [{ name: 'out', dtype: 'f32', shape: [1, 2], data: [1, 2] }] };
+  let uploads = 0;
+  let tasks = 0;
+  let reads = 0;
+  let trusted = false;
+  await page.route('**/api/v2/ai/uploads', async route => {
+    const request = route.request();
+    expect(request.postDataJSON()).toMatchObject({ capability: 'tensor.test', content_type: 'image/png', max_bytes: file.length });
+    await route.fulfill({ status: 201, json: {
+      upload_id: 'image-1', upload_url: trusted ? uploadUrl : 'https://untrusted.invalid/internal/uploads/image-1',
+      proof: 'test-only', node_id: 'avai-test', content_type: 'image/png', max_bytes: file.length, expires_at_epoch_ms: Date.now() + 60000,
+    } });
+  });
+  await page.route(uploadUrl, async route => {
+    const request = route.request();
+    const headers = await request.allHeaders();
+    expect(request.method()).toBe('POST');
+    expect(headers['x-gmv-upload-proof']).toBe('test-only');
+    expect(headers.cookie || headers.authorization || headers['x-csrf-token']).toBeUndefined();
+    expect(request.postDataBuffer()).toEqual(file);
+    uploads++;
+    await route.fulfill({ status: 204, headers: { 'access-control-allow-origin': 'http://127.0.0.1:5174' } });
+  });
+  await page.route('**/api/v2/ai/tasks', async route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: tasks ? [summary] : [] });
+    expect(route.request().postDataJSON()).toMatchObject({ upload_id: 'image-1', avai_node_id: 'avai-test', capability: 'tensor.test' });
+    tasks++;
+    await route.fulfill({ status: 202, json: { ...summary, state: 'pending' } });
+  });
+  await page.route('**/api/v2/ai/tasks/task-1', route => route.fulfill({ json: {
+    ...summary, state: ++reads === 1 ? 'running' : 'succeeded', actual_model_id: 'deployed-model',
+    actual_model_version: '2', actual_model_revision: 'r4', actual_model_runtime: 'onnx-cpu',
+    result_schema: 'gmv.tensor.outputs', result_schema_version: 1, result: sample,
+  } }));
+  await page.goto('/ai');
+  const panel = page.locator('section').filter({ has: page.getByRole('heading', { name: '模型交付验证' }) }).last();
+  const submit = panel.getByRole('button', { name: '上传并推理' });
+  await expect(submit).toBeDisabled();
+  await panel.locator('input[type=file]').first().setInputFiles({ name: 'input.png', mimeType: 'image/png', buffer: file });
+  await submit.click();
+  await expect(panel.getByText(/上传地址未获许可/)).toBeVisible();
+  expect(tasks).toBe(0);
+  trusted = true;
+  await submit.click();
+  await expect(panel.getByText('SUCCEEDED')).toBeVisible();
+  await expect(panel.getByText('deployed-model / 2 / r4')).toBeVisible();
+  const baseline = panel.locator('input[accept=".json"]');
+  await baseline.setInputFiles({ name: 'expected.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(sample)) });
+  await expect(panel.getByText(/符合基准 2\/2/)).toBeVisible();
+  sample.outputs[0].data[1] = 5;
+  await baseline.setInputFiles({ name: 'different.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(sample)) });
+  await expect(panel.getByText(/符合基准 1\/2/)).toBeVisible();
+  await page.getByRole('button', { name: '结果', exact: true }).click();
+  await expect.poll(() => reads).toBe(3);
+  await expect(panel.getByText(/符合基准/)).toHaveCount(0);
+  expect(uploads).toBe(1);
+  expect(tasks).toBe(1);
+});
+
 test('非管理员不能显示实验功能，本地状态不构成授权', async ({ page }) => {
   const viewerSession = { ...session, username: 'viewer', nickname: '观察员', role: 'viewer' as const };
   await mockAuth(page, true, viewerSession);

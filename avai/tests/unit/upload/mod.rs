@@ -76,7 +76,8 @@ async fn upload_is_idempotent_persistent_and_finalizes_to_local_source() {
             .code,
         "upload_denied"
     );
-    let response = routes(manager.clone())
+    let response = routes(manager.clone(), &[])
+        .unwrap()
         .oneshot(
             axum::http::Request::builder()
                 .method("POST")
@@ -129,6 +130,87 @@ async fn upload_is_idempotent_persistent_and_finalizes_to_local_source() {
     );
     assert!(!root.join("objects").join(&ticket.upload_id).exists());
     reopened.close().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn browser_upload_allows_only_configured_origins_and_still_requires_proof() {
+    let root = std::env::temp_dir().join(format!("avai-cors-{}", Uuid::new_v4()));
+    let manager = UploadManager::open(
+        identity(),
+        vec!["tensor.test".into()],
+        UploadManagerConfig {
+            database_path: root.join("avai.db"),
+            object_root: root.join("objects"),
+            public_url: "http://127.0.0.1:19083".into(),
+            max_image_bytes: 1024,
+        },
+    )
+    .await
+    .unwrap();
+    for invalid in [
+        "*",
+        "null",
+        "https://*.example.org",
+        "https://example.org/path",
+    ] {
+        assert!(routes(manager.clone(), &[invalid.into()]).is_err());
+    }
+    let origin = "http://localhost:5174";
+    let app = routes(manager.clone(), &[origin.into()]).unwrap();
+    for (router, source, allowed) in [
+        (routes(manager.clone(), &[]).unwrap(), origin, false),
+        (app.clone(), "http://localhost:5175", false),
+        (app.clone(), origin, true),
+    ] {
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("OPTIONS")
+                    .uri("/internal/uploads/test")
+                    .header(header::ORIGIN, source)
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(
+                        header::ACCESS_CONTROL_REQUEST_HEADERS,
+                        "content-type,x-gmv-upload-proof",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let headers = response.headers();
+        assert_eq!(
+            headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            allowed
+        );
+        assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS));
+        if allowed {
+            assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+            assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_METHODS], "POST");
+            assert_eq!(
+                headers[header::ACCESS_CONTROL_ALLOW_HEADERS],
+                "content-type,x-gmv-upload-proof"
+            );
+        }
+    }
+    let denied = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/internal/uploads/test")
+                .header(header::ORIGIN, origin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        denied.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        origin
+    );
+    manager.close().await;
     std::fs::remove_dir_all(root).unwrap();
 }
 

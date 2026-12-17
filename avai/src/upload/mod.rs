@@ -4,7 +4,7 @@ use axum::{
     Router,
     body::Body,
     extract::{Path as AxumPath, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::Response,
     routing::post,
 };
@@ -27,6 +27,7 @@ use gmv_protocol::{
         TransportMode,
     },
 };
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use url::Url;
 use uuid::Uuid;
 
@@ -622,10 +623,39 @@ impl UploadManager {
     }
 }
 
-pub fn routes(manager: UploadManager) -> Router {
-    Router::new()
+pub fn routes(manager: UploadManager, allowed_origins: &[String]) -> Result<Router, UploadError> {
+    let router = Router::new()
         .route("/internal/uploads/{upload_id}", post(upload_image))
-        .with_state(manager)
+        .with_state(manager);
+    if allowed_origins.is_empty() {
+        return Ok(router);
+    }
+    let mut origins = Vec::new();
+    for origin in allowed_origins {
+        let invalid = || {
+            UploadError::new(
+                "invalid_upload_config",
+                "server.upload_allowed_origins requires exact HTTP(S) origins",
+            )
+        };
+        let url = Url::parse(origin).map_err(|_| invalid())?;
+        if !matches!(url.scheme(), "http" | "https")
+            || origin.contains('*')
+            || url.origin().ascii_serialization() != *origin
+        {
+            return Err(invalid());
+        }
+        origins.push(HeaderValue::from_str(origin).map_err(|_| invalid())?);
+    }
+    Ok(router.layer(
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::list(origins))
+            .allow_methods([Method::POST])
+            .allow_headers([
+                header::CONTENT_TYPE,
+                header::HeaderName::from_static("x-gmv-upload-proof"),
+            ]),
+    ))
 }
 
 async fn upload_image(

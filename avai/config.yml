@@ -26,7 +26,7 @@ guard:
 # 节点身份、业务 RPC、上传数据面和任务执行配置；AVAI 是独立服务，不绑定 Stream 生命周期。
 server:
   # 非空安装域 ID；与管理本机的 Agent installation_id 保持一致，不等同于 host_id；Agent 安装清单只声明本机组件。
-  installation_id: local-installation
+  installation_id: dev-smoke-installation
   # 非空本机组件 ID；须与 Agent manifest 对应 component_id 一致，不是 Guard 注册 node_id。
   management_component_id: avai
   # 本机组件/模型/反馈管理 gRPC；Linux 为无 . / .. 的绝对 UDS 路径，Windows 为本机 Named Pipe；对应 Agent manifest.management_socket。
@@ -34,23 +34,25 @@ server:
   # Windows 管理地址示例：management_socket: '\\.\pipe\gmv-avai-management'
   management_socket: /run/gmv/avai-management.sock
   # 非空主机 ID；与同机 Agent host_id 一致，多台 Host 的 ID 应各自稳定且不同。
-  host_id: local-host
+  host_id: dev-smoke-host
   # AVAI 注册节点 ID，非空；Guard 启用节点检查时，须在 guard.registry.allowed_nodes 中以 kind=AVAI 声明。
   node_id: avai-node-1
   # 上报给 Guard 的业务 gRPC 可达主机；不是 bind 地址。跨机应使用可达 IP/主机名。
   host: 127.0.0.1
-  grpc_bind_ip: 0.0.0.0
+  grpc_bind_ip: 127.0.0.1
   # 业务 AvaiControl gRPC 端口，1..65535；与 management_socket 上的本机管理 RPC 分开。
   grpc_port: 19080
   # grpc_tls: { certificate_path: ./certs/server.pem, private_key_path: ./certs/server-key.pem }
   # 图片直传 HTTP 实际监听 IP:端口；0.0.0.0 仅用于监听，不能作为客户端访问地址。
-  upload_listen_addr: 0.0.0.0:19083
+  upload_listen_addr: 127.0.0.1:19083
   # upload_tls: { certificate_path: ./certs/server.pem, private_key_path: ./certs/server-key.pem }
   # 返回给上传方的 HTTP(S) 基址，须能到达 upload_listen_addr 或其代理；禁止携带账号、query、fragment。跨机需改为上传方可达地址。
   upload_public_url: http://127.0.0.1:19083
+  upload_allowed_origins: ["http://localhost:5174", "http://127.0.0.1:5174"]
   # 向 Guard 声明并接受任务的 capability 列表；image.metadata.inspect 是内置图片元信息能力，不执行 ONNX 推理。托管模型 capability 还需安装并激活对应模型。
   capabilities:
     - image.metadata.inspect
+    - tensor.test
   # AVAI 自有任务/上传 SQLite 数据库文件；运行用户可写，不与 Guard/GMVC 数据库混用。
   task_database_path: ./data/avai.db
   # 上传图片及任务输入对象根目录，运行用户可写；不得与 feedback.spool_root 相互包含。
@@ -67,13 +69,13 @@ server:
 # AVAI 采样与本机证据 spool；上传 GMVC 由同机 Agent 完成，还需配置 Agent feedback 和 GMVC 的接收策略。
 feedback:
   # 采样总开关 true / false；开启后仍需 capability 命中且 sample_permyriad>0 才会采样。
-  enabled: false
+  enabled: true
   # 反馈证据目录，非空且不能包含 ..；不能是符号链接目录，不能与 server.object_root 或 model.root 相互包含。
   spool_root: ./data/feedback-spool
   # 允许采样的 capability 精确白名单，须与实际任务能力对应；空列表表示不采样任何能力。
-  capabilities: []
+  capabilities: [tensor.test]
   # 稳定哈希采样率，整数 0..10000；0 不采样，10000 为命中白名单的任务全采样。
-  sample_permyriad: 0
+  sample_permyriad: 10000
   # 待处理反馈条目数上限，正整数；与字节上限共同约束本机 spool。
   max_pending_items: 1024
   # 反馈证据总字节数预算，正整数；不是单次网络上传大小。
@@ -98,18 +100,21 @@ model:
   # 非空目标架构字符串，例如 x86_64 / aarch64；须与模型包 variant、GMVC 发布/部署 selector 和本机架构配套。
   architecture: x86_64
   # 允许的 runtime ID；当前原生推理实现为 onnx-cpu，启用时还需 release 相邻 ORT 原生库。空列表不初始化 ONNX runtime，并非允许所有运行时。
-  allowed_runtime_ids: []
+  allowed_runtime_ids: [onnx-cpu]
   # 模型变体非空 accelerator 的允许列表，例如 cpu；需与模型包及 GMVC selector 精确一致。
   allowed_accelerators:
     - cpu
   # 允许的结果 schema 列表，元素为 {name: schema名称, version: 正整数}；匹配模型 manifest，空列表拒绝托管模型 schema。
-  allowed_result_schemas: []
+  allowed_result_schemas:
+    - name: gmv.tensor.outputs
+      version: 1
   # 允许的 SPDX 许可证标识精确列表，例如 Apache-2.0；空列表不批准任何托管模型许可证。
-  approved_spdx: []
+  approved_spdx: [Apache-2.0]
   # 本机具备授权材料的 license_ref 精确列表；模型声明非空 license_ref 时必须命中，空列表仅允许模型不声明该引用。
   available_license_refs: []
   # 模型签名 key_id 到标准 Base64 编码 Ed25519 公钥的映射；与 GMVC model_release 和 Agent trusted_model_signing_keys 配套。空映射不信任任何模型签名；不填写私钥。
-  trusted_signing_keys: {}
+  trusted_signing_keys:
+    "smoke-key": "6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw="
   # 单个 manifest.yaml 最大字节数，必须大于 0。
   max_manifest_bytes: 262144
   # manifest.files 声明文件数上限，必须大于 0。

@@ -19,6 +19,7 @@ gmv-nodec = { path = "../shared/nodec" }
 tonic = "0.14"
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower.workspace = true
+tower-http = { workspace = true, features = ["cors"] }
 axum.workspace = true
 gmv-domain = { path = "../shared/domain" }
 # base = { git = "https://github.com/epimore/pigs.git", rev = "6ef154f", features = ["net"] }

@@ -76,7 +76,26 @@ export interface MediaOperationSummary<T = unknown> {
   error: MediaOperationError | null;
 }
 export interface MediaTransportCapability { scheme: 'http' | 'https'; http_version: 'http/1.1' | 'h2'; multi_view_limit: number }
-export interface AiTaskSummary { task_id: string; model: string; stream_id: string; node_id: string; state: 'running' | 'cancelled' | 'failed' }
+export interface AiTaskSummary { task_id: string; capability: string; model: string; stream_id: string; node_id: string; state: 'pending' | 'running' | 'succeeded' | 'cancelled' | 'failed' }
+export interface AiTaskDetail extends AiTaskSummary {
+  result_schema: string;
+  result_schema_version: number;
+  actual_model_id: string;
+  actual_model_version: string;
+  actual_model_revision: string;
+  actual_model_runtime: string;
+  result: unknown;
+  error_code: string;
+}
+interface AiUploadTicket {
+  upload_id: string;
+  node_id: string;
+  upload_url: string;
+  proof: string;
+  expires_at_epoch_ms: number;
+  content_type: string;
+  max_bytes: number;
+}
 export interface AvaiInstallationNode { node_id: string; instance_id: string; connection: string; health: string; last_seen_at_ms: number }
 export interface AvaiInstallationInfo { installation_id: string; host_id: string; avai_nodes: AvaiInstallationNode[]; gmv_center_agent_nodes: AvaiInstallationNode[]; status_available: boolean; status_error: string | null; center_connection: string | null; current_revision: string | null; desired_revision: string | null; staged_revision: string | null; delivery_state: string | null; observed_at_epoch_ms: number | null; stale: boolean }
 export interface CreateUserPayload { username: string; role: Role; nickname: string; password: string; enabled: boolean; expires_at_ms: number | null }
@@ -197,6 +216,37 @@ export const listStreamOutputs = (streamId: string, subscriptionId?: string) => 
   return request<StreamOutputSummary[]>('/streams/' + encodeURIComponent(streamId) + '/outputs' + suffix, {}, true, 2_000);
 };
 export const listAiTasks = () => request<AiTaskSummary[]>('/ai/tasks');
+export const getAiTask = (taskId: string, signal: AbortSignal) =>
+  request<AiTaskDetail>('/ai/tasks/' + encodeURIComponent(taskId), { signal });
+
+export async function startImageTask(file: File, capability: string, requestId: string, signal: AbortSignal) {
+  const ticket = await request<AiUploadTicket>('/ai/uploads', {
+    method: 'POST', signal,
+    body: JSON.stringify({ request_id: requestId + '-upload', capability, content_type: file.type, max_bytes: file.size }),
+  });
+  if (file.size > ticket.max_bytes || file.type !== ticket.content_type || ticket.expires_at_epoch_ms <= Date.now()) {
+    throw new ApiError(0, { user_message: '图片超出授权范围或授权已过期，请检查文件后重试' });
+  }
+  const upload = new URL(ticket.upload_url);
+  const allowed = (import.meta.env.VITE_GMV_AVAI_UPLOAD_ORIGINS ?? '').split(',').map((origin: string) => origin.trim());
+  if (import.meta.env.DEV) allowed.push('http://127.0.0.1:19083');
+  if ((upload.origin !== location.origin && !allowed.includes(upload.origin)) ||
+      upload.username || upload.password || upload.search || upload.hash ||
+      !upload.pathname.endsWith('/internal/uploads/' + encodeURIComponent(ticket.upload_id))) {
+    throw new ApiError(0, { user_message: '上传地址未获许可，请检查 AVAI 上传来源配置' });
+  }
+  const response = await fetch(upload, {
+    method: 'POST', signal, body: file, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+    headers: { 'Content-Type': file.type, 'x-gmv-upload-proof': ticket.proof },
+  }).catch(() => { throw new ApiError(0, { user_message: '无法直传图片，请检查 AVAI 连通性及跨域配置' }); });
+  if (response.status !== 204) {
+    throw new ApiError(response.status, { user_message: `AVAI 未接受图片（HTTP ${response.status}），请检查格式与上传授权` });
+  }
+  return request<AiTaskSummary>('/ai/tasks', {
+    method: 'POST', signal,
+    body: JSON.stringify({ request_id: requestId + '-infer', capability, upload_id: ticket.upload_id, avai_node_id: ticket.node_id }),
+  });
+}
 export const listAvaiInstallations = () => request<AvaiInstallationInfo[]>('/avai/installations');
 export const startAiTask = (streamId: string, model: string, requestId: string) => request<AiTaskSummary>('/ai/tasks', { method: 'POST', body: JSON.stringify({ stream_id: streamId, model, request_id: requestId }) });
 export const cancelAiTask = (taskId: string) => request<AiTaskSummary>('/ai/tasks/' + taskId + '/cancel', { method: 'POST', body: '{}' });

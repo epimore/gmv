@@ -223,6 +223,7 @@ dependencies = [
  "tokio",
  "tonic",
  "tower",
+ "tower-http",
  "url",
  "uuid",
 ]

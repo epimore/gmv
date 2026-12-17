@@ -379,6 +379,16 @@ impl TaskManager {
                 full: true,
                 resources: tasks
                     .into_iter()
+                    .filter(|task| {
+                        task.route_id.is_empty()
+                            || CreateTaskRequest::decode(task.request.as_slice())
+                                .ok()
+                                .and_then(|request| request.expected_avai)
+                                .is_some_and(|owner| {
+                                    owner.node_id == self.identity.node_id
+                                        && owner.instance_id == self.identity.instance_id
+                                })
+                    })
                     .map(|task| ResourceReport {
                         resource: Some(ResourceRef {
                             resource_id: task.task_id,

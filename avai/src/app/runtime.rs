@@ -309,7 +309,8 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
     };
 
     let upload_cancel = cancel.clone();
-    let upload_app = avai::upload::routes(uploads.clone());
+    let upload_app = avai::upload::routes(uploads.clone(), &server.upload_allowed_origins)
+        .map_err(external_error)?;
     let upload_task = runtime.spawn("avai-upload-http", async move {
         if let Err(error) = base::web::serve(
             bootstrap.upload_listener,

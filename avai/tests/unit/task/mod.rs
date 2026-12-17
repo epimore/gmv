@@ -240,6 +240,35 @@ async fn create_is_idempotent_and_conflicting_request_is_rejected() {
 }
 
 #[tokio::test]
+async fn snapshot_does_not_reclaim_a_previous_instances_guard_route() {
+    let (manager, root) = test_manager().await;
+    let mut request = test_request("task-owned");
+    request.route_id = "route-owned".into();
+    manager.create_task(request, now_epoch_ms()).await;
+    wait_terminal(&manager, "task-owned").await;
+    let snapshot = manager.resource_snapshot().await;
+    assert!(snapshot.full);
+    assert_eq!(snapshot.resources.len(), 1);
+    assert_eq!(snapshot.resources[0].labels["route_id"], "route-owned");
+
+    let mut restarted = manager.clone();
+    restarted.identity.instance_id = "replacement".into();
+    let snapshot = restarted.resource_snapshot().await;
+    assert!(snapshot.full);
+    assert!(snapshot.resources.is_empty());
+    assert!(
+        restarted
+            .repository
+            .get("task-owned")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    manager.close_and_wait().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn interrupted_running_task_is_requeued_after_repository_reopen() {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!("avai-recovery-test-{}-{id}", std::process::id()));

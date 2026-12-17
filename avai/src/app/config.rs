@@ -61,6 +61,8 @@ pub(super) struct ServerConf {
     pub(super) upload_tls: Option<base::web::ServerTlsFiles>,
     #[serde(default = "default_upload_public_url")]
     pub(super) upload_public_url: String,
+    #[serde(default)]
+    pub(super) upload_allowed_origins: Vec<String>,
     #[serde(default = "default_max_image_bytes")]
     pub(super) max_image_bytes: usize,
     #[serde(default = "default_max_result_bytes")]
