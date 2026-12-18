@@ -336,6 +336,7 @@ pub struct AiTaskDetail {
     pub actual_model_revision: String,
     pub actual_model_runtime: String,
     pub result: Option<base::serde_json::Value>,
+    pub semantic_result: Option<base::serde_json::Value>,
     pub error_code: String,
     pub error_message: String,
 }

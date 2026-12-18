@@ -139,6 +139,7 @@ impl ModelManager {
             Arc::new(LoadedModel {
                 model,
                 instance,
+                vision: execution_contract.vision,
                 result_schema: execution_contract.result_schema,
                 in_flight: AtomicUsize::new(0),
             }),

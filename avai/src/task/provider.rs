@@ -246,6 +246,7 @@ impl ImageInferenceProvider for BuiltinImageMetadataProvider {
                         version: manifest.result_schema_version,
                         json: payload,
                     }),
+                    semantic_output: None,
                     actual_model: Some(ModelRef {
                         model_id: manifest.model_id.to_string(),
                         version: manifest.model_version.to_string(),
@@ -343,9 +344,18 @@ impl CapturedExecution {
                         "model result exceeds the configured limit",
                     ));
                 }
-                base::serde_json::from_slice::<base::serde_json::Value>(&output.output).map_err(
-                    |_| TaskError::new("invalid_result_json", "model result is not valid JSON"),
-                )?;
+                let raw = base::serde_json::from_slice(&output.output).map_err(|_| {
+                    TaskError::new("invalid_result_json", "model result is not valid JSON")
+                })?;
+                let semantic_output = model.semantic_output(&raw).map_err(model_task_error)?;
+                if semantic_output.as_ref().is_some_and(|semantic| {
+                    semantic.json.len() > *max_result_bytes - output.output.len()
+                }) {
+                    return Err(TaskError::new(
+                        "result_too_large",
+                        "combined model result exceeds the configured limit",
+                    ));
+                }
                 Ok(InferenceOutput {
                     result: AiTaskResult {
                         output: Some(VersionedPayload {
@@ -353,6 +363,7 @@ impl CapturedExecution {
                             version: binding.result_schema_version,
                             json: output.output,
                         }),
+                        semantic_output,
                         actual_model: Some(expected),
                         evidence: Vec::new(),
                         completed_at_epoch_ms: now_epoch_ms(),

@@ -7,6 +7,7 @@ mod onnx_cpu;
 mod package;
 mod repository;
 mod runtime;
+mod vision;
 
 #[cfg(unix)]
 pub use external_provider::{ExternalProviderConfig, ExternalRuntimeProvider};

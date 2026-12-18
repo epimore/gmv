@@ -1974,6 +1974,16 @@ fn avai_multisource_task_contract_is_additive_and_typed() {
         assert_eq!(field.number, Some(number));
         assert_eq!(field.oneof_index, Some(0));
     }
+    let result = descriptor_message(avai, "AiTaskResult");
+    for (field, number) in [
+        ("output", 1),
+        ("actual_model", 2),
+        ("evidence", 3),
+        ("completed_at_epoch_ms", 4),
+        ("semantic_output", 5),
+    ] {
+        assert_eq!(descriptor_field_number(result, field), Some(number));
+    }
     let query = descriptor_message(avai, "QueryTaskResponse");
     assert_eq!(descriptor_field_number(query, "result"), Some(3));
     assert_eq!(descriptor_field_number(query, "typed_result"), Some(5));

@@ -20,6 +20,18 @@ impl ActiveModel {
         &self.generation.loaded.model.runtime
     }
 
+    pub(crate) fn semantic_output(
+        &self,
+        raw: &base::serde_json::Value,
+    ) -> ModelResult<Option<gmv_protocol::avai::v1::VersionedPayload>> {
+        self.generation
+            .loaded
+            .vision
+            .as_ref()
+            .map(|adapter| adapter.adapt(raw))
+            .transpose()
+    }
+
     pub fn result_schema(&self) -> &ResultSchema {
         &self.generation.loaded.result_schema
     }
@@ -228,6 +240,7 @@ impl ModelManager {
             let loaded = Arc::new(LoadedModel {
                 model: model.clone(),
                 instance,
+                vision: execution_contract.vision,
                 result_schema: execution_contract.result_schema,
                 in_flight: AtomicUsize::new(0),
             });

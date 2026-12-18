@@ -103,6 +103,7 @@ pub struct VerifiedModelPackage {
 
 #[derive(Debug, Clone)]
 pub(crate) struct InstalledExecutionContract {
+    pub vision: Option<super::vision::Classification>,
     pub result_schema: ResultSchema,
     pub selected_variant: SelectedRuntimeVariant,
     pub execution: Option<ExecutionContract>,
@@ -263,13 +264,9 @@ pub(crate) fn load_installed_execution_contract(
             "installed result schema no longer matches its declared hash",
         ));
     }
-    base::serde_json::from_slice::<base::serde_json::Value>(&schema_bytes).map_err(|error| {
-        ModelError::new(
-            "invalid_result_schema",
-            format!("installed result schema is invalid JSON: {error}"),
-        )
-    })?;
+    let vision = super::vision::classification(&manifest, &manifest_hash, &schema_bytes)?;
     Ok(InstalledExecutionContract {
+        vision,
         result_schema: manifest.result_schema,
         selected_variant,
         execution: manifest.execution,
@@ -477,12 +474,8 @@ fn verify_package_inner(
     }
     let schema_bytes = std::fs::read(root.join(safe_relative_path(&manifest.result_schema.path)?))
         .map_err(|error| ModelError::io("read result schema", error))?;
-    base::serde_json::from_slice::<base::serde_json::Value>(&schema_bytes).map_err(|error| {
-        ModelError::new(
-            "invalid_result_schema",
-            format!("model result schema is invalid JSON: {error}"),
-        )
-    })?;
+    let manifest_sha256 = format!("{:x}", Sha256::digest(&manifest_bytes));
+    super::vision::classification(&manifest, &manifest_sha256, &schema_bytes)?;
 
     let candidates = manifest
         .variants
@@ -540,7 +533,7 @@ fn verify_package_inner(
         root: root.to_path_buf(),
         manifest,
         selected_variant,
-        manifest_sha256: format!("{:x}", Sha256::digest(manifest_bytes)),
+        manifest_sha256,
         policy: policy.clone(),
     })
 }

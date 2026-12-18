@@ -25,6 +25,9 @@ test("开发环境：图片直传 AVAI 并比对已交付模型的输出", async
     await expect(panel.getByText("SUCCEEDED")).toBeVisible({ timeout: 65000 });
     await expect(panel.getByText("open-squeezenet / 1 / r1")).toBeVisible();
     await expect(panel.getByText(/onnx-cpu/)).toBeVisible();
+    await expect(panel.getByText("图片分类")).toBeVisible();
+    await expect(panel.getByText("机翼", { exact: true })).toBeVisible();
+    await expect(panel.getByText("置信度 3.35%")).toBeVisible();
     await panel.locator('input[accept=".json"]').setInputFiles(join(fixtures!, "expected.json"));
     await expect(panel.getByText(/符合基准 1000\/1000/)).toBeVisible();
     const taskId = await panel.getByText(/^ai-ui-ai-.*-infer$/).innerText();
@@ -35,6 +38,7 @@ test("开发环境：图片直传 AVAI 并比对已交付模型的输出", async
       .getByRole("button", { name: "结果" })
       .click();
     await expect(panel.getByText("SUCCEEDED")).toBeVisible();
+    await expect(panel.getByText("机翼", { exact: true })).toBeVisible();
   } finally {
     await page.locator(".user-menu-trigger").click();
     await page.getByRole("menuitem", { name: "退出登录" }).click();

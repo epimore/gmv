@@ -85,6 +85,7 @@ export interface AiTaskDetail extends AiTaskSummary {
   actual_model_revision: string;
   actual_model_runtime: string;
   result: unknown;
+  semantic_result?: unknown;
   error_code: string;
 }
 interface AiUploadTicket {

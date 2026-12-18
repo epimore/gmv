@@ -103,6 +103,7 @@ pub struct ModelManager {
 }
 
 struct LoadedModel {
+    vision: Option<super::vision::Classification>,
     model: InstalledModel,
     instance: Arc<dyn ModelInstance>,
     result_schema: ResultSchema,

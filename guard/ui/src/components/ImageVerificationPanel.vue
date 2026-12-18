@@ -81,6 +81,13 @@
             :title="`推理失败：${detail.error_code || '请检查模型和输入图片'}`"
           />
           <template v-if="detail.state === 'succeeded'">
+            <div v-if="semanticItems.length" class="semantic-result">
+              <strong>图片分类</strong>
+              <div v-for="item in semanticItems" :key="item.class_id" class="semantic-item">
+                <span>{{ item.display_name }}</span>
+                <span>置信度 {{ (item.confidence * 100).toFixed(2) }}%</span>
+              </div>
+            </div>
             <div v-if="outputs" class="tensors">
               <div v-for="output in outputs" :key="output.name">
                 {{ output.name }} · {{ output.dtype }} [{{ output.shape.join(" × ") }}] ·
@@ -272,6 +279,44 @@ const outputs = computed(() =>
     : undefined,
 );
 
+interface VisionItem {
+  label: string;
+  display_name: string;
+  class_id: number;
+  confidence: number;
+}
+
+const semanticItems = computed<VisionItem[]>(() => {
+  const value = detail.value?.semantic_result as {
+    schema: string;
+    version: number;
+    task_kind: string;
+    items: VisionItem[];
+  } | null;
+  if (
+    value?.schema !== "vision_result_v1" ||
+    value.version !== 1 ||
+    value.task_kind !== "classification" ||
+    !Array.isArray(value.items) ||
+    value.items.length > 5
+  )
+    return [];
+  return value.items.every(
+    (item) =>
+      typeof item?.label === "string" &&
+      item.label.trim() &&
+      typeof item.display_name === "string" &&
+      item.display_name.trim() &&
+      Number.isSafeInteger(item.class_id) &&
+      item.class_id >= 0 &&
+      Number.isFinite(item.confidence) &&
+      item.confidence >= 0 &&
+      item.confidence <= 1,
+  )
+    ? value.items
+    : [];
+});
+
 async function compare(file: UploadFile) {
   const actual = outputs.value;
   if (!file.raw || !actual || comparing.value) return;
@@ -336,6 +381,25 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.semantic-result {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--component-bg-soft);
+}
+.semantic-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 4px 16px;
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+}
+.semantic-item:first-of-type {
+  color: var(--cyan);
+  font-weight: 600;
+}
 .verification-grid {
   display: grid;
   grid-template-columns: minmax(260px, 2fr) minmax(0, 3fr);

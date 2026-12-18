@@ -6,6 +6,8 @@ The AVAI Linux x86_64 GNU release layout installs these files under
 - `onnxruntime/LICENSE` and `onnxruntime/ThirdPartyNotices.txt` are from the
   Microsoft ONNX Runtime 1.28.0 CPU x64 release archive
   `onnxruntime-linux-x64-1.28.0.tgz`.
+- `torchvision/LICENSE` covers the ImageNet category names and order from
+  torchvision 0.19.1 (`torchvision/models/_meta.py`) in `imagenet1k.json`.
 - `ort/LICENSE-MIT` and `ort/LICENSE-APACHE` are from the Rust `ort` crate
   version `2.0.0-rc.13`.
 

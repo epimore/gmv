@@ -52,6 +52,7 @@ fn result() -> AiTaskResult {
             version: 1,
             json: br#"{"ok":true}"#.to_vec(),
         }),
+        semantic_output: None,
         actual_model: Some(ModelRef {
             model_id: "model".into(),
             version: "1".into(),

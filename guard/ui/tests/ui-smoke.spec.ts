@@ -951,6 +951,13 @@ test('图片交付验证直传到 AVAI，按实际结果比对并可回读', asy
     ...summary, state: ++reads === 1 ? 'running' : 'succeeded', actual_model_id: 'deployed-model',
     actual_model_version: '2', actual_model_revision: 'r4', actual_model_runtime: 'onnx-cpu',
     result_schema: 'gmv.tensor.outputs', result_schema_version: 1, result: sample,
+    semantic_result: reads === 3 ? undefined : {
+      schema: 'vision_result_v1', version: 1, task_kind: 'classification',
+      items: [
+        { label: 'car', display_name: '汽车', class_id: 1, confidence: reads === 4 ? 'invalid' : 0.96 },
+        { label: 'bus', display_name: '公交车', class_id: 0, confidence: 0.04 },
+      ],
+    },
   } }));
   await page.goto('/ai');
   const panel = page.locator('section').filter({ has: page.getByRole('heading', { name: '模型交付验证' }) }).last();
@@ -964,6 +971,9 @@ test('图片交付验证直传到 AVAI，按实际结果比对并可回读', asy
   await submit.click();
   await expect(panel.getByText('SUCCEEDED')).toBeVisible();
   await expect(panel.getByText('deployed-model / 2 / r4')).toBeVisible();
+  await expect(panel.getByText('汽车')).toBeVisible();
+  await expect(panel.getByText('置信度 96.00%')).toBeVisible();
+  await expect(panel.getByText('公交车')).toBeVisible();
   const baseline = panel.locator('input[accept=".json"]');
   await baseline.setInputFiles({ name: 'expected.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(sample)) });
   await expect(panel.getByText(/符合基准 2\/2/)).toBeVisible();
@@ -973,6 +983,12 @@ test('图片交付验证直传到 AVAI，按实际结果比对并可回读', asy
   await page.getByRole('button', { name: '结果', exact: true }).click();
   await expect.poll(() => reads).toBe(3);
   await expect(panel.getByText(/符合基准/)).toHaveCount(0);
+  await expect(panel.getByText('图片分类')).toHaveCount(0);
+  await expect(panel.getByText('本地比对基准 JSON')).toBeVisible();
+  await panel.getByText('刷新结果').click();
+  await expect.poll(() => reads).toBe(4);
+  await expect(panel.getByText('本地比对基准 JSON')).toBeVisible();
+  await expect(panel.getByText('图片分类')).toHaveCount(0);
   expect(uploads).toBe(1);
   expect(tasks).toBe(1);
 });

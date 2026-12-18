@@ -345,38 +345,11 @@ async fn native_onnx_cpu_acceptance_and_cooperative_termination() {
         &installed.identity
     );
 
-    let object_root = root.0.join("objects");
-    std::fs::create_dir_all(&object_root).unwrap();
     let object_id = "native-owned-image";
     let input_bytes = std::fs::read(Path::new(FIXTURE).join("input.png")).unwrap();
-    std::fs::write(object_root.join(object_id), &input_bytes).unwrap();
-    let node = NodeIdentity {
-        node_id: "avai-native-test".to_string(),
-        instance_id: "instance-native-test".to_string(),
-        kind: NodeKind::Avai as i32,
-    };
-    let task_runtime = GlobalRuntime::register_default(base::utils::rt::RuntimeType::Custom(
-        "avai-native-onnx-task".to_string(),
-    ))
-    .unwrap();
-    let tasks = TaskManager::open_with_model_manager(
-        node.clone(),
-        vec!["tensor.test".to_string()],
-        TaskManagerConfig {
-            database_path: root.0.join("models.db"),
-            queue_size: 2,
-            worker_count: 1,
-            source_policy: SourcePolicy {
-                object_root,
-                ..SourcePolicy::default()
-            },
-            max_result_bytes: 1024 * 1024,
-        },
-        Some(restarted.clone()),
-        &task_runtime,
-    )
-    .await
-    .unwrap();
+    let (tasks, node, task_runtime) =
+        task_manager(&root, restarted.clone(), "avai-native-onnx-task").await;
+    std::fs::write(root.0.join("objects").join(object_id), &input_bytes).unwrap();
     tasks
         .create_task(
             CreateTaskRequest {
@@ -437,16 +410,12 @@ async fn native_onnx_cpu_acceptance_and_cooperative_termination() {
         );
         base::tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(
-        task_result
-            .expect("non-Stream native task did not succeed")
-            .typed_result
-            .unwrap()
-            .actual_model
-            .unwrap()
-            .runtime,
-        "onnx-cpu"
-    );
+    let result = task_result
+        .expect("non-Stream native task did not succeed")
+        .typed_result
+        .unwrap();
+    assert!(result.semantic_output.is_none());
+    assert_eq!(result.actual_model.unwrap().runtime, "onnx-cpu");
     let failed_root = root.0.join("failed");
     std::fs::create_dir_all(&failed_root).unwrap();
     write_package(&failed_root, "failed", "model.onnx", 1, true);
@@ -751,4 +720,107 @@ async fn native_onnx_cpu_acceptance_and_cooperative_termination() {
     repository.close().await;
     let released = provider.lifetime_snapshot();
     assert_eq!(released.instances_created, released.instances_dropped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the signed open-model smoke bundle and ORT library"]
+async fn vision_result_v1_open_model_regression() {
+    let source = PathBuf::from(std::env::var_os("AVAI_TEST_OPEN_MODEL").unwrap());
+    let library = std::env::var("AVAI_TEST_ORT_LIBRARY").unwrap();
+    let provider = OnnxCpuProvider::initialize_for_test(&library, Default::default()).unwrap();
+    let mut policy = policy();
+    let key = policy.trusted_signing_keys.remove("test-key").unwrap();
+    policy.trusted_signing_keys.insert("smoke-key".into(), key);
+    let package = verify_package(&source, &policy).unwrap();
+    let root = TestRoot::new("classification");
+    let repository = ModelRepository::open(&root.0.join("models.db"), &root.0.join("models"))
+        .await
+        .unwrap();
+    let installed = repository.install(&package, 1).await.unwrap();
+    let open = || {
+        ModelManager::open(
+            repository.clone(),
+            vec![Arc::new(provider.clone())],
+            ModelManagerConfig::default(),
+        )
+    };
+    let manager = open().await.unwrap();
+    manager.preload(&installed.identity, 2).await.unwrap();
+    manager.activate(&installed.identity, 3).await.unwrap();
+    drop(manager);
+    let restarted = open().await.unwrap();
+    let object_id = "native-owned-image";
+    let input_bytes = std::fs::read(source.join("tests/input.png")).unwrap();
+    let (tasks, node, _runtime) = task_manager(&root, restarted, "avai-vision-regression").await;
+    std::fs::write(root.0.join("objects").join(object_id), &input_bytes).unwrap();
+    create_owned_task(&tasks, &node, "vision", object_id, &input_bytes, 10).await;
+    let task = wait_for_task(&tasks, "vision").await;
+    let result = task.typed_result.unwrap();
+    assert_eq!(task.result, result.output.unwrap().json);
+    let raw: base::serde_json::Value = base::serde_json::from_slice(&task.result).unwrap();
+    let expected: base::serde_json::Value =
+        base::serde_json::from_slice(&std::fs::read(source.join("tests/expected.json")).unwrap())
+            .unwrap();
+    let scores = raw["outputs"][0]["data"].as_array().unwrap();
+    let baseline = expected["outputs"][0]["data"].as_array().unwrap();
+    assert_eq!(scores.len(), 1000);
+    assert_eq!(scores.len(), baseline.len());
+    for (score, reference) in scores.iter().zip(baseline) {
+        let reference = reference.as_f64().unwrap();
+        assert!((score.as_f64().unwrap() - reference).abs() <= 1e-4 + 1e-4 * reference.abs());
+    }
+    let semantic = result.semantic_output.unwrap();
+    assert_eq!(semantic.schema, "vision_result_v1");
+    let value: base::serde_json::Value = base::serde_json::from_slice(&semantic.json).unwrap();
+    let items = value["items"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[0]["class_id"], 908);
+    assert_eq!(items[0]["display_name"], "机翼");
+    let probability = scores[908].as_f64().unwrap().exp()
+        / scores
+            .iter()
+            .map(|s| s.as_f64().unwrap().exp())
+            .sum::<f64>();
+    assert!((items[0]["confidence"].as_f64().unwrap() - probability).abs() < 1e-6);
+    tasks.close_and_wait().await.unwrap();
+    drop(tasks);
+    provider.close_and_wait().await.unwrap();
+    repository.close().await;
+}
+
+async fn task_manager(
+    root: &TestRoot,
+    manager: ModelManager,
+    runtime_name: &str,
+) -> (TaskManager, NodeIdentity, GlobalRuntime) {
+    let object_root = root.0.join("objects");
+    std::fs::create_dir_all(&object_root).unwrap();
+    let node = NodeIdentity {
+        node_id: "avai-native-test".to_string(),
+        instance_id: "instance-native-test".to_string(),
+        kind: NodeKind::Avai as i32,
+    };
+    let task_runtime = GlobalRuntime::register_default(base::utils::rt::RuntimeType::Custom(
+        runtime_name.to_string(),
+    ))
+    .unwrap();
+    let tasks = TaskManager::open_with_model_manager(
+        node.clone(),
+        vec!["tensor.test".to_string()],
+        TaskManagerConfig {
+            database_path: root.0.join("models.db"),
+            queue_size: 2,
+            worker_count: 1,
+            source_policy: SourcePolicy {
+                object_root,
+                ..SourcePolicy::default()
+            },
+            max_result_bytes: 1024 * 1024,
+        },
+        Some(manager),
+        &task_runtime,
+    )
+    .await
+    .unwrap();
+    (tasks, node, task_runtime)
 }

@@ -776,16 +776,27 @@ fn package_policy() -> PackagePolicy {
     }
 }
 
-fn write_package(root: &Path, model: &ModelIdentity) {
+const CLASSIFICATION_SCHEMA: &[u8] = br#"{
+    "type": "object",
+    "x-gmv-vision": {
+        "task_kind": "classification",
+        "output": "output",
+        "scores": "logits",
+        "labels": [
+            {"label":"red","display_name":"Red"},
+            {"label":"green","display_name":"Green"},
+            {"label":"blue","display_name":"Blue"}
+        ]
+    }
+}"#;
+
+fn write_package(root: &Path, model: &ModelIdentity, schema: &[u8]) {
     let png = base::base64::engine::general_purpose::STANDARD
         .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
         .unwrap();
     let files = [
         ("model/model.bin", b"external-model".as_slice()),
-        (
-            "schema/result.schema.json",
-            br#"{"type":"object"}"#.as_slice(),
-        ),
+        ("schema/result.schema.json", schema),
         ("tests/input.png", png.as_slice()),
         ("tests/expected.json", RESULT),
     ];
@@ -835,7 +846,7 @@ async fn setup_repository(root: &TestRoot) -> ModelRepository {
             .unwrap();
     let source = root.path().join("source");
     std::fs::create_dir_all(&source).unwrap();
-    write_package(&source, &identity());
+    write_package(&source, &identity(), CLASSIFICATION_SCHEMA);
     let package = verify_package(&source, &package_policy()).unwrap();
     repository.install(&package, 1).await.unwrap();
     repository
@@ -844,7 +855,7 @@ async fn setup_repository(root: &TestRoot) -> ModelRepository {
 async fn install_model(repository: &ModelRepository, root: &TestRoot, model: &ModelIdentity) {
     let source = root.path().join(format!("source-{}", model.revision));
     std::fs::create_dir_all(&source).unwrap();
-    write_package(&source, model);
+    write_package(&source, model, br#"{"type":"object"}"#);
     let package = verify_package(&source, &package_policy()).unwrap();
     repository.install(&package, 1).await.unwrap();
 }
@@ -1406,7 +1417,16 @@ async fn task_manager_owned_image_uses_external_provider_and_local_actual_model(
         .await;
     let terminal = wait_terminal(&tasks, "external-owned").await;
     assert_eq!(terminal.state, AiTaskState::Succeeded as i32);
-    let actual = terminal.typed_result.unwrap().actual_model.unwrap();
+    let result = terminal.typed_result.unwrap();
+    assert_eq!(terminal.result, RESULT);
+    assert_eq!(result.output.unwrap().json, RESULT);
+    let semantic = result.semantic_output.unwrap();
+    assert_eq!(semantic.schema, "vision_result_v1");
+    assert_eq!(semantic.version, 1);
+    let payload: base::serde_json::Value = base::serde_json::from_slice(&semantic.json).unwrap();
+    assert_eq!(payload["items"][0]["display_name"], "Blue");
+    assert_eq!(payload["items"][0]["class_id"], 2);
+    let actual = result.actual_model.unwrap();
     assert_eq!(actual.model_id, "model-a");
     assert_eq!(actual.version, "1");
     assert_eq!(actual.revision, "rev-a");
@@ -2450,4 +2470,31 @@ async fn ignored_cancel_fences_session_but_preserves_deadline_cause() {
     server.state.release.notify_waiters();
     repository.close().await;
     server.stop().await;
+}
+
+#[test]
+fn classification_schema_must_match_the_signed_tensor_and_labels() {
+    let root = TestRoot::new("classification-schema");
+    for (field, invalid) in [
+        ("output", base::serde_json::json!("not-declared")),
+        ("scores", base::serde_json::json!("guess")),
+        (
+            "labels",
+            base::serde_json::json!([{"label":"red","display_name":"Red"}]),
+        ),
+    ] {
+        let mut schema: base::serde_json::Value =
+            base::serde_json::from_slice(CLASSIFICATION_SCHEMA).unwrap();
+        schema["x-gmv-vision"][field] = invalid;
+        let path = root.path().join(field);
+        write_package(
+            &path,
+            &identity(),
+            &base::serde_json::to_vec(&schema).unwrap(),
+        );
+        assert_eq!(
+            verify_package(&path, &package_policy()).unwrap_err().code,
+            "invalid_result_schema"
+        );
+    }
 }

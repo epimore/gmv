@@ -3599,6 +3599,14 @@ impl BusinessControl {
         let result = (!result_bytes.is_empty())
             .then(|| base::serde_json::from_slice(result_bytes).ok())
             .flatten();
+        let semantic_result = typed
+            .as_ref()
+            .and_then(|result| result.semantic_output.as_ref())
+            .filter(|output| output.schema == "vision_result_v1" && output.version == 1)
+            .and_then(|output| {
+                base::serde_json::from_slice::<base::serde_json::Value>(&output.json).ok()
+            })
+            .filter(|value| value["schema"] == "vision_result_v1" && value["version"] == 1);
         edge.success();
         Ok(AiTaskDetail {
             summary: AiTaskSummary {
@@ -3638,6 +3646,7 @@ impl BusinessControl {
                 .map(|model| model.runtime.clone())
                 .unwrap_or_default(),
             result,
+            semantic_result,
             error_code: response
                 .error
                 .as_ref()
