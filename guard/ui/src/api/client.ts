@@ -97,7 +97,17 @@ interface AiUploadTicket {
   max_bytes: number;
 }
 export interface AvaiInstallationNode { node_id: string; instance_id: string; connection: string; health: string; last_seen_at_ms: number }
-export interface AvaiInstallationInfo { installation_id: string; host_id: string; avai_nodes: AvaiInstallationNode[]; gmv_center_agent_nodes: AvaiInstallationNode[]; status_available: boolean; status_error: string | null; center_connection: string | null; current_revision: string | null; desired_revision: string | null; staged_revision: string | null; delivery_state: string | null; observed_at_epoch_ms: number | null; stale: boolean }
+export interface AvaiModelDelivery {
+  component_id: string;
+  model_id: string;
+  desired_version: string;
+  desired_revision: string;
+  phase: string;
+  current_version: string;
+  current_revision: string;
+  actual_observed_at_epoch_ms: number;
+}
+export interface AvaiInstallationInfo { model_deliveries?: AvaiModelDelivery[]; installation_id: string; host_id: string; avai_nodes: AvaiInstallationNode[]; gmv_center_agent_nodes: AvaiInstallationNode[]; status_available: boolean; status_error: string | null; center_connection: string | null; current_revision: string | null; desired_revision: string | null; staged_revision: string | null; delivery_state: string | null; observed_at_epoch_ms: number | null; stale: boolean }
 export interface CreateUserPayload { username: string; role: Role; nickname: string; password: string; enabled: boolean; expires_at_ms: number | null }
 export interface UpdateUserPayload { role: Role; nickname?: string; password?: string | null; enabled: boolean; expires_at_ms: number | null }
 export interface UpdateProfilePayload { nickname?: string; password?: string }

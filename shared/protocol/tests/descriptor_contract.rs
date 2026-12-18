@@ -553,6 +553,31 @@ fn node_identity_contains_instance_id_fencing_token() {
 fn gmv_center_agent_contract_has_stable_identity_and_typed_commands() {
     let descriptor = descriptor();
     let guard = descriptor_file(&descriptor, "gmv.guard.v1");
+    let status = descriptor_message(guard, "GmvCenterAgentStatusSnapshot");
+    assert_eq!(descriptor_field_number(status, "host_id"), Some(9));
+    assert_eq!(
+        descriptor_field_number(status, "model_deliveries"),
+        Some(10)
+    );
+    let model = descriptor_message(guard, "AgentModelDelivery");
+    for (number, field) in [
+        "component_id",
+        "model_id",
+        "desired_version",
+        "desired_revision",
+        "phase",
+        "current_version",
+        "current_revision",
+        "actual_observed_at_epoch_ms",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            descriptor_field_number(model, field),
+            Some(number as i32 + 1)
+        );
+    }
     let register = descriptor_message(guard, "RegisterNodeRequest");
     assert_eq!(
         descriptor_field_number(register, "installation_id"),

@@ -99,8 +99,8 @@ guard:
         kind: STREAM # SESSION-GB28181 | SESSION-ONVIF | STREAM | AVAI
       - id: "avai-node-1"
         kind: AVAI
-      # - id: "agent-node-1"
-      #   kind: GMV-CENTER-AGENT
+      - id: "dev-smoke-agent"
+        kind: GMV-CENTER-AGENT
 
   # Guard 自有业务数据库；与 Session 业务库、GMVC MySQL、Agent/AVAI SQLite 是不同 owner。
   database:

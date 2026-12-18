@@ -206,6 +206,19 @@ message GmvCenterAgentStatusSnapshot {
   string delivery_state = 7;
   int64 observed_at_epoch_ms = 8;
   string host_id = 9;
+  repeated AgentModelDelivery model_deliveries = 10;
+}
+
+// Latest journal entry per AVAI component. Current version requires a fresh AVAI observation.
+message AgentModelDelivery {
+  string component_id = 1;
+  string model_id = 2;
+  string desired_version = 3;
+  string desired_revision = 4;
+  string phase = 5;
+  string current_version = 6;
+  string current_revision = 7;
+  int64 actual_observed_at_epoch_ms = 8;
 }
 
 enum CenterConnectionState {

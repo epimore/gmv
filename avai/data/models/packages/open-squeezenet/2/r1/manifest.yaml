@@ -1,0 +1,90 @@
+api_version: gmv.ai/v1
+kind: ModelPlugin
+metadata:
+  model_id: open-squeezenet
+  version: '2'
+  revision: r1
+capabilities:
+- tensor.test
+result_schema:
+  name: gmv.tensor.outputs
+  version: 1
+  path: schema/result.schema.json
+variants:
+- runtime: onnx-cpu
+  runtime_contract_version: 1
+  architecture: x86_64
+  accelerator: cpu
+  artifact: model/model.onnx
+execution:
+  version: 1
+  input:
+    kind: encoded_image_tensor_v1
+    accepted_media_types:
+    - image/png
+    max_bytes: 1024
+    max_width: 1
+    max_height: 1
+    tensor:
+      name: data
+      dtype: f32
+      shape:
+      - 1
+      - 3
+      - 224
+      - 224
+      layout: nchw
+    preprocess:
+      resize: exact
+      interpolation: bilinear
+      color: rgb
+      scale: 0.003921569
+      mean:
+      - 0.485
+      - 0.456
+      - 0.406
+      std:
+      - 0.229
+      - 0.224
+      - 0.225
+  outputs:
+  - name: squeezenet0_flatten0_reshape0
+    dtype: f32
+    shape:
+    - 1
+    - 1000
+    layout: ''
+  postprocess:
+    kind: tensor_json_v1
+resources:
+  memory_mb: 512
+  vram_mb: 0
+  max_batch: 1
+license:
+  spdx: Apache-2.0
+  commercial_use: true
+  redistribution: allowed
+  license_ref: ''
+self_test:
+- input: tests/input.png
+  expected: tests/expected.json
+  oracle:
+    kind: json_numeric_v1
+    abs_tolerance: 0.0001
+    rel_tolerance: 0.0001
+files:
+- path: model/model.onnx
+  sha256: 90543640edfc5023e45cf3a68529c847d2de500ffa53bbadf26593fa607e4641
+  size: 4956208
+- path: tests/input.png
+  sha256: a9560530c3ed0a5b0c8234bb8497f7474fac0aab304e649f74d4a4dd2ea4935b
+  size: 69
+- path: tests/expected.json
+  sha256: d5cd8b4e6a43b99aa60dfd23f86ea69cf7b1d6abe3ce136b383efdfa4f14544d
+  size: 27950
+- path: schema/result.schema.json
+  sha256: 1a73bce2b6bed91b9642c2232924e8d2ed2c6af5f3131bd141002b92cf9cee34
+  size: 40
+signing:
+  key_id: smoke-key
+  signature: d/gdk+6Iir0YwoHUvKPyH88nDUOhR2rtyHJg1gx8HaRQY4QN9MCpEA9ZdBGl2yj667/oLrDfAX1buPy2KOPNBA==

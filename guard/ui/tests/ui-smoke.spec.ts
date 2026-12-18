@@ -885,6 +885,29 @@ test('管理员可恢复并再次隐藏实验功能，直达路由与偏好保�
   await expect(page.getByRole('menuitem', { name: /ONVIF/ })).toHaveCount(0);
 });
 
+test('节点与模型交付区分当前和期望版本，缺少观测时不推断当前版本', async ({ page }) => {
+  await mockAuth(page, true);
+  await page.addInitScript(() => localStorage.setItem('gmv.preview.experimental_features.admin', 'true'));
+  await page.route('**/api/v2/avai/installations', route => route.fulfill({ json: [{
+    installation_id: 'installation', host_id: 'host', avai_nodes: [], gmv_center_agent_nodes: [],
+    center_connection: 'CONNECTED', status_available: true, stale: false, current_revision: 'software-version',
+    model_deliveries: [
+      { component_id: 'avai-1', model_id: 'first-model', desired_version: '2', desired_revision: 'r2', current_version: '1', current_revision: 'r1', phase: 'ACTIVATING' },
+      { component_id: 'avai-2', model_id: 'second-model', desired_version: '3', desired_revision: 'r3', current_version: '', current_revision: '', phase: 'ACTIVATED' },
+    ],
+  }] }));
+  await page.route('**/api/v2/ai/tasks', route => route.fulfill({ json: [] }));
+  await page.goto('/ai');
+  const first = page.getByRole('row', { name: /first-model/ });
+  await expect(first).toContainText('1 / r1');
+  await expect(first).toContainText('2 / r2');
+  await expect(first).toContainText('激活中');
+  const second = page.getByRole('row', { name: /second-model/ });
+  await expect(second).toContainText('未确认');
+  await expect(second).toContainText('已激活');
+  await expect(second).not.toContainText('software-version');
+});
+
 test('图片交付验证直传到 AVAI，按实际结果比对并可回读', async ({ page }) => {
   await mockAuth(page, true);
   await page.addInitScript(() => localStorage.setItem('gmv.preview.experimental_features.admin', 'true'));

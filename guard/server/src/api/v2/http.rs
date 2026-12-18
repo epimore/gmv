@@ -4473,7 +4473,36 @@ async fn nodes(
 
 #[derive(Debug, base::serde::Serialize)]
 #[serde(crate = "base::serde")]
+struct AvaiModelDelivery {
+    component_id: String,
+    model_id: String,
+    desired_version: String,
+    desired_revision: String,
+    phase: String,
+    current_version: String,
+    current_revision: String,
+    actual_observed_at_epoch_ms: i64,
+}
+
+impl From<gmv_protocol::guard::v1::AgentModelDelivery> for AvaiModelDelivery {
+    fn from(value: gmv_protocol::guard::v1::AgentModelDelivery) -> Self {
+        Self {
+            component_id: value.component_id,
+            model_id: value.model_id,
+            desired_version: value.desired_version,
+            desired_revision: value.desired_revision,
+            phase: value.phase,
+            current_version: value.current_version,
+            current_revision: value.current_revision,
+            actual_observed_at_epoch_ms: value.actual_observed_at_epoch_ms,
+        }
+    }
+}
+
+#[derive(Debug, base::serde::Serialize)]
+#[serde(crate = "base::serde")]
 struct AvaiInstallationResponse {
+    model_deliveries: Vec<AvaiModelDelivery>,
     installation_id: String,
     host_id: String,
     avai_nodes: Vec<AvaiInstallationNode>,
@@ -4604,6 +4633,11 @@ async fn avai_installations(
                     Err(error) => (false, Some(error), None),
                 };
                 AvaiInstallationResponse {
+                    model_deliveries: snapshot
+                        .iter()
+                        .flat_map(|value| value.model_deliveries.iter().cloned())
+                        .map(AvaiModelDelivery::from)
+                        .collect(),
                     installation_id: group.installation_id,
                     host_id: group.host_id,
                     avai_nodes: group
