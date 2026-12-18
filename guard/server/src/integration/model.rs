@@ -5,6 +5,7 @@ pub enum IntegrationCallbackPayloadKind {
     SessionAlarm,
     SessionPlaybackPresenceTerminal,
     AvaiTaskResult,
+    AvaiTaskTerminal,
     PlaybackTicketRenewRequested,
 }
 
@@ -28,6 +29,12 @@ pub const INTEGRATION_CALLBACK_EVENTS: &[IntegrationCallbackEventContract] = &[
         summary: "回放在线状态终止",
         description: "回放在线心跳结束、超时或被关闭时，通知第三方同步回放终态。",
         payload_kind: IntegrationCallbackPayloadKind::SessionPlaybackPresenceTerminal,
+    },
+    IntegrationCallbackEventContract {
+        event_type: "avai.task.terminal",
+        summary: "智能分析任务结束",
+        description: "按 task_id 查询结果，终态通知不携带图片或推理数据。",
+        payload_kind: IntegrationCallbackPayloadKind::AvaiTaskTerminal,
     },
     IntegrationCallbackEventContract {
         event_type: "avai.task.result",
@@ -83,6 +90,7 @@ pub const MQTT_COMMAND_ACTIONS: &[&str] = &[
     "gb.resource.reset",
     "gb.image.list",
     "gb.image.snapshot",
+    "gb.image.status",
     "gb.image.access",
     "gb.image.cover",
     "gb.record.list",
@@ -113,6 +121,7 @@ pub const MQTT_COMMAND_ACTIONS: &[&str] = &[
     "stream.output.create",
     "stream.output.close",
     "ai.list",
+    "ai.get",
     "runtime.status.get",
 ];
 
@@ -139,7 +148,7 @@ pub fn mqtt_action_scope(action: &str) -> Option<&'static str> {
         | "gb.resource.confirm"
         | "gb.resource.reset" => Some("devices:write"),
         "device.ptz" => Some("devices:control"),
-        "gb.image.list" | "gb.image.access" => Some("images:read"),
+        "gb.image.list" | "gb.image.access" | "gb.image.status" => Some("images:read"),
         "gb.image.snapshot" | "gb.image.cover" => Some("devices:control"),
         "gb.record.list" | "cloud_recording.list" | "cloud_recording.get" => {
             Some("recordings:read")
@@ -172,7 +181,7 @@ pub fn mqtt_action_scope(action: &str) -> Option<&'static str> {
             Some("streams:read")
         }
         "gb.stream.history" => Some("devices:read"),
-        "ai.list" => Some("ai:read"),
+        "ai.list" | "ai.get" => Some("ai:read"),
         "ai.start" | "ai.cancel" => Some("ai:write"),
         _ => None,
     }
@@ -211,6 +220,10 @@ pub fn mqtt_action_for_http(method: &str, path: &str) -> Option<&'static str> {
             Some("stream.playback")
         }
         ("post", "/gb28181/devices/{device_id}/channels/{channel_id}/ptz") => Some("device.ptz"),
+        (
+            "get",
+            "/gb28181/devices/{device_id}/channels/{channel_id}/images/operations/{operation_id}",
+        ) => Some("gb.image.status"),
         ("get", "/gb28181/devices/{device_id}/channels/{channel_id}/images") => {
             Some("gb.image.list")
         }
@@ -268,7 +281,7 @@ pub fn mqtt_action_for_http(method: &str, path: &str) -> Option<&'static str> {
         ("post", "/streams/{stream_id}/outputs/{output_id}/close") => Some("stream.output.close"),
         ("get", "/ai/tasks") => Some("ai.list"),
         ("post", "/ai/tasks") => Some("ai.start"),
-        ("get", "/ai/tasks/{task_id}") => Some("ai.list"),
+        ("get", "/ai/tasks/{task_id}") => Some("ai.get"),
         ("post", "/ai/tasks/{task_id}/cancel") => Some("ai.cancel"),
         ("get", "/runtime/status") => Some("runtime.status.get"),
         _ => None,

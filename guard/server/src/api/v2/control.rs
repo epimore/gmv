@@ -109,8 +109,14 @@ pub struct GbSessionConfigSummary {
     pub wan_port: u32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, base::serde::Serialize, base::serde::Deserialize,
+)]
+#[serde(crate = "base::serde")]
 pub struct GbSnapshotResult {
+    pub operation_id: String,
+    pub device_id: String,
+    pub channel_id: String,
     pub session_id: String,
     pub session_node_id: String,
     pub image_ids: Vec<String>,
@@ -1516,6 +1522,32 @@ impl BusinessControl {
         count: u32,
         interval: u32,
     ) -> GuardResult<GbSnapshotResult> {
+        self.capture(crate::store::capture::Capture {
+            id: operation_id,
+            device: device_id,
+            channel: channel_id,
+            count,
+            interval,
+            source: "analysis",
+            caller: "guard",
+            expires_ms: i64::MAX,
+        })
+        .await
+    }
+
+    pub(crate) async fn capture(
+        &self,
+        cmd: crate::store::capture::Capture<'_>,
+    ) -> GuardResult<GbSnapshotResult> {
+        self.store.captures.execute(self, cmd).await
+    }
+
+    pub(crate) async fn dispatch_snapshot(
+        &self,
+        cmd: &crate::store::capture::Capture<'_>,
+    ) -> GuardResult<GbSnapshotResult> {
+        let (operation_id, device_id, channel_id, count, interval) =
+            (cmd.id, cmd.device, cmd.channel, cmd.count, cmd.interval);
         let device = self
             .get_gb_device(device_id)
             .await?
@@ -1536,10 +1568,13 @@ impl BusinessControl {
             return Err(node_unavailable("session", "snapshot_image", &node_id));
         }
         let mut client = self.session_client(&session).await?;
+        if now_ms() >= cmd.expires_ms {
+            return Err(GuardError::Conflict("capture command expired".into()));
+        }
         let request = SnapshotImageRequest {
             operation: Some(OperationRef {
                 operation_id: operation_id.to_string(),
-                idempotency_key: String::new(),
+                idempotency_key: operation_id.to_string(),
             }),
             device_id: device_id.to_string(),
             channel_id: channel_id.to_string(),
@@ -1575,8 +1610,18 @@ impl BusinessControl {
                 "session snapshot returned empty session id".to_string(),
             ));
         }
+        if response.image_ids.is_empty() || response.image_ids.iter().any(|id| id.trim().is_empty())
+        {
+            edge.invalid_response("missing_snapshot_images");
+            return Err(GuardError::Conflict(
+                "snapshot returned no persisted image identity".into(),
+            ));
+        }
         edge.success();
         Ok(GbSnapshotResult {
+            operation_id: operation_id.into(),
+            device_id: device_id.into(),
+            channel_id: channel_id.into(),
             session_id: response.session_id,
             session_node_id: session.identity.node_id,
             image_ids: response.image_ids,
@@ -2943,6 +2988,11 @@ impl BusinessControl {
         channel_id: &str,
         snapshot: GbSnapshotOptions,
     ) -> GuardResult<AiTaskSummary> {
+        if snapshot.count > 1 {
+            return Err(GuardError::InvalidConfig(
+                "snapshot analysis requires one image".into(),
+            ));
+        }
         let snapshot = self
             .snapshot_image(
                 operation_id,
@@ -2952,11 +3002,12 @@ impl BusinessControl {
                 snapshot.interval,
             )
             .await?;
-        let image_id = snapshot.image_ids.last().cloned().ok_or_else(|| {
-            GuardError::Conflict(
-                "session completed the snapshot without a persisted image identity".to_string(),
-            )
-        })?;
+        let [image_id] = snapshot.image_ids.as_slice() else {
+            return Err(GuardError::Conflict(
+                "expected exactly one snapshot image".into(),
+            ));
+        };
+        let image_id = image_id.clone();
         self.start_ai_source(
             operation_id,
             capability,
@@ -3602,11 +3653,19 @@ impl BusinessControl {
         let semantic_result = typed
             .as_ref()
             .and_then(|result| result.semantic_output.as_ref())
-            .filter(|output| output.schema == "vision_result_v1" && output.version == 1)
-            .and_then(|output| {
-                base::serde_json::from_slice::<base::serde_json::Value>(&output.json).ok()
+            .filter(|output| {
+                matches!(
+                    output.schema.as_str(),
+                    "vision_result_v1" | "vehicle_detection_v1"
+                ) && output.version == 1
             })
-            .filter(|value| value["schema"] == "vision_result_v1" && value["version"] == 1);
+            .and_then(|output| {
+                base::serde_json::from_slice::<base::serde_json::Value>(&output.json)
+                    .ok()
+                    .filter(|value| {
+                        value["schema"] == output.schema && value["version"] == output.version
+                    })
+            });
         edge.success();
         Ok(AiTaskDetail {
             summary: AiTaskSummary {

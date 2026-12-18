@@ -18,6 +18,7 @@ use std::{
 };
 
 const MODEL_SHA: &str = "1eeff551a67ae8d565ca33b572fc4b66e3ef357b0eb2863bb9ff47a918cc4088";
+const VEHICLE_SHA: &str = "23bd48cbef7203445ad7382cba8d0fc87ae192d448c8b40d44271bf5846964e7";
 const BIAS_NAME: &[u8] = b"\x42\x17squeezenet0_conv25_bias";
 
 fn cpu_session(model: &[u8]) -> ort::Result<Session> {
@@ -115,9 +116,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let library = Path::new(&args[1]);
     let root = PathBuf::from(&args[2]);
     let mut model = fs::read(model_path)?;
-    if sha(&model) != MODEL_SHA {
-        return Err("SqueezeNet model SHA-256 mismatch".into());
+    let vehicle = sha(&model) == VEHICLE_SHA;
+    if !vehicle && sha(&model) != MODEL_SHA {
+        return Err("unrecognized smoke model SHA-256".into());
     }
+    if vehicle && args.len() != 3 {
+        return Err("vehicle model does not support bias tuning".into());
+    }
+    let side = if vehicle { 416usize } else { 224 };
+    let scale = if vehicle { 1.0 } else { 1.0 / 255.0 };
     ort::init_from(library)?
         .with_name("open-model-bundle-smoke")
         .with_telemetry(false)
@@ -131,7 +138,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("expected one input and at least one output".into());
     }
     let input = outlet(&session.inputs()[0], "nchw")?;
-    if input.shape != [1, 3, 224, 224] {
+    if input.shape != [1, 3, side as u64, side as u64] {
         return Err(format!("unexpected input shape: {:?}", input.shape).into());
     }
     let outputs = session
@@ -152,15 +159,27 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let decoded = image::load_from_memory(&image_bytes)?;
     let pixels = decoded
-        .resize_exact(224, 224, image::imageops::FilterType::Triangle)
+        .resize_exact(
+            side as u32,
+            side as u32,
+            image::imageops::FilterType::Triangle,
+        )
         .to_rgb8();
-    let mean = [0.485_f32, 0.456, 0.406];
-    let std = [0.229_f32, 0.224, 0.225];
-    let mut data = vec![0_f32; 3 * 224 * 224];
+    let mean = if vehicle {
+        [0.; 3]
+    } else {
+        [0.485_f32, 0.456, 0.406]
+    };
+    let std = if vehicle {
+        [1.; 3]
+    } else {
+        [0.229_f32, 0.224, 0.225]
+    };
+    let mut data = vec![0_f32; 3 * side * side];
     for (index, pixel) in pixels.pixels().enumerate() {
         for channel in 0..3 {
-            data[channel * 224 * 224 + index] =
-                (f32::from(pixel[channel]) * (1.0 / 255.0) - mean[channel]) / std[channel];
+            data[channel * side * side + index] =
+                (f32::from(pixel[channel]) * scale - mean[channel]) / std[channel];
         }
     }
     let training = if args.len() == 4 {
@@ -176,7 +195,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
-    let tensor = Tensor::from_array((vec![1_usize, 3, 224, 224], data.into_boxed_slice()))?;
+    let tensor = Tensor::from_array((vec![1_usize, 3, side, side], data.into_boxed_slice()))?;
     let result = session.run(vec![(input.name.as_str(), tensor)])?;
     let mut values = Vec::<Value>::new();
     for contract in &outputs {
@@ -197,7 +216,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         values.push(json!({"name":contract.name,"dtype":"f32","shape":contract.shape,"data":data}));
     }
     let expected = base::serde_json::to_vec_pretty(&json!({"outputs":values}))?;
-    let schema = br#"{"type":"object","required":["outputs"]}"#.to_vec();
+    let schema = if vehicle {
+        base::serde_json::to_vec(
+            &json!({"type":"object","required":["outputs"],"x-gmv-vision":{
+                "task_kind":"vehicle_detection","output":"vehicles","threshold":0.30,"iou_threshold":0.45
+            }}),
+        )?
+    } else {
+        br#"{"type":"object","required":["outputs"]}"#.to_vec()
+    };
     let files = vec![
         ("model/model.onnx", model),
         ("tests/input.png", image_bytes.to_vec()),
@@ -209,11 +236,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         api_version: MODEL_PACKAGE_API_VERSION.into(),
         kind: MODEL_PACKAGE_KIND.into(),
         metadata: ModelIdentity {
-            model_id: "open-squeezenet".into(),
+            model_id: if vehicle {
+                "yolox-nano-vehicle"
+            } else {
+                "open-squeezenet"
+            }
+            .into(),
             version: if training.is_some() { "2" } else { "1" }.into(),
             revision: "r1".into(),
         },
-        capabilities: vec!["tensor.test".into()],
+        capabilities: vec![
+            if vehicle {
+                "vehicle.detect"
+            } else {
+                "tensor.test"
+            }
+            .into(),
+        ],
         result_schema: ResultSchema {
             name: "gmv.tensor.outputs".into(),
             version: 1,
@@ -230,16 +269,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             version: 1,
             input: ExecutionInput {
                 kind: "encoded_image_tensor_v1".into(),
-                accepted_media_types: vec!["image/png".into()],
-                max_bytes: 1024,
-                max_width: decoded.width(),
-                max_height: decoded.height(),
+                accepted_media_types: if vehicle {
+                    vec!["image/jpeg".into(), "image/png".into(), "image/webp".into()]
+                } else {
+                    vec!["image/png".into()]
+                },
+                max_bytes: if vehicle { 16 * 1024 * 1024 } else { 1024 },
+                max_width: if vehicle { 4096 } else { decoded.width() },
+                max_height: if vehicle { 4096 } else { decoded.height() },
                 tensor: input.clone(),
                 preprocess: PreprocessContract {
                     resize: "exact".into(),
                     interpolation: "bilinear".into(),
                     color: "rgb".into(),
-                    scale: 1.0 / 255.0,
+                    scale,
                     mean,
                     std,
                 },
@@ -316,7 +359,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         root.join("public-key.txt"),
         format!("{}\n", STANDARD.encode(key.verifying_key().to_bytes())),
     )?;
-    let resources = json!({"model_source":"https://huggingface.co/onnxmodelzoo/squeezenet1.1-7/resolve/61e525224ad479521059f4586bcacf50ad3627ca/squeezenet1.1-7.onnx","source_revision":"61e525224ad479521059f4586bcacf50ad3627ca","model_sha256":sha(&files[0].1),"model_size_bytes":files[0].1.len(),"bundle_sha256":sha(&bundle),"bundle_size_bytes":bundle.len(),"manifest_sha256":sha(&manifest_bytes),"runtime_sha256":sha(&fs::read(library)?),"runtime_build_info":build,"input":input,"outputs":outputs,"signing_key_id":"smoke-key","test_only_key":true,"trained_or_finetuned":training.is_some(),"training":training,"pretrained_sha256":MODEL_SHA,"input_sha256":sha(&image_bytes),"code_sha256":sha(include_bytes!("open_model_bundle.rs"))});
+    let mut resources = json!({"model_source":"https://huggingface.co/onnxmodelzoo/squeezenet1.1-7/resolve/61e525224ad479521059f4586bcacf50ad3627ca/squeezenet1.1-7.onnx","source_revision":"61e525224ad479521059f4586bcacf50ad3627ca","model_sha256":sha(&files[0].1),"model_size_bytes":files[0].1.len(),"bundle_sha256":sha(&bundle),"bundle_size_bytes":bundle.len(),"manifest_sha256":sha(&manifest_bytes),"runtime_sha256":sha(&fs::read(library)?),"runtime_build_info":build,"input":input,"outputs":outputs,"signing_key_id":"smoke-key","test_only_key":true,"trained_or_finetuned":training.is_some(),"training":training,"pretrained_sha256":MODEL_SHA,"input_sha256":sha(&image_bytes),"code_sha256":sha(include_bytes!("open_model_bundle.rs"))});
+    if vehicle {
+        resources["model_source"] = json!(
+            "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_nano.onnx"
+        );
+        resources["source_revision"] = json!("0.1.1rc0");
+        resources["pretrained_sha256"] =
+            json!("c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d");
+        resources["preparation_sha256"] = json!(sha(include_bytes!("prepare_vehicle_model.py")));
+    }
     fs::write(
         root.join("resources.json"),
         base::serde_json::to_vec_pretty(&resources)?,

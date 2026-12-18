@@ -165,7 +165,7 @@ message AiTaskResult {
   ModelRef actual_model = 2;
   repeated EvidenceRef evidence = 3;
   int64 completed_at_epoch_ms = 4;
-  // Optional vision_result_v1 (version 1), see vision_result_v1.schema.json.
+  // Optional vision_result_v1 or vehicle_detection_v1, see the respective JSON schemas.
   // output remains the unmodified model payload used for numeric regression.
   VersionedPayload semantic_output = 5;
 }

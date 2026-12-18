@@ -202,11 +202,16 @@ async fn wait_for_task(
 async fn create_owned_task(
     tasks: &TaskManager,
     node: &NodeIdentity,
+    capability: &str,
     task_id: &str,
     object_id: &str,
     input_bytes: &[u8],
     now_epoch_ms: i64,
 ) {
+    let (width, height) = image::load_from_memory(input_bytes)
+        .unwrap()
+        .to_rgb8()
+        .dimensions();
     tasks
         .create_task(
             CreateTaskRequest {
@@ -215,7 +220,7 @@ async fn create_owned_task(
                     idempotency_key: format!("idempotency-{task_id}"),
                 }),
                 task_id: task_id.to_string(),
-                capability: "tensor.test".to_string(),
+                capability: capability.to_string(),
                 expected_avai: Some(node.clone()),
                 source: Some(SourceSpec {
                     source: Some(source_spec::Source::OwnedImage(OwnedImageRef {
@@ -228,13 +233,13 @@ async fn create_owned_task(
                             content_type: "image/png".to_string(),
                             size_bytes: input_bytes.len() as u64,
                             sha256: format!("{:x}", base::sha2::Sha256::digest(input_bytes)),
-                            width: 1,
-                            height: 1,
+                            width,
+                            height,
                         }),
                         access: Some(AccessGrant {
                             grant_id: format!("grant-{task_id}"),
                             expected_consumer: Some(node.clone()),
-                            purpose: "tensor.test".to_string(),
+                            purpose: capability.to_string(),
                             expires_at_epoch_ms: i64::MAX,
                             endpoints: vec![DataEndpoint {
                                 name: "image".to_string(),
@@ -632,10 +637,28 @@ async fn native_onnx_cpu_acceptance_and_cooperative_termination() {
     restarted.preload(&revision_b.identity, 11).await.unwrap();
 
     let before_a_task = provider.lifetime_snapshot();
-    create_owned_task(&tasks, &node, "native-task-a", object_id, &input_bytes, 12).await;
+    create_owned_task(
+        &tasks,
+        &node,
+        "tensor.test",
+        "native-task-a",
+        object_id,
+        &input_bytes,
+        12,
+    )
+    .await;
     wait_for_native_job(&provider, before_a_task.admitted_jobs).await;
     restarted.activate(&revision_b.identity, 13).await.unwrap();
-    create_owned_task(&tasks, &node, "native-task-b", object_id, &input_bytes, 14).await;
+    create_owned_task(
+        &tasks,
+        &node,
+        "tensor.test",
+        "native-task-b",
+        object_id,
+        &input_bytes,
+        14,
+    )
+    .await;
     assert_eq!(
         restarted
             .retire_previous("tensor.test", 15)
@@ -691,6 +714,7 @@ async fn native_onnx_cpu_acceptance_and_cooperative_termination() {
     create_owned_task(
         &tasks,
         &node,
+        "tensor.test",
         "native-shutdown-task",
         object_id,
         &input_bytes,
@@ -724,6 +748,71 @@ async fn native_onnx_cpu_acceptance_and_cooperative_termination() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the signed open-model smoke bundle and ORT library"]
+async fn vehicle_detection_real_image() {
+    let source = PathBuf::from(std::env::var_os("AVAI_TEST_VEHICLE_MODEL").unwrap());
+    let library = std::env::var("AVAI_TEST_ORT_LIBRARY").unwrap();
+    let provider = OnnxCpuProvider::initialize_for_test(&library, Default::default()).unwrap();
+    let mut policy = policy();
+    let key = policy.trusted_signing_keys.remove("test-key").unwrap();
+    policy.trusted_signing_keys.insert("smoke-key".into(), key);
+    let package = verify_package(&source, &policy).unwrap();
+    let root = TestRoot::new("vehicle");
+    let repository = ModelRepository::open(&root.0.join("models.db"), &root.0.join("models"))
+        .await
+        .unwrap();
+    let installed = repository.install(&package, 1).await.unwrap();
+    let open = || {
+        ModelManager::open(
+            repository.clone(),
+            vec![Arc::new(provider.clone())],
+            ModelManagerConfig::default(),
+        )
+    };
+    let manager = open().await.unwrap();
+    manager.preload(&installed.identity, 2).await.unwrap();
+    manager.activate(&installed.identity, 3).await.unwrap();
+    drop(manager);
+    let restarted = open().await.unwrap();
+    let object_id = "native-owned-image";
+
+    let input = image::open(std::env::var_os("AVAI_TEST_VEHICLE_IMAGE").unwrap()).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    input.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let input_bytes = png.into_inner();
+    let (tasks, node, _runtime) = task_manager(&root, restarted, "avai-vehicle-regression").await;
+    std::fs::write(root.0.join("objects").join(object_id), &input_bytes).unwrap();
+    create_owned_task(
+        &tasks,
+        &node,
+        "vehicle.detect",
+        "vehicle",
+        object_id,
+        &input_bytes,
+        10,
+    )
+    .await;
+    let task = wait_for_task(&tasks, "vehicle").await;
+    assert!(task.error.is_none(), "{:?}", task.error);
+    let result = task.typed_result.unwrap();
+    let semantic = result.semantic_output.unwrap();
+    assert_eq!(semantic.schema, "vehicle_detection_v1");
+    let value: base::serde_json::Value = base::serde_json::from_slice(&semantic.json).unwrap();
+    println!("vehicle result {value}");
+    let items = value["items"].as_array().unwrap();
+    assert_eq!(value["vehicle_count"], items.len());
+    assert!(
+        items
+            .iter()
+            .any(|v| v["label"] == "bus" && v["confidence"].as_f64().unwrap() > 0.3)
+    );
+    tasks.close_and_wait().await.unwrap();
+    drop(tasks);
+    provider.close_and_wait().await.unwrap();
+    repository.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the signed open-model smoke bundle and ORT library"]
 async fn vision_result_v1_open_model_regression() {
     let source = PathBuf::from(std::env::var_os("AVAI_TEST_OPEN_MODEL").unwrap());
     let library = std::env::var("AVAI_TEST_ORT_LIBRARY").unwrap();
@@ -753,7 +842,16 @@ async fn vision_result_v1_open_model_regression() {
     let input_bytes = std::fs::read(source.join("tests/input.png")).unwrap();
     let (tasks, node, _runtime) = task_manager(&root, restarted, "avai-vision-regression").await;
     std::fs::write(root.0.join("objects").join(object_id), &input_bytes).unwrap();
-    create_owned_task(&tasks, &node, "vision", object_id, &input_bytes, 10).await;
+    create_owned_task(
+        &tasks,
+        &node,
+        "tensor.test",
+        "vision",
+        object_id,
+        &input_bytes,
+        10,
+    )
+    .await;
     let task = wait_for_task(&tasks, "vision").await;
     let result = task.typed_result.unwrap();
     assert_eq!(task.result, result.output.unwrap().json);
@@ -806,7 +904,7 @@ async fn task_manager(
     .unwrap();
     let tasks = TaskManager::open_with_model_manager(
         node.clone(),
-        vec!["tensor.test".to_string()],
+        vec!["tensor.test".to_string(), "vehicle.detect".to_string()],
         TaskManagerConfig {
             database_path: root.0.join("models.db"),
             queue_size: 2,

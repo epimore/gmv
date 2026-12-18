@@ -231,6 +231,14 @@ pub fn router(state: HttpState) -> Router {
             post(gb_ptz),
         )
         .route(
+            "/gb28181/devices/{device_id}/channels/{channel_id}/capture-schedule",
+            get(get_capture_schedule).post(set_capture_schedule),
+        )
+        .route(
+            "/gb28181/devices/{device_id}/channels/{channel_id}/images/operations/{operation_id}",
+            get(get_capture_status),
+        )
+        .route(
             "/gb28181/devices/{device_id}/channels/{channel_id}/images",
             get(gb_channel_images).post(gb_snapshot_image),
         )
@@ -413,6 +421,10 @@ const OPEN_BUSINESS_OPERATIONS: &[(&str, &[&str])] = &[
     (
         "/gb28181/devices/{device_id}/channels/{channel_id}/ptz",
         &["post"],
+    ),
+    (
+        "/gb28181/devices/{device_id}/channels/{channel_id}/images/operations/{operation_id}",
+        &["get"],
     ),
     (
         "/gb28181/devices/{device_id}/channels/{channel_id}/images",
@@ -733,6 +745,15 @@ fn integration_callback_payload_schema(
                 }
             })
         }
+        IntegrationCallbackPayloadKind::AvaiTaskTerminal => base::serde_json::json!({
+            "type":"object", "title":"智能分析任务终态 Payload",
+            "required":["task_id","capability","route_id","state","result_available","error_code","avai_node_id","avai_instance_id"],
+            "properties":{
+                "task_id":{"type":"string"}, "capability":{"type":"string"}, "route_id":{"type":"string"},
+                "state":{"type":"string"}, "result_available":{"type":"boolean"}, "error_code":{"type":["string","null"]},
+                "avai_node_id":{"type":"string"}, "avai_instance_id":{"type":"string"}
+            }
+        }),
         IntegrationCallbackPayloadKind::AvaiTaskResult => base::serde_json::json!({
             "type": "object",
             "title": "智能分析任务结果 Payload",
@@ -788,6 +809,10 @@ fn integration_callback_payload_example(
                 "reason": "heartbeat_timeout"
             })
         }
+        IntegrationCallbackPayloadKind::AvaiTaskTerminal => base::serde_json::json!({
+            "task_id":"task-001","capability":"vehicle.detect","route_id":"route-001","state":"succeeded",
+            "result_available":true,"error_code":null,"avai_node_id":"avai-001","avai_instance_id":"instance-001"
+        }),
         IntegrationCallbackPayloadKind::AvaiTaskResult => base::serde_json::json!({
             "task_id": "task-001",
             "task_type": "ai.vehicle",
@@ -1116,6 +1141,10 @@ fn openapi_operation_summary(method: &str, path: &str) -> &'static str {
             "创建通道录像回放"
         }
         ("post", "/gb28181/devices/{device_id}/channels/{channel_id}/ptz") => "控制通道云台",
+        (
+            "get",
+            "/gb28181/devices/{device_id}/channels/{channel_id}/images/operations/{operation_id}",
+        ) => "查询本调用方的抓拍状态和图片标识",
         ("get", "/gb28181/devices/{device_id}/channels/{channel_id}/images") => "查询通道截图",
         ("post", "/gb28181/devices/{device_id}/channels/{channel_id}/images") => "触发通道截图",
         ("post", "/gb28181/devices/{device_id}/channels/{channel_id}/images/{image_id}/access") => {
@@ -1867,7 +1896,7 @@ fn openapi_field_description(name: &str) -> &'static str {
         "image_url" => "由 AVAI 按安全策略受控拉取的 HTTP 或 HTTPS 图片地址。",
         "upload_id" => "通过图片上传授权获得的上传资源标识。",
         "avai_node_id" => "签发上传授权并持有上传图片的 AVAI 节点标识。",
-        "snapshot_count" => "触发抓拍后分析时的截图数量，当前任务使用最后一张成功持久化图片。",
+        "snapshot_count" => "抓拍后分析仅支持一张。多图请先抓拍再按图片标识分别分析。",
         "snapshot_interval" => "触发连续抓拍时的图片间隔，单位为秒。",
         "ids" => "以英文逗号分隔的操作标识列表，最多 100 项。",
         "after_id" => "从该事件标识之后继续查询。",
@@ -2029,10 +2058,26 @@ fn openapi_success_schema(method: &str, path: &str, summary: &str) -> base::serd
         "/gb28181/devices/{device_id}/channels/{channel_id}/ptz" | "/devices/{device_id}/ptz" => {
             &["accepted", "count"]
         }
+        "/gb28181/devices/{device_id}/channels/{channel_id}/images/operations/{operation_id}" => &[
+            "operation_id",
+            "device_id",
+            "channel_id",
+            "state",
+            "session_id",
+            "session_node_id",
+            "image_ids",
+        ],
         "/gb28181/devices/{device_id}/channels/{channel_id}/images" if method == "get" => {
             &["items", "total", "page", "page_size"]
         }
-        "/gb28181/devices/{device_id}/channels/{channel_id}/images" => &["session_id"],
+        "/gb28181/devices/{device_id}/channels/{channel_id}/images" => &[
+            "operation_id",
+            "device_id",
+            "channel_id",
+            "session_id",
+            "session_node_id",
+            "image_ids",
+        ],
         "/gb28181/devices/{device_id}/channels/{channel_id}/images/{image_id}/access" => &[
             "url",
             "expires_at_ms",
@@ -2162,7 +2207,31 @@ fn openapi_success_schema(method: &str, path: &str, summary: &str) -> base::serd
         | "/playbacks/{playback_id}/state" => &["accepted", "generation"],
         "/playbacks/presence/heartbeat" => &["server_time_ms", "items"],
         "/playback-tickets/{token}/renew" => &["renewed", "revoked", "expires_at_ms"],
-        "/ai/tasks" | "/ai/tasks/{task_id}" | "/ai/tasks/{task_id}/cancel" => &[
+        "/ai/tasks/{task_id}" => &[
+            "task_id",
+            "capability",
+            "model",
+            "source_type",
+            "stream_id",
+            "node_id",
+            "instance_id",
+            "lease_id",
+            "route_id",
+            "state",
+            "result_schema",
+            "result_schema_version",
+            "actual_model_id",
+            "actual_model_version",
+            "actual_model_revision",
+            "actual_model_runtime",
+            "result",
+            "semantic_result",
+            "error_code",
+            "error_message",
+        ],
+        "/ai/tasks" | "/ai/tasks/{task_id}/cancel" => &[
+            "capability",
+            "source_type",
             "task_id",
             "model",
             "stream_id",
@@ -2329,9 +2398,15 @@ fn openapi_response_object_schema(
 
 fn openapi_response_field_schema(path: &str, field: &str) -> base::serde_json::Value {
     let description = openapi_response_field_description(field);
+    if path == "/ai/tasks/{task_id}" && matches!(field, "semantic_result" | "result") {
+        return base::serde_json::json!({"description":if field=="result"{"原始输出。MQTT 查询固定返回 null。"}else{"分类或车辆检测结构化结果，无可用映射时为 null。"}});
+    }
+    if field == "result_schema_version" {
+        return base::serde_json::json!({"type":"integer","description":"模型结果版本"});
+    }
     if matches!(
         field,
-        "channels" | "endpoints" | "capabilities" | "supported_formats"
+        "image_ids" | "channels" | "endpoints" | "capabilities" | "supported_formats"
     ) {
         return base::serde_json::json!({
             "type": "array",
@@ -2551,6 +2626,7 @@ fn openapi_response_field_description(field: &str) -> &'static str {
         "route_id" => "资源路由唯一标识。",
         "stream_type" | "session_type" => "媒体会话类型。",
         "expires_at_ms" => "资源、票据或签名地址的 Unix 毫秒过期时间；null 表示无该值。",
+        "image_ids" => "本次抓拍已落库的图片标识，按会话记录顺序返回。",
         "operation_id" => "异步媒体或业务操作唯一标识，可用于继续查询。",
         "stage" => "操作当前执行阶段。",
         "elapsed_ms" => "操作从创建到当前的累计耗时，单位毫秒。",
@@ -2981,8 +3057,13 @@ fn mqtt_action_payload_schemas() -> base::serde_json::Value {
         },
         "AiStartPayload": {
             "type": "object",
-            "required": ["model"],
+            "oneOf":[{"required":["model"],"not":{"required":["image_id"]}},{"required":["image_id","device_id","channel_id","session_node_id","capability"],"not":{"required":["stream_id"]}}],
             "properties": {
+                "capability":{"type":"string","minLength":1,"description":"图片任务能力，例如 vehicle.detect。"},
+                "image_id":{"type":"string","minLength":1,"description":"抓拍返回的单张图片标识。"},
+                "device_id":{"type":"string","minLength":1},
+                "channel_id":{"type":"string","minLength":1},
+                "session_node_id":{"type":"string","minLength":1},
                 "stream_id": {"type": "string", "description": "可选媒体流 ID；省略时使用 command.target。流必须处于可分析状态。"},
                 "model": {"type": "string", "minLength": 1, "description": "部署环境已注册且目标 AI 节点声明支持的模型标识。"}
             }
@@ -3032,7 +3113,7 @@ fn mqtt_action_payload_schemas() -> base::serde_json::Value {
                 "task_id": {"type": "string", "description": "后续 ai.cancel 的 command.target。"},
                 "model": {"type": "string"},
                 "stream_id": {"type": "string"},
-                "state": {"type": "string", "enum": ["running", "cancelled", "failed"]}
+                "state": {"type": "string", "enum": ["pending","running","succeeded","cancelled","failed"]}
             }
         },
         "PlaybackTicketRenewResult": {
@@ -3288,9 +3369,11 @@ fn mqtt_target_field(action: &str) -> &'static str {
         | "cloud_recording.stop"
         | "cloud_recording.delete"
         | "cloud_recording.access"
+        | "ai.get"
         | "ai.cancel" => "task_id",
         "broadcast.get" | "broadcast.stop_all" => "broadcast_id",
         "broadcast.stop_target" => "leg_id",
+        "gb.image.status" => "operation_id",
         "gb.image.access" | "gb.image.cover" => "image_id",
         "gb.channel.get"
         | "gb.channel.update"
@@ -3644,6 +3727,10 @@ fn open_business_router(state: HttpState) -> Router<HttpState> {
         .route(
             "/gb28181/devices/{device_id}/channels/{channel_id}/ptz",
             post(gb_ptz),
+        )
+        .route(
+            "/gb28181/devices/{device_id}/channels/{channel_id}/images/operations/{operation_id}",
+            get(get_capture_status),
         )
         .route(
             "/gb28181/devices/{device_id}/channels/{channel_id}/images",
@@ -7461,11 +7548,7 @@ struct GbSnapshotRequest {
     interval: Option<u8>,
 }
 
-#[derive(Debug, base::serde::Serialize)]
-#[serde(crate = "base::serde")]
-pub(crate) struct GbSnapshotResponse {
-    session_id: String,
-}
+type GbSnapshotResponse = super::control::GbSnapshotResult;
 
 #[derive(Debug, base::serde::Deserialize)]
 #[serde(crate = "base::serde")]
@@ -8352,6 +8435,57 @@ async fn query_gb_channel_records(
     ))
 }
 
+async fn get_capture_status(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((d, c, id)): Path<(String, String, String)>,
+) -> Result<Json<base::serde_json::Value>, HttpError> {
+    let caller = require_role(&state.auth, &headers, Role::Viewer)?;
+    let repo = state
+        .commands
+        .as_ref()
+        .ok_or_else(|| GuardError::Conflict("capture repository unavailable".into()))?;
+    Ok(Json(
+        repo.capture_status("http", &caller.username, &id, &d, &c)
+            .await?,
+    ))
+}
+
+async fn get_capture_schedule(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((d, c)): Path<(String, String)>,
+) -> Result<Json<crate::store::capture::Schedule>, HttpError> {
+    require_role(&state.auth, &headers, Role::Viewer)?;
+    let repo = state
+        .commands
+        .as_ref()
+        .ok_or_else(|| GuardError::Conflict("capture repository unavailable".into()))?;
+    Ok(Json(repo.schedule(&d, &c).await?))
+}
+
+async fn set_capture_schedule(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((d, c)): Path<(String, String)>,
+    Json(update): Json<crate::store::capture::ScheduleUpdate>,
+) -> Result<Json<crate::store::capture::Schedule>, HttpError> {
+    require_write(&state.auth, &headers, Role::Operator)?;
+    let repo = state
+        .commands
+        .as_ref()
+        .ok_or_else(|| GuardError::Conflict("capture repository unavailable".into()))?;
+    if update.enabled
+        && BusinessControl::new(state.api.store())
+            .get_gb_channel(&d, &c)
+            .await?
+            .is_none()
+    {
+        return Err(GuardError::NotFound("GB28181 channel".into()).into());
+    }
+    Ok(Json(repo.set_schedule(&d, &c, &update).await?))
+}
+
 async fn gb_snapshot_image(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -8363,32 +8497,37 @@ async fn gb_snapshot_image(
     );
     let session = require_write(&state.auth, &headers, Role::Operator)?;
     let operation_id = request.request_id.clone();
-    state.api.start_operation(operation_request(
+    let (record, fresh) = state.api.start_operation_once(operation_request(
         operation_id.clone(),
         "snapshot.image",
         &session,
         Role::Operator,
     ))?;
+    if !fresh && (!record.status.is_terminal() || state.api.store().captures.repository.is_none()) {
+        return Err(GuardError::Conflict("capture already submitted".into()).into());
+    }
     let result = BusinessControl::new(state.api.store())
-        .snapshot_image(
-            &operation_id,
-            &device_id,
-            &channel_id,
-            request.count.map(u32::from).unwrap_or_default(),
-            request.interval.map(u32::from).unwrap_or_default(),
-        )
+        .capture(crate::store::capture::Capture {
+            id: &operation_id,
+            device: &device_id,
+            channel: &channel_id,
+            count: request.count.map(u32::from).unwrap_or_default(),
+            interval: request.interval.map(u32::from).unwrap_or_default(),
+            source: "http",
+            caller: &session.username,
+            expires_ms: i64::MAX,
+        })
         .await;
     match result {
         Ok(snapshot) => {
-            state
-                .api
-                .succeed_operation(&operation_id, "snapshot accepted")?;
-            Ok((
-                StatusCode::ACCEPTED,
-                Json(GbSnapshotResponse {
-                    session_id: snapshot.session_id,
-                }),
-            ))
+            if fresh {
+                state.api.succeed_operation_with_result(
+                    &operation_id,
+                    "snapshot stored",
+                    base::serde_json::json!(&snapshot),
+                )?;
+            }
+            Ok((StatusCode::ACCEPTED, Json(snapshot)))
         }
         Err(error) => {
             let _ = state.api.fail_operation(&operation_id, error.clone());
@@ -11253,7 +11392,7 @@ mod tests {
 
     #[test]
     fn public_contract_has_explicit_success_and_nested_request_schemas() {
-        assert_eq!(OPEN_BUSINESS_OPERATIONS.len(), 60);
+        assert_eq!(OPEN_BUSINESS_OPERATIONS.len(), 61);
         for (path, methods) in OPEN_BUSINESS_OPERATIONS {
             for method in *methods {
                 let schema =
@@ -11465,7 +11604,9 @@ mod tests {
             }
         }
 
-        assert_eq!(operation_count, 67);
+        assert_eq!(operation_count, 68);
+        assert!(action_usage.contains_key("gb.image.status"));
+        assert!(action_usage.contains_key("ai.get"));
         assert_eq!(special_count, 2);
         assert_eq!(
             action_usage.len(),

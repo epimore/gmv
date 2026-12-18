@@ -23,8 +23,10 @@ pub const MYSQL_0008: &str =
     include_str!("../../migrations/mysql/0008_guard_mqtt_runtime_schema_cleanup.sql");
 pub const SQLITE_0008: &str =
     include_str!("../../migrations/sqlite/0008_guard_mqtt_runtime_schema_cleanup.sql");
+pub const MYSQL_0010: &str = include_str!("../../migrations/mysql/0010_guard_capture.sql");
 pub const MYSQL_0009: &str =
     include_str!("../../migrations/mysql/0009_guard_integration_schema_consolidation.sql");
+pub const SQLITE_0010: &str = include_str!("../../migrations/sqlite/0010_guard_capture.sql");
 pub const SQLITE_0009: &str =
     include_str!("../../migrations/sqlite/0009_guard_integration_schema_consolidation.sql");
 
@@ -98,7 +100,7 @@ pub const MYSQL_0004_INDEXES: &[(&str, &str, &str)] = &[(
     "CREATE INDEX idx_guard_command_integration_created ON guard_command(integration_id, created_at_ms)",
 )];
 
-pub fn migration_pairs() -> [(&'static str, &'static str); 8] {
+pub fn migration_pairs() -> [(&'static str, &'static str); 9] {
     [
         (MYSQL_0001, SQLITE_0001),
         (MYSQL_0003, SQLITE_0003),
@@ -108,6 +110,7 @@ pub fn migration_pairs() -> [(&'static str, &'static str); 8] {
         (MYSQL_0007, SQLITE_0007),
         (MYSQL_0008, SQLITE_0008),
         (MYSQL_0009, SQLITE_0009),
+        (MYSQL_0010, SQLITE_0010),
     ]
 }
 
@@ -152,6 +155,11 @@ pub const MIGRATIONS: &[base_db::migration::Migration] = &[
         name: "guard_integration_schema_consolidation",
         sql: SQLITE_0009,
     },
+    base_db::migration::Migration {
+        version: 10,
+        name: "guard_capture",
+        sql: SQLITE_0010,
+    },
 ];
 
 pub const MYSQL_MIGRATIONS: &[base_db::migration::Migration] = &[
@@ -194,5 +202,10 @@ pub const MYSQL_MIGRATIONS: &[base_db::migration::Migration] = &[
         version: 9,
         name: "guard_integration_schema_consolidation",
         sql: MYSQL_0009,
+    },
+    base_db::migration::Migration {
+        version: 10,
+        name: "guard_capture",
+        sql: MYSQL_0010,
     },
 ];

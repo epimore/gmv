@@ -1,3 +1,4 @@
+pub mod capture;
 pub mod command;
 pub mod integration;
 pub mod migration;
@@ -21,6 +22,7 @@ use model::{
 
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryGuardStore {
+    pub(crate) captures: capture::CaptureService,
     inner: Arc<RwLock<StoreInner>>,
 }
 

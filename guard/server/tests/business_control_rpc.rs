@@ -230,7 +230,8 @@ fn gb28181_snapshot_image_uses_session_rpc() {
                 })
                 .unwrap();
 
-            let snapshot = BusinessControl::new(store)
+            let control = BusinessControl::new(store.clone());
+            let snapshot = control
                 .snapshot_image(
                     "snapshot-op",
                     "34020000001320000001",
@@ -242,6 +243,127 @@ fn gb28181_snapshot_image_uses_session_rpc() {
                 .unwrap();
             assert_eq!(snapshot.session_id, "snapshot-session");
             assert_eq!(snapshot.image_ids, vec!["snapshot-image-1"]);
+            use gmv_guard_server::{
+                api::v2::{
+                    ApiV2,
+                    http::{HttpState, router},
+                },
+                auth::{AuthState, Role, UserAccount, hash_password},
+            };
+            use tower::ServiceExt;
+            let pass = uuid::Uuid::new_v4().to_string();
+            let auth = AuthState::new(
+                [UserAccount::new(
+                    "test",
+                    Role::Operator,
+                    hash_password(&pass).unwrap(),
+                )],
+                Default::default(),
+            );
+            let (cookie, user) = auth.authenticate("test", &pass).unwrap();
+            let app = router(HttpState {
+                api: ApiV2::new(store.clone(), OperationService::default()),
+                auth,
+                outbox: OutboxRepository::from(store.clone()),
+                users: None,
+                integrations: None,
+                commands: None,
+                integration_secrets: None,
+                integration_nonces: gmv_guard_server::integration::hmac::HmacNonceCache::new(
+                    300_000, 100,
+                )
+                .unwrap(),
+                event_forwarder: None,
+                node_control: Default::default(),
+                media_https_http2_verified: false,
+            });
+            let request = axum::http::Request::post(format!(
+                "/api/v2/gb28181/devices/{}/channels/{}/images",
+                snapshot.device_id, snapshot.channel_id
+            ))
+            .header("origin", "https://127.0.0.1")
+            .header("content-type", "application/json")
+            .header("cookie", format!("gmv_session={cookie}"))
+            .header("x-csrf-token", user.csrf_token)
+            .body(axum::body::Body::from(
+                r#"{"request_id":"http-capture","count":2}"#,
+            ))
+            .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+            let mut http: base::serde_json::Value = base::serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(http["operation_id"], "http-capture");
+            let mqtt = MqttCommandExecutor::new(OperationService::default(), store.clone())
+                .with_result_outbox(
+                    OutboxRepository::from(store.clone()),
+                    HashMap::from([("test".into(), "gmv-test/capture".into())]),
+                );
+            let command = |id: &str, count: base::serde_json::Value| RoutedCommand {
+                command_id: id.into(),
+                integration_id: "test".into(),
+                expires_at_ms: i64::MAX,
+                action: CommandAction::Business("gb.image.snapshot"),
+                target: snapshot.channel_id.clone(),
+                payload: base::serde_json::json!({"device_id":snapshot.device_id,"count":count}),
+            };
+            mqtt.execute(command("capture-two", 2.into()))
+                .await
+                .unwrap();
+            let rows = store.outbox_records(10);
+            let result: base::serde_json::Value =
+                base::serde_json::from_slice(&rows[0].payload).unwrap();
+            let data = &result["result"];
+            assert_eq!(data["operation_id"], "capture-two");
+            http["operation_id"] = data["operation_id"].clone();
+            assert_eq!(&http, data);
+            assert_eq!(data["session_node_id"], snapshot.session_node_id);
+            assert_eq!(
+                data["image_ids"],
+                base::serde_json::json!(["snapshot-image-1", "snapshot-image-2"])
+            );
+            assert!(
+                mqtt.execute(command("capture-bad", "invalid".into()))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                mqtt.execute(command("capture-too-many", 256.into()))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                control
+                    .snapshot_image(
+                        "capture-empty",
+                        &snapshot.device_id,
+                        &snapshot.channel_id,
+                        1,
+                        0
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(
+                control
+                    .start_ai_after_snapshot(
+                        "capture-many",
+                        "vehicle.detect",
+                        "",
+                        &snapshot.device_id,
+                        &snapshot.channel_id,
+                        GbSnapshotOptions {
+                            count: 2,
+                            interval: 1
+                        }
+                    )
+                    .await
+                    .is_err()
+            );
         });
 }
 
@@ -925,6 +1047,19 @@ fn guard_business_control_uses_registered_rpc_endpoints_for_live_ptz_and_stop() 
                 .await
                 .unwrap();
             assert_eq!(snapshot_task.source_type, "session_image");
+            let mqtt=MqttCommandExecutor::new(OperationService::default(),store.clone()).with_result_outbox(
+                OutboxRepository::from(store.clone()),HashMap::from([("test".into(),"gmv-test/capture-ai".into())]));
+            for (id,action,target,payload) in [
+                ("mqtt-image","ai.start","image-1",base::serde_json::json!({"capability":"ai.vehicle","device_id":"device-1","channel_id":"channel-1","image_id":"image-1","session_node_id":"session-rpc"})),
+                ("mqtt-lookup","ai.get","ai-mqtt-image",base::serde_json::json!({})),
+            ]{
+                mqtt.execute(RoutedCommand{command_id:id.into(),integration_id:"test".into(),expires_at_ms:i64::MAX,
+                    action:CommandAction::parse(action).unwrap(),target:target.into(),payload}).await.unwrap();
+            }
+            let lookup=store.outbox_records(10).into_iter().find(|r|r.event_id=="mqtt-lookup").unwrap();
+            let response:base::serde_json::Value=base::serde_json::from_slice(&lookup.payload).unwrap();
+            assert_eq!(response["result"]["task_id"],"ai-mqtt-image");
+            assert!(response["result"]["result"].is_null());
             assert_eq!(
                 control
                     .cancel_ai("op-ai-cancel-rpc", &ai_task.task_id)
@@ -1488,7 +1623,7 @@ impl SessionControl for FakeSession {
         assert_eq!(expected.node_id, "avai-rpc");
         assert!(matches!(
             request.task_id.as_str(),
-            "ai-op-ai-session-image-rpc" | "ai-op-ai-snapshot-rpc"
+            "ai-op-ai-session-image-rpc" | "ai-op-ai-snapshot-rpc" | "ai-mqtt-image"
         ));
         assert_eq!(request.purpose, "ai.vehicle");
         Ok(tonic::Response::new(
@@ -1632,10 +1767,17 @@ impl SessionControl for FakeSession {
         &self,
         _request: tonic::Request<SnapshotImageRequest>,
     ) -> Result<tonic::Response<SnapshotImageResponse>, tonic::Status> {
+        let req = _request.into_inner();
+        let id = req.operation.unwrap().operation_id;
+        let count = if id == "capture-empty" {
+            0
+        } else {
+            req.count.max(1)
+        };
         Ok(tonic::Response::new(SnapshotImageResponse {
             session_id: "snapshot-session".to_string(),
             error: None,
-            image_ids: vec!["snapshot-image-1".to_string()],
+            image_ids: (1..=count).map(|i| format!("snapshot-image-{i}")).collect(),
         }))
     }
 }

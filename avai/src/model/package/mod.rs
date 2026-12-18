@@ -103,7 +103,7 @@ pub struct VerifiedModelPackage {
 
 #[derive(Debug, Clone)]
 pub(crate) struct InstalledExecutionContract {
-    pub vision: Option<super::vision::Classification>,
+    pub vision: Option<super::vision::VisionAdapter>,
     pub result_schema: ResultSchema,
     pub selected_variant: SelectedRuntimeVariant,
     pub execution: Option<ExecutionContract>,
@@ -264,7 +264,7 @@ pub(crate) fn load_installed_execution_contract(
             "installed result schema no longer matches its declared hash",
         ));
     }
-    let vision = super::vision::classification(&manifest, &manifest_hash, &schema_bytes)?;
+    let vision = super::vision::adapter(&manifest, &manifest_hash, &schema_bytes)?;
     Ok(InstalledExecutionContract {
         vision,
         result_schema: manifest.result_schema,
@@ -475,7 +475,7 @@ fn verify_package_inner(
     let schema_bytes = std::fs::read(root.join(safe_relative_path(&manifest.result_schema.path)?))
         .map_err(|error| ModelError::io("read result schema", error))?;
     let manifest_sha256 = format!("{:x}", Sha256::digest(&manifest_bytes));
-    super::vision::classification(&manifest, &manifest_sha256, &schema_bytes)?;
+    super::vision::adapter(&manifest, &manifest_sha256, &schema_bytes)?;
 
     let candidates = manifest
         .variants

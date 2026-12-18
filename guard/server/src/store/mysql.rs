@@ -36,7 +36,10 @@ impl MysqlStore {
             .await
             .map_err(database_error)?;
         migrate_mqtt_runtime_schema_cleanup_v8(&self.pool).await?;
-        migrate_integration_schema_consolidation_v9(&self.pool).await
+        migrate_integration_schema_consolidation_v9(&self.pool).await?;
+        base_db::migration::run_mysql_migrations(&self.pool, MYSQL_MIGRATIONS)
+            .await
+            .map_err(database_error)
     }
 
     pub async fn due_outbox(&self, now_ms: i64, limit: usize) -> GuardResult<Vec<OutboxRecord>> {

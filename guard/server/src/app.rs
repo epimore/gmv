@@ -127,7 +127,8 @@ pub async fn start_guard(
             &integration_master_key.key_material,
         )?,
     ));
-    let store = InMemoryGuardStore::default();
+    let mut store = InMemoryGuardStore::default();
+    store.captures.repository = Some(persistent.command_repository());
     let auth = AuthState::new(
         users,
         SessionPolicy {
@@ -155,6 +156,14 @@ pub async fn start_guard(
         }),
     };
     let mut background_tasks = vec![
+        (
+            "capture-schedule",
+            crate::store::capture::spawn_scheduler(
+                &runtime,
+                api_store.clone(),
+                persistent.command_repository(),
+            )?,
+        ),
         (
             "node-expirer",
             node_expirer::spawn(&runtime, registry.clone(), config.grpc.heartbeat_timeout_ms)?,

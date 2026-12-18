@@ -951,7 +951,10 @@ test('图片交付验证直传到 AVAI，按实际结果比对并可回读', asy
     ...summary, state: ++reads === 1 ? 'running' : 'succeeded', actual_model_id: 'deployed-model',
     actual_model_version: '2', actual_model_revision: 'r4', actual_model_runtime: 'onnx-cpu',
     result_schema: 'gmv.tensor.outputs', result_schema_version: 1, result: sample,
-    semantic_result: reads === 3 ? undefined : {
+    semantic_result: reads === 5 ? {
+      schema: 'vehicle_detection_v1', version: 1, task_kind: 'vehicle_detection', vehicle_count: 1,
+      items: [{ label: 'bus', display_name: '客车', object_id: 1, confidence: 0.89, bbox: [0, 0.2, 0.99, 0.7] }],
+    } : reads === 3 ? undefined : {
       schema: 'vision_result_v1', version: 1, task_kind: 'classification',
       items: [
         { label: 'car', display_name: '汽车', class_id: 1, confidence: reads === 4 ? 'invalid' : 0.96 },
@@ -989,6 +992,9 @@ test('图片交付验证直传到 AVAI，按实际结果比对并可回读', asy
   await expect.poll(() => reads).toBe(4);
   await expect(panel.getByText('本地比对基准 JSON')).toBeVisible();
   await expect(panel.getByText('图片分类')).toHaveCount(0);
+  await panel.getByText('刷新结果').click();
+  await expect(panel.getByText('车辆检测 · 1 辆')).toBeVisible();
+  await expect(panel.getByText('置信度 89.00%')).toBeVisible();
   expect(uploads).toBe(1);
   expect(tasks).toBe(1);
 });

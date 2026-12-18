@@ -378,7 +378,7 @@ export interface GbChannelImageListParams { session_node_id: string; start_time_
 export interface GbResourceConfirmationInfo { status: number; resource_kind: string; owner_scope: string; owner_id: string; suggested_enum_id: string; source_parent_id: string; confirmed_by: string; confirmed_at_ms: number; remark: string }
 export interface GbResourceInfo { device_id: string; resource_id: string; name: string; status: string; parent_id: string; type_code: string; enum_id: string; enum_name: string; suggested_kind: string; classification_mode: 'default' | 'manual' | 'manual_stale' | 'unknown' | 'conflict' | 'orphan'; effective_kind: string; effective_owner_scope: string; effective_owner_id: string; warning: string; biz_enable: number; owner_biz_enable: number; supported: boolean; available: boolean; unavailable_reason: string; confirmation: GbResourceConfirmationInfo | null }
 export interface GbResourceConfirmationPayload { request_id: string; resource_kind: 'video' | 'audio_input' | 'audio_output' | 'other'; owner_scope: 'device' | 'resource'; owner_id: string; remark?: string }
-export interface GbSnapshotInfo { session_id: string }
+export interface GbSnapshotInfo { operation_id: string; device_id: string; channel_id: string; session_id: string; session_node_id: string; image_ids: string[] }
 export type GbRecordQueryStatus = 'QUERYING' | 'READY' | 'EMPTY' | 'FAILED';
 export interface GbRecordQueryBatchInfo { batch_id: string; status: GbRecordQueryStatus; start_time_sec: number; end_time_sec: number; created_at_ms: number }
 export interface GbRecordSegmentInfo { segment_id: number; batch_id: string; device_id: string; channel_id: string; remote_device_id: string; name: string; file_path: string; address: string; start_time_sec: number; end_time_sec: number; secrecy: number; record_type: string; recorder_id: string; file_size: number }
@@ -480,4 +480,18 @@ export const stopGbBroadcast = (broadcastId: string, requestId = `ui-broadcast-s
 export const stopGbBroadcastTarget = (broadcastId: string, legId: string, requestId = `ui-broadcast-leg-stop-${Date.now()}`) => request<GbBroadcastOperationSummary>('/gb28181/broadcasts/' + gbPath(broadcastId) + '/targets/' + gbPath(legId) + '/stop', { method: 'POST', body: JSON.stringify({ request_id: requestId }) });
 export interface GbPtzPayload { leftRight: number; upDown: number; inOut: number; horizonSpeed: number; verticalSpeed: number; zoomSpeed: number }
 export const sendGbPtz = (deviceId: string, channelId: string, payload: GbPtzPayload) => request<{ accepted: boolean; count: number }>('/gb28181/devices/' + gbPath(deviceId) + '/channels/' + gbPath(channelId) + '/ptz', { method: 'POST', body: JSON.stringify({ deviceId, channelId, ...payload }) });
+export interface CaptureSchedule {
+  device_id: string; channel_id: string; revision: number; enabled: boolean;
+  interval_sec: number; next_ms: number; last_ms: number; last_state: string;
+}
+const schedulePath = (device: string, channel: string) =>
+  '/gb28181/devices/' + gbPath(device) + '/channels/' + gbPath(channel) + '/capture-schedule';
+export const getCaptureSchedule = (device: string, channel: string) =>
+  request<CaptureSchedule>(schedulePath(device, channel));
+export const saveCaptureSchedule = (schedule: CaptureSchedule) =>
+  request<CaptureSchedule>(schedulePath(schedule.device_id, schedule.channel_id), {
+    method: 'POST',
+    body: JSON.stringify({ request_id: 'schedule-' + crypto.randomUUID(), revision: schedule.revision,
+      enabled: schedule.enabled, interval_sec: schedule.interval_sec }),
+  });
 export const takeGbSnapshot = (deviceId: string, channelId: string) => request<GbSnapshotInfo>('/gb28181/devices/' + gbPath(deviceId) + '/channels/' + gbPath(channelId) + '/images', { method: 'POST', body: JSON.stringify({ request_id: 'ui-snapshot-' + Date.now() }) });

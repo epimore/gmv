@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "vehicle_detection_v1",
+  "type": "object",
+  "required": ["schema", "version", "task_kind", "vehicle_count", "items"],
+  "properties": {
+    "schema": { "const": "vehicle_detection_v1" },
+    "version": { "const": 1 },
+    "task_kind": { "const": "vehicle_detection" },
+    "vehicle_count": { "type": "integer", "minimum": 0, "maximum": 1024, "description": "Number of items after confidence filtering and NMS." },
+    "items": {
+      "type": "array",
+      "maxItems": 1024,
+      "items": {
+        "type": "object",
+        "required": ["object_id", "label", "display_name", "confidence", "bbox"],
+        "properties": {
+          "object_id": { "type": "integer", "minimum": 1, "description": "One-based index within this image only." },
+          "label": { "enum": ["car", "motorcycle", "bus", "truck"] },
+          "display_name": { "type": "string", "minLength": 1 },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+          "bbox": {
+            "description": "Normalized [xmin, ymin, xmax, ymax] in the original image, origin at top left.",
+            "type": "array", "minItems": 4, "maxItems": 4,
+            "items": { "type": "number", "minimum": 0, "maximum": 1 }
+          }
+        }
+      }
+    }
+  }
+}

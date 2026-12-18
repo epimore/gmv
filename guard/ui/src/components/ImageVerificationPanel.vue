@@ -2,13 +2,17 @@
   <GlassPanel
     ref="panel"
     title="模型交付验证"
-    subtitle="图片推理 · tensor.test · 由 Guard 调度，图片直传 AVAI"
+    subtitle="由 Guard 调度，图片直传 AVAI"
   >
     <template #action>
       <el-button :disabled="busy" :loading="checking" @click="checkNodes">刷新能力</el-button>
     </template>
     <div class="verification-grid">
       <div class="controls">
+        <el-select v-model="capability" aria-label="验证能力" :disabled="busy || checking" @change="changeCapability">
+          <el-option label="通用张量 · tensor.test" value="tensor.test" />
+          <el-option label="车辆检测 · vehicle.detect" value="vehicle.detect" />
+        </el-select>
         <el-alert
           v-if="!canOperate || availability"
           :title="!canOperate ? '当前账号没有推理权限' : availability"
@@ -81,6 +85,22 @@
             :title="`推理失败：${detail.error_code || '请检查模型和输入图片'}`"
           />
           <template v-if="detail.state === 'succeeded'">
+            <div v-if="vehicles" class="semantic-result">
+              <strong>车辆检测 · {{ vehicles.length }} 辆</strong>
+              <div v-if="preview" class="vehicle-preview">
+                <img :src="preview" alt="车辆检测输入" />
+                <div v-for="item in vehicles" :key="item.object_id" class="vehicle-box"
+                  :style="{ left: item.bbox[0]*100+'%', top: item.bbox[1]*100+'%',
+                    width: (item.bbox[2]-item.bbox[0])*100+'%', height: (item.bbox[3]-item.bbox[1])*100+'%' }">
+                  <span>{{ item.object_id }}</span>
+                </div>
+              </div>
+              <div v-for="item in vehicles" :key="item.object_id" class="semantic-item">
+                <span>{{ item.object_id }} · {{ item.display_name }}</span>
+                <span>置信度 {{ (item.confidence * 100).toFixed(2) }}%</span>
+                <small>边界框 {{ item.bbox.map(n => n.toFixed(3)).join(' / ') }}</small>
+              </div>
+            </div>
             <div v-if="semanticItems.length" class="semantic-result">
               <strong>图片分类</strong>
               <div v-for="item in semanticItems" :key="item.class_id" class="semantic-item">
@@ -155,14 +175,26 @@ const progress = ref("");
 const failure = ref("");
 const comparing = ref(false);
 const comparison = ref<{ ok: boolean; message: string }>();
-const capability = "tensor.test";
+const capability = ref("tensor.test");
+const preview = ref("");
+function clearPreview() {
+  preview.value = "";
+}
+function changeCapability() {
+  detail.value = undefined;
+  comparison.value = undefined;
+  failure.value = "";
+  clearPreview();
+  void checkNodes();
+}
+let submittedTask = "";
 let active: AbortController | undefined;
 
 async function checkNodes() {
   checking.value = true;
   try {
     const nodes = (await listNodes()).filter(
-      (node) => node.service === "avai" && node.capabilities.includes(capability),
+      (node) => node.service === "avai" && node.capabilities.includes(capability.value),
     );
     readyNodes.value = nodes
       .filter(
@@ -176,7 +208,7 @@ async function checkNodes() {
       ? ""
       : nodes.length
         ? "支持该能力的 AVAI 节点当前不可调度"
-        : "尚无 AVAI 节点声明 tensor.test 能力";
+        : "尚无 AVAI 节点声明 " + capability.value + " 能力";
   } catch (error) {
     availability.value = errorMessage(error, "读取节点能力失败");
   } finally {
@@ -188,6 +220,7 @@ function selectImage(file: UploadFile) {
   if (busy.value) return;
   detail.value = undefined;
   comparison.value = undefined;
+  clearPreview();
   image.value = file.raw;
   failure.value = "";
   if (!file.raw?.size || !["image/jpeg", "image/png", "image/webp"].includes(file.raw.type)) {
@@ -210,12 +243,24 @@ async function run(existingTask?: string) {
   comparison.value = undefined;
   detail.value = undefined;
   progress.value = "申请授权并直传图片";
+  if (existingTask && existingTask !== submittedTask) clearPreview();
   let taskId = existingTask;
   try {
     if (!taskId && image.value) {
       const requestId = "ui-ai-" + crypto.randomUUID();
-      const task = await startImageTask(image.value, capability, requestId, controller.signal);
+      clearPreview();
+      if (capability.value === "vehicle.detect") {
+        const reader = new FileReader();
+        const selected = image.value;
+        reader.onload = () => {
+          if (image.value === selected && capability.value === "vehicle.detect" && typeof reader.result === "string")
+            preview.value = reader.result;
+        };
+        reader.readAsDataURL(selected);
+      }
+      const task = await startImageTask(image.value, capability.value, requestId, controller.signal);
       taskId = task.task_id;
+      submittedTask = taskId;
     }
     if (!taskId) throw new Error();
     progress.value = "读取推理结果";
@@ -278,6 +323,18 @@ const outputs = computed(() =>
     ? tensors(detail.value.result)
     : undefined,
 );
+
+interface VehicleItem { object_id: number; display_name: string; confidence: number; bbox: number[] }
+const vehicles = computed(() => {
+  const v = detail.value?.semantic_result as { schema: string; version: number; task_kind: string; vehicle_count: number; items: VehicleItem[] } | undefined;
+  if (v?.schema !== "vehicle_detection_v1" || v.version !== 1 || v.task_kind !== "vehicle_detection" ||
+      !Array.isArray(v.items) || v.items.length !== v.vehicle_count || v.items.length > 1024) return;
+  if (v.items.every((item, index) => item?.object_id === index + 1 && typeof item.display_name === "string" &&
+    Number.isFinite(item.confidence) && item.confidence >= 0 && item.confidence <= 1 &&
+    Array.isArray(item.bbox) && item.bbox.length === 4 &&
+    item.bbox.every(n => Number.isFinite(n) && n >= 0 && n <= 1) &&
+    item.bbox[2] > item.bbox[0] && item.bbox[3] > item.bbox[1])) return v.items;
+});
 
 interface VisionItem {
   label: string;
@@ -375,12 +432,17 @@ function inspect(taskId: string) {
 defineExpose({ inspect, busy });
 onMounted(checkNodes);
 onBeforeUnmount(() => {
+  clearPreview();
   active?.abort();
   active = undefined;
 });
 </script>
 
 <style scoped>
+.vehicle-preview { position: relative; }
+.vehicle-preview img { display: block; width: 100%; }
+.vehicle-box { position: absolute; border: 2px solid var(--cyan); box-sizing: border-box; }
+.vehicle-box span { background: var(--component-bg-soft); color: var(--cyan); padding: 2px 6px; }
 .semantic-result {
   display: grid;
   gap: 8px;
