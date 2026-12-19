@@ -306,6 +306,7 @@ impl CapturedExecution {
         capability: &str,
         image: ResolvedImage,
         context: RuntimeCallContext,
+        domain_config: Option<&VersionedPayload>,
     ) -> Result<InferenceOutput, TaskError> {
         match self {
             Self::Builtin { provider, .. } => provider.infer(capability, image).await,
@@ -347,7 +348,9 @@ impl CapturedExecution {
                 let raw = base::serde_json::from_slice(&output.output).map_err(|_| {
                     TaskError::new("invalid_result_json", "model result is not valid JSON")
                 })?;
-                let semantic_output = model.semantic_output(&raw).map_err(model_task_error)?;
+                let semantic_output = model
+                    .semantic_output(&raw, domain_config)
+                    .map_err(model_task_error)?;
                 if semantic_output.as_ref().is_some_and(|semantic| {
                     semantic.json.len() > *max_result_bytes - output.output.len()
                 }) {

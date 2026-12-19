@@ -13,6 +13,7 @@ use axum::{Extension, Json, Router};
 use base::err;
 use base::exception::GlobalError;
 use base::log::debug;
+use gmv_protocol::avai::v1::VersionedPayload;
 use gmv_protocol::session::v1::{
     ActiveStreamManagementState, CloudRecordingFileState, CloudRecordingStatus,
     CloudRecordingSummary as RpcCloudRecordingSummary, CreateCloudRecordingRequest,
@@ -764,6 +765,8 @@ fn integration_callback_payload_schema(
                 "task_type": {"type": "string", "description": "分析能力类型，例如 ai.vehicle。"},
                 "route_id": {"type": "string", "description": "任务执行时绑定的 Guard 路由标识。"},
                 "state": {"type": "string", "const": "succeeded", "description": "当前公开结果事件只在任务成功时发布。"},
+                "result_schema": {"type": "string", "description": "语义结果契约，例如 vehicle_detection_v1。"},
+                "result_schema_version": {"type": "integer", "minimum": 1},
                 "result": {"description": "分析执行器返回的 JSON 结果；业务字段由 task_type 对应能力定义。"}
             }
         }),
@@ -818,6 +821,8 @@ fn integration_callback_payload_example(
             "task_type": "ai.vehicle",
             "route_id": "route-001",
             "state": "succeeded",
+            "result_schema": "vehicle_detection_v1",
+            "result_schema_version": 1,
             "result": {"detections": [{"label": "car", "score": 0.98}]}
         }),
         IntegrationCallbackPayloadKind::PlaybackTicketRenewRequested => base::serde_json::json!({
@@ -3064,6 +3069,7 @@ fn mqtt_action_payload_schemas() -> base::serde_json::Value {
                 "device_id":{"type":"string","minLength":1},
                 "channel_id":{"type":"string","minLength":1},
                 "session_node_id":{"type":"string","minLength":1},
+                "domain_config":{"type":"object","description":"可选领域配置。parking_roi_v1 使用 slots 多边形计算车位占用。"},
                 "stream_id": {"type": "string", "description": "可选媒体流 ID；省略时使用 command.target。流必须处于可分析状态。"},
                 "model": {"type": "string", "minLength": 1, "description": "部署环境已注册且目标 AI 节点声明支持的模型标识。"}
             }
@@ -6837,6 +6843,8 @@ struct StartAiRequest {
     snapshot_count: u32,
     #[serde(default)]
     snapshot_interval: u32,
+    #[serde(default)]
+    domain_config: Option<base::serde_json::Value>,
 }
 
 #[derive(Debug, base::serde::Deserialize)]
@@ -6910,6 +6918,36 @@ impl StartAiRequest {
         Ok(AiTaskSourceInput::StreamFrame {
             stream_id: self.stream_id.trim().to_string(),
         })
+    }
+
+    fn domain_config(&self) -> Result<Option<VersionedPayload>, HttpError> {
+        let Some(value) = &self.domain_config else {
+            return Ok(None);
+        };
+        let object = value
+            .as_object()
+            .ok_or_else(|| HttpError::bad_request("domain_config must be an object"))?;
+        let schema = object
+            .get("schema")
+            .and_then(base::serde_json::Value::as_str)
+            .ok_or_else(|| HttpError::bad_request("domain_config.schema is required"))?;
+        let version = object
+            .get("version")
+            .and_then(base::serde_json::Value::as_u64)
+            .ok_or_else(|| HttpError::bad_request("domain_config.version is required"))?;
+        if schema != "parking_roi_v1" || version != 1 {
+            return Err(HttpError::bad_request("unsupported domain_config schema"));
+        }
+        let json = base::serde_json::to_vec(value)
+            .map_err(|_| HttpError::bad_request("domain_config is not valid JSON"))?;
+        if json.len() > 64 * 1024 {
+            return Err(HttpError::bad_request("domain_config is too large"));
+        }
+        Ok(Some(VersionedPayload {
+            schema: schema.to_string(),
+            version: version as u32,
+            json,
+        }))
     }
 }
 
@@ -10475,6 +10513,7 @@ async fn start_ai_task(
     );
     let session = require_write(&state.auth, &headers, Role::Operator)?;
     let capability = request.capability()?;
+    let domain_config = request.domain_config()?;
     let source = if request.snapshot {
         None
     } else {
@@ -10497,7 +10536,7 @@ async fn start_ai_task(
     let control = BusinessControl::new(state.api.store());
     let start_result = if request.snapshot {
         control
-            .start_ai_after_snapshot(
+            .start_ai_after_snapshot_with_config(
                 &request.request_id,
                 &capability,
                 &request.model,
@@ -10507,15 +10546,17 @@ async fn start_ai_task(
                     count: request.snapshot_count,
                     interval: request.snapshot_interval,
                 },
+                domain_config,
             )
             .await
     } else {
         control
-            .start_ai_source(
+            .start_ai_source_with_config(
                 &request.request_id,
                 &capability,
                 &request.model,
                 source.expect("validated non-snapshot source"),
+                domain_config,
             )
             .await
     };

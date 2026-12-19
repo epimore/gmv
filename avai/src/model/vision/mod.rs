@@ -40,6 +40,11 @@ enum VisionConfig {
         scores: Scores,
         labels: Vec<Label>,
     },
+    LicensePlateOcr {
+        output: String,
+        alphabet: String,
+        blank_index: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +56,14 @@ pub(super) enum VisionAdapter {
         rows: usize,
         threshold: f64,
         iou_threshold: f64,
+    },
+    LicensePlateOcr {
+        index: usize,
+        output: String,
+        slots: usize,
+        classes: usize,
+        alphabet: String,
+        blank_index: usize,
     },
 }
 
@@ -126,6 +139,44 @@ pub(super) fn adapter(
                 rows: tensor.shape[1] as usize,
                 threshold,
                 iou_threshold,
+            }));
+        }
+        VisionConfig::LicensePlateOcr {
+            output,
+            alphabet,
+            blank_index,
+        } => {
+            let (index, tensor) = execution
+                .outputs
+                .iter()
+                .enumerate()
+                .find(|(_, t)| t.name == output)
+                .ok_or_else(invalid_schema)?;
+            let shape = tensor.shape.as_slice();
+            if manifest.result_schema.name != "gmv.tensor.outputs"
+                || manifest.result_schema.version != 1
+                || tensor.dtype != "f32"
+                || shape.len() != 3
+                || shape[0] != 1
+                || !(2..=256).contains(&shape[1])
+                || !(2..=32).contains(&shape[2])
+                || alphabet.chars().count() != shape[1] as usize
+                || blank_index >= shape[1] as usize
+                || !matches!(alphabet.chars().nth(blank_index), Some('_') | Some('-'))
+                || !manifest
+                    .capabilities
+                    .iter()
+                    .any(|c| c == "license_plate.ocr")
+            {
+                return Err(invalid_schema());
+            }
+            return Ok(Some(VisionAdapter::LicensePlateOcr {
+                index,
+                output,
+                slots: shape[2] as usize,
+                classes: shape[1] as usize,
+                alphabet,
+                blank_index,
             }));
         }
     };
@@ -251,9 +302,31 @@ impl Vehicle {
 }
 
 impl VisionAdapter {
-    pub(super) fn adapt(&self, raw: &Value) -> ModelResult<VersionedPayload> {
+    pub(super) fn adapt(
+        &self,
+        raw: &Value,
+        domain_config: Option<&VersionedPayload>,
+    ) -> ModelResult<VersionedPayload> {
         let (index, output, rows, threshold, iou_threshold) = match self {
             Self::Classification(adapter) => return adapter.adapt(raw),
+            Self::LicensePlateOcr {
+                index,
+                output,
+                slots,
+                classes,
+                alphabet,
+                blank_index,
+            } => {
+                return adapt_plate_ocr(
+                    raw,
+                    *index,
+                    output,
+                    *slots,
+                    *classes,
+                    alphabet,
+                    *blank_index,
+                );
+            }
             Self::Vehicle {
                 index,
                 output,
@@ -313,10 +386,154 @@ impl VisionAdapter {
             json!({"object_id":i+1,"label":label,"display_name":name,"confidence":v.score,"bbox":v.bbox})
         }).collect::<Vec<_>>();
         let schema = "vehicle_detection_v1";
-        Ok(VersionedPayload{schema:schema.into(),version:1,json:serde_json::to_vec(&json!({
+        let mut result = json!({
             "schema":schema,"version":1,"task_kind":"vehicle_detection","vehicle_count":items.len(),"items":items
-        })).map_err(|_|invalid())?})
+        });
+        if let Some(config) = domain_config {
+            add_parking_slots(&mut result, config).map_err(|_| invalid())?;
+        }
+        Ok(VersionedPayload {
+            schema: schema.into(),
+            version: 1,
+            json: serde_json::to_vec(&result).map_err(|_| invalid())?,
+        })
     }
+}
+
+fn add_parking_slots(result: &mut Value, config: &VersionedPayload) -> Result<(), ()> {
+    if config.schema != "parking_roi_v1" || config.version != 1 {
+        return Err(());
+    }
+    let slots = config.json.as_slice();
+    let config: Value = serde_json::from_slice(slots).map_err(|_| ())?;
+    if config["schema"] != "parking_roi_v1" || config["version"] != 1 {
+        return Err(());
+    }
+    let slots = config["slots"].as_array().ok_or(())?;
+    if slots.len() > 1024 {
+        return Err(());
+    }
+    let items = result["items"].as_array().ok_or(())?;
+    let mut occupancy = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let id = slot["slot_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or(())?;
+        let polygon = slot["polygon"].as_array().ok_or(())?;
+        if !(3..=64).contains(&polygon.len()) {
+            return Err(());
+        }
+        let points = polygon
+            .iter()
+            .map(|point| {
+                let pair = point.as_array().ok_or(())?;
+                if pair.len() != 2 {
+                    return Err(());
+                }
+                let x = pair[0].as_f64().ok_or(())?;
+                let y = pair[1].as_f64().ok_or(())?;
+                if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+                    return Err(());
+                }
+                Ok((x, y))
+            })
+            .collect::<Result<Vec<_>, ()>>()?;
+        let object_ids = items
+            .iter()
+            .filter_map(|item| {
+                let bbox = item["bbox"].as_array()?;
+                if bbox.len() != 4 {
+                    return None;
+                }
+                let center = (
+                    (bbox[0].as_f64()? + bbox[2].as_f64()?) / 2.0,
+                    (bbox[1].as_f64()? + bbox[3].as_f64()?) / 2.0,
+                );
+                point_in_polygon(center, &points).then(|| item["object_id"].clone())
+            })
+            .collect::<Vec<_>>();
+        occupancy
+            .push(json!({"slot_id":id,"occupied":!object_ids.is_empty(),"object_ids":object_ids}));
+    }
+    result["parking_slots"] = Value::Array(occupancy);
+    Ok(())
+}
+
+fn point_in_polygon(point: (f64, f64), polygon: &[(f64, f64)]) -> bool {
+    let mut inside = false;
+    for index in 0..polygon.len() {
+        let (x1, y1) = polygon[index];
+        let (x2, y2) = polygon[(index + 1) % polygon.len()];
+        if ((y1 > point.1) != (y2 > point.1))
+            && point.0 < (x2 - x1) * (point.1 - y1) / (y2 - y1) + x1
+        {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+fn adapt_plate_ocr(
+    raw: &Value,
+    index: usize,
+    output: &str,
+    slots: usize,
+    classes: usize,
+    alphabet: &str,
+    blank_index: usize,
+) -> ModelResult<VersionedPayload> {
+    let invalid = || {
+        ModelError::new(
+            "model_output_contract_mismatch",
+            "invalid license plate OCR output",
+        )
+    };
+    let tensor = &raw["outputs"][index];
+    let data = tensor["data"].as_array().ok_or_else(invalid)?;
+    if tensor["name"] != output
+        || tensor["dtype"] != "f32"
+        || tensor["shape"] != json!([1, classes, slots])
+        || data.len() != slots * classes
+    {
+        return Err(invalid());
+    }
+    let alphabet: Vec<char> = alphabet.chars().collect();
+    let mut text = String::new();
+    let mut confidence = 1.0_f64;
+    let mut previous = blank_index;
+    for slot in 0..slots {
+        let logits = (0..classes)
+            .map(|index| {
+                data[index * slots + slot]
+                    .as_f64()
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(invalid)
+            })
+            .collect::<ModelResult<Vec<_>>>()?;
+        let (index, max_logit) = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(index, value)| (index, *value))
+            .ok_or_else(invalid)?;
+        let denominator = logits
+            .iter()
+            .map(|value| (value - max_logit).exp())
+            .sum::<f64>();
+        let score = (1.0_f64 / denominator).clamp(0.0, 1.0);
+        if index != blank_index && index != previous {
+            text.push(*alphabet.get(index).ok_or_else(invalid)?);
+            confidence *= score;
+        }
+        previous = index;
+    }
+    let schema = "license_plate_ocr_v1";
+    Ok(VersionedPayload {
+        schema: schema.into(),
+        version: 1,
+        json: serde_json::to_vec(&json!({"schema":schema,"version":1,"task_kind":"license_plate_ocr","plates":[{"text":text,"confidence":confidence}]})).map_err(|_| invalid())?,
+    })
 }
 
 #[cfg(test)]
@@ -336,7 +553,7 @@ mod tests {
             0,0,0.5,0.5,0.8,1, -0.1,0,0.5,0.5,0.9,0, 0.5,0.5,1.1,1,0.31,3
         ]}]});
         let result = |raw: &Value| {
-            serde_json::from_slice::<Value>(&detector.adapt(raw).unwrap().json).unwrap()
+            serde_json::from_slice::<Value>(&detector.adapt(raw, None).unwrap().json).unwrap()
         };
         let value = result(&raw);
         assert_eq!(value["vehicle_count"], 2);
@@ -347,9 +564,53 @@ mod tests {
         }
         assert_eq!(result(&raw)["vehicle_count"], 0);
         raw["outputs"][0]["data"][5] = json!(4);
-        assert!(detector.adapt(&raw).is_err());
+        assert!(detector.adapt(&raw, None).is_err());
         raw["outputs"][0]["shape"] = json!([1, 3, 5]);
-        assert!(detector.adapt(&raw).is_err());
+        assert!(detector.adapt(&raw, None).is_err());
+    }
+
+    #[test]
+    fn vehicle_detection_applies_parking_slot_roi() {
+        let detector = VisionAdapter::Vehicle {
+            index: 0,
+            output: "vehicles".into(),
+            rows: 1,
+            threshold: 0.3,
+            iou_threshold: 0.45,
+        };
+        let raw = json!({"outputs":[{"name":"vehicles","dtype":"f32","shape":[1,1,6],"data":[0.2,0.2,0.6,0.8,0.9,0]}]});
+        let config = VersionedPayload {
+            schema: "parking_roi_v1".into(),
+            version: 1,
+            json: serde_json::to_vec(&json!({
+                "schema":"parking_roi_v1","version":1,
+                "slots":[{"slot_id":"P01","polygon":[[0.0,0.0],[0.7,0.0],[0.7,0.9],[0.0,0.9]]},
+                          {"slot_id":"P02","polygon":[[0.8,0.0],[1.0,0.0],[1.0,1.0],[0.8,1.0]]}]
+            }))
+            .unwrap(),
+        };
+        let result: Value =
+            serde_json::from_slice(&detector.adapt(&raw, Some(&config)).unwrap().json).unwrap();
+        assert_eq!(result["parking_slots"][0]["occupied"], true);
+        assert_eq!(result["parking_slots"][0]["object_ids"], json!([1]));
+        assert_eq!(result["parking_slots"][1]["occupied"], false);
+    }
+
+    #[test]
+    fn license_plate_ocr_decodes_greedy_logits() {
+        let adapter = VisionAdapter::LicensePlateOcr {
+            index: 0,
+            output: "plate".into(),
+            slots: 3,
+            classes: 4,
+            alphabet: "AB_1".into(),
+            blank_index: 2,
+        };
+        let raw = json!({"outputs":[{"name":"plate","dtype":"f32","shape":[1,4,3],"data":[4.0,0.0,0.0, 0.0,4.0,0.0, 0.0,0.0,4.0, 0.0,0.0,0.0]}]});
+        let result: Value =
+            serde_json::from_slice(&adapter.adapt(&raw, None).unwrap().json).unwrap();
+        assert_eq!(result["plates"][0]["text"], "AB");
+        assert!(result["plates"][0]["confidence"].as_f64().unwrap() > 0.7);
     }
 
     #[test]

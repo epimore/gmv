@@ -7,7 +7,7 @@ use gmv_protocol::avai::v1::avai_control_client::AvaiControlClient;
 use gmv_protocol::avai::v1::{
     AiTaskState, CancelTaskRequest, CreateTaskRequest, FinalizeImageUploadRequest, ImageMetadata,
     ImageUrlSource, OwnedImageRef, PrepareImageUploadRequest, QueryTaskRequest, SourceSpec,
-    StreamFrameRef, source_spec,
+    StreamFrameRef, VersionedPayload, source_spec,
 };
 use gmv_protocol::common::v1::{
     EndpointMode, ErrorDetail, NodeIdentity as ProtoIdentity, NodeKind as ProtoNodeKind,
@@ -2988,6 +2988,29 @@ impl BusinessControl {
         channel_id: &str,
         snapshot: GbSnapshotOptions,
     ) -> GuardResult<AiTaskSummary> {
+        self.start_ai_after_snapshot_with_config(
+            operation_id,
+            capability,
+            model,
+            device_id,
+            channel_id,
+            snapshot,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_ai_after_snapshot_with_config(
+        &self,
+        operation_id: &str,
+        capability: &str,
+        model: &str,
+        device_id: &str,
+        channel_id: &str,
+        snapshot: GbSnapshotOptions,
+        domain_config: Option<VersionedPayload>,
+    ) -> GuardResult<AiTaskSummary> {
         if snapshot.count > 1 {
             return Err(GuardError::InvalidConfig(
                 "snapshot analysis requires one image".into(),
@@ -3008,7 +3031,7 @@ impl BusinessControl {
             ));
         };
         let image_id = image_id.clone();
-        self.start_ai_source(
+        self.start_ai_source_with_config(
             operation_id,
             capability,
             model,
@@ -3018,6 +3041,7 @@ impl BusinessControl {
                 device_id: device_id.to_string(),
                 channel_id: channel_id.to_string(),
             },
+            domain_config,
         )
         .await
     }
@@ -3109,6 +3133,18 @@ impl BusinessControl {
         capability: &str,
         model: &str,
         source_input: AiTaskSourceInput,
+    ) -> GuardResult<AiTaskSummary> {
+        self.start_ai_source_with_config(operation_id, capability, model, source_input, None)
+            .await
+    }
+
+    pub async fn start_ai_source_with_config(
+        &self,
+        operation_id: &str,
+        capability: &str,
+        model: &str,
+        source_input: AiTaskSourceInput,
+        domain_config: Option<VersionedPayload>,
     ) -> GuardResult<AiTaskSummary> {
         if capability.trim().is_empty() {
             return Err(GuardError::InvalidConfig(
@@ -3393,7 +3429,7 @@ impl BusinessControl {
             capability: capability.clone(),
             requested_model: None,
             source: Some(source),
-            domain_config: None,
+            domain_config,
             deadline_epoch_ms,
         };
         base::log::debug!(
@@ -3656,7 +3692,7 @@ impl BusinessControl {
             .filter(|output| {
                 matches!(
                     output.schema.as_str(),
-                    "vision_result_v1" | "vehicle_detection_v1"
+                    "vision_result_v1" | "vehicle_detection_v1" | "license_plate_ocr_v1"
                 ) && output.version == 1
             })
             .and_then(|output| {

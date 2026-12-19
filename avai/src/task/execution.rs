@@ -214,7 +214,12 @@ async fn process_task(
         deadline: runtime_deadline(request.deadline_epoch_ms),
         cancellation: runtime_cancel.clone(),
     };
-    let inference = captured.infer(&record.capability, image, runtime_context);
+    let inference = captured.infer(
+        &record.capability,
+        image,
+        runtime_context,
+        request.domain_config.as_ref(),
+    );
     base::tokio::pin!(inference);
     let (terminal, drain_native) = base::tokio::select! {
         _ = context.cancel.cancelled() => {
@@ -359,5 +364,35 @@ async fn emit_terminal_event(context: &WorkerContext, record: &TaskRecord) {
             "Avai terminal event enqueue failed: action=ai_task, stage=event, task_id={}, reason={error}",
             record.task_id
         );
+    }
+    if record.state == AiTaskState::Succeeded
+        && let Some(semantic) = record
+            .result
+            .as_ref()
+            .and_then(|result| result.semantic_output.as_ref())
+        && let Ok(result) = base::serde_json::from_slice::<base::serde_json::Value>(&semantic.json)
+    {
+        let payload = base::serde_json::to_vec(&base::serde_json::json!({
+            "task_id": record.task_id,
+            "task_type": record.capability,
+            "route_id": record.route_id,
+            "state": "succeeded",
+            "result_schema": semantic.schema,
+            "result_schema_version": semantic.version,
+            "result": result,
+        }))
+        .unwrap_or_default();
+        let event = NodeEvent {
+            event_id: format!("avai-task-{}-result", record.task_id),
+            topic: "avai.task.result".to_string(),
+            priority: EventPriority::P1 as i32,
+            payload,
+        };
+        if let Err(error) = sender.try_send(event) {
+            base::log::warn!(
+                "Avai result event enqueue failed: action=ai_task, stage=event, task_id={}, reason={error}",
+                record.task_id
+            );
+        }
     }
 }

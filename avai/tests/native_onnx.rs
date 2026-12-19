@@ -812,6 +812,59 @@ async fn vehicle_detection_real_image() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the signed license plate OCR bundle and ORT library"]
+async fn license_plate_ocr_real_image() {
+    let source = PathBuf::from(std::env::var_os("AVAI_TEST_OCR_MODEL").unwrap());
+    let library = std::env::var("AVAI_TEST_ORT_LIBRARY").unwrap();
+    let provider = OnnxCpuProvider::initialize_for_test(&library, Default::default()).unwrap();
+    let mut policy = policy();
+    let key = policy.trusted_signing_keys.remove("test-key").unwrap();
+    policy.trusted_signing_keys.insert("smoke-key".into(), key);
+    let package = verify_package(&source, &policy).unwrap();
+    let root = TestRoot::new("ocr");
+    let repository = ModelRepository::open(&root.0.join("models.db"), &root.0.join("models"))
+        .await
+        .unwrap();
+    let installed = repository.install(&package, 1).await.unwrap();
+    let manager = ModelManager::open(
+        repository.clone(),
+        vec![Arc::new(provider.clone())],
+        ModelManagerConfig::default(),
+    )
+    .await
+    .unwrap();
+    manager.preload(&installed.identity, 2).await.unwrap();
+    manager.activate(&installed.identity, 3).await.unwrap();
+    let input = image::open(std::env::var_os("AVAI_TEST_OCR_IMAGE").unwrap()).unwrap();
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    input
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .unwrap();
+    let image_bytes = encoded.into_inner();
+    let (tasks, node, _runtime) = task_manager(&root, manager, "avai-ocr-regression").await;
+    std::fs::write(root.0.join("objects").join("plate"), &image_bytes).unwrap();
+    create_owned_task(
+        &tasks,
+        &node,
+        "license_plate.ocr",
+        "ocr",
+        "plate",
+        &image_bytes,
+        10,
+    )
+    .await;
+    let task = wait_for_task(&tasks, "ocr").await;
+    let semantic = task.typed_result.unwrap().semantic_output.unwrap();
+    assert_eq!(semantic.schema, "license_plate_ocr_v1");
+    let value: base::serde_json::Value = base::serde_json::from_slice(&semantic.json).unwrap();
+    assert_eq!(value["plates"].as_array().unwrap().len(), 1);
+    println!("ocr result {value}");
+    tasks.close_and_wait().await.unwrap();
+    provider.close_and_wait().await.unwrap();
+    repository.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the signed open-model smoke bundle and ORT library"]
 async fn vision_result_v1_open_model_regression() {
     let source = PathBuf::from(std::env::var_os("AVAI_TEST_OPEN_MODEL").unwrap());
@@ -904,7 +957,11 @@ async fn task_manager(
     .unwrap();
     let tasks = TaskManager::open_with_model_manager(
         node.clone(),
-        vec!["tensor.test".to_string(), "vehicle.detect".to_string()],
+        vec![
+            "tensor.test".to_string(),
+            "vehicle.detect".to_string(),
+            "license_plate.ocr".to_string(),
+        ],
         TaskManagerConfig {
             database_path: root.0.join("models.db"),
             queue_size: 2,

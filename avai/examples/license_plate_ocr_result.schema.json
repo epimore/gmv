@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "license_plate_ocr_model_result",
+  "type": "object",
+  "x-gmv-vision": {
+    "task_kind": "license_plate_ocr",
+    "output": "plate",
+    "alphabet": "京沪津渝冀晋蒙辽吉黑苏浙皖闽赣鲁豫鄂湘粤桂琼川贵云藏陕甘青宁新0123456789ABCDEFGHJKLMNPQRSTUVWXYZIO-",
+    "blank_index": 67
+  }
+}

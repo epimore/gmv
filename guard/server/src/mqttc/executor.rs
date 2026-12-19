@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use base::serde_json::Value;
+use gmv_protocol::avai::v1::VersionedPayload;
 use sha2::{Digest, Sha256};
 
 use crate::api::v2::control::{
@@ -188,8 +189,15 @@ impl MqttCommandExecutor {
                             "session_node_id",
                         )?,
                     };
+                    let domain_config = mqtt_domain_config(&command.payload)?;
                     self.control
-                        .start_ai_source(&command.command_id, &capability, "", source)
+                        .start_ai_source_with_config(
+                            &command.command_id,
+                            &capability,
+                            "",
+                            source,
+                            domain_config,
+                        )
                         .await
                         .and_then(command_result_value)
                 }
@@ -1309,6 +1317,35 @@ impl MqttCommandExecutor {
         );
         Ok(())
     }
+}
+
+fn mqtt_domain_config(payload: &Value) -> GuardResult<Option<VersionedPayload>> {
+    let Some(value) = payload.get("domain_config") else {
+        return Ok(None);
+    };
+    let schema = value
+        .get("schema")
+        .and_then(Value::as_str)
+        .ok_or_else(|| GuardError::InvalidConfig("domain_config.schema is required".into()))?;
+    let version = value
+        .get("version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| GuardError::InvalidConfig("domain_config.version is required".into()))?;
+    if schema != "parking_roi_v1" || version != 1 {
+        return Err(GuardError::InvalidConfig(
+            "unsupported domain_config schema".into(),
+        ));
+    }
+    let json = base::serde_json::to_vec(value)
+        .map_err(|_| GuardError::InvalidConfig("domain_config is not valid JSON".into()))?;
+    if json.len() > 64 * 1024 {
+        return Err(GuardError::Capacity("domain_config is too large".into()));
+    }
+    Ok(Some(VersionedPayload {
+        schema: schema.to_string(),
+        version: 1,
+        json,
+    }))
 }
 
 fn command_result_value<T: base::serde::Serialize>(value: T) -> GuardResult<Value> {

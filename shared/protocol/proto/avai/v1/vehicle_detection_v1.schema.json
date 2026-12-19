@@ -3,6 +3,7 @@
   "title": "vehicle_detection_v1",
   "type": "object",
   "required": ["schema", "version", "task_kind", "vehicle_count", "items"],
+  "additionalProperties": false,
   "properties": {
     "schema": { "const": "vehicle_detection_v1" },
     "version": { "const": 1 },
@@ -24,6 +25,20 @@
             "type": "array", "minItems": 4, "maxItems": 4,
             "items": { "type": "number", "minimum": 0, "maximum": 1 }
           }
+        }
+      }
+    },
+    "parking_slots": {
+      "type": "array",
+      "maxItems": 1024,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["slot_id", "occupied", "object_ids"],
+        "properties": {
+          "slot_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "occupied": { "type": "boolean" },
+          "object_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 } }
         }
       }
     }

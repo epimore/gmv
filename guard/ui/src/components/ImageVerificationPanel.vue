@@ -12,6 +12,7 @@
         <el-select v-model="capability" aria-label="验证能力" :disabled="busy || checking" @change="changeCapability">
           <el-option label="通用张量 · tensor.test" value="tensor.test" />
           <el-option label="车辆检测 · vehicle.detect" value="vehicle.detect" />
+          <el-option label="车牌识别 · license_plate.ocr" value="license_plate.ocr" />
         </el-select>
         <el-alert
           v-if="!canOperate || availability"
@@ -95,10 +96,22 @@
                   <span>{{ item.object_id }}</span>
                 </div>
               </div>
+              <div v-if="parkingSlots.length" class="semantic-item">
+                <span>车位占用</span>
+                <span>{{ parkingSlots.filter((slot) => slot.occupied).length }} / {{ parkingSlots.length }}</span>
+                <small>{{ parkingSlots.map((slot) => `${slot.slot_id}:${slot.occupied ? "占用" : "空闲"}`).join("、") }}</small>
+              </div>
               <div v-for="item in vehicles" :key="item.object_id" class="semantic-item">
                 <span>{{ item.object_id }} · {{ item.display_name }}</span>
                 <span>置信度 {{ (item.confidence * 100).toFixed(2) }}%</span>
                 <small>边界框 {{ item.bbox.map(n => n.toFixed(3)).join(' / ') }}</small>
+              </div>
+            </div>
+            <div v-if="plates.length" class="semantic-result">
+              <strong>车牌识别</strong>
+              <div v-for="plate in plates" :key="plate.text" class="semantic-item">
+                <span>{{ plate.text || "未识别" }}</span>
+                <span>置信度 {{ (plate.confidence * 100).toFixed(2) }}%</span>
               </div>
             </div>
             <div v-if="semanticItems.length" class="semantic-result">
@@ -334,6 +347,24 @@ const vehicles = computed(() => {
     Array.isArray(item.bbox) && item.bbox.length === 4 &&
     item.bbox.every(n => Number.isFinite(n) && n >= 0 && n <= 1) &&
     item.bbox[2] > item.bbox[0] && item.bbox[3] > item.bbox[1])) return v.items;
+});
+
+interface ParkingSlot { slot_id: string; occupied: boolean; object_ids: number[] }
+const parkingSlots = computed<ParkingSlot[]>(() => {
+  const value = detail.value?.semantic_result as { schema?: string; parking_slots?: ParkingSlot[] } | undefined;
+  if (value?.schema !== "vehicle_detection_v1" || !Array.isArray(value.parking_slots)) return [];
+  return value.parking_slots.every((slot) => typeof slot?.slot_id === "string" && typeof slot.occupied === "boolean" && Array.isArray(slot.object_ids))
+    ? value.parking_slots
+    : [];
+});
+
+interface PlateResult { text: string; confidence: number }
+const plates = computed<PlateResult[]>(() => {
+  const value = detail.value?.semantic_result as { schema?: string; plates?: PlateResult[] } | undefined;
+  if (value?.schema !== "license_plate_ocr_v1" || !Array.isArray(value.plates)) return [];
+  return value.plates.every((plate) => typeof plate?.text === "string" && Number.isFinite(plate.confidence) && plate.confidence >= 0 && plate.confidence <= 1)
+    ? value.plates
+    : [];
 });
 
 interface VisionItem {

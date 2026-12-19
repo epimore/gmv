@@ -23,12 +23,13 @@ impl ActiveModel {
     pub(crate) fn semantic_output(
         &self,
         raw: &base::serde_json::Value,
+        domain_config: Option<&gmv_protocol::avai::v1::VersionedPayload>,
     ) -> ModelResult<Option<gmv_protocol::avai::v1::VersionedPayload>> {
         self.generation
             .loaded
             .vision
             .as_ref()
-            .map(|adapter| adapter.adapt(raw))
+            .map(|adapter| adapter.adapt(raw, domain_config))
             .transpose()
     }
 

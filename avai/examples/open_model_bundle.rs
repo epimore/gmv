@@ -19,6 +19,7 @@ use std::{
 
 const MODEL_SHA: &str = "1eeff551a67ae8d565ca33b572fc4b66e3ef357b0eb2863bb9ff47a918cc4088";
 const VEHICLE_SHA: &str = "23bd48cbef7203445ad7382cba8d0fc87ae192d448c8b40d44271bf5846964e7";
+const OCR_SHA: &str = "4542e61f207543310f3a37b7271069bda97056596491ef7ed66045531c008325";
 const BIAS_NAME: &[u8] = b"\x42\x17squeezenet0_conv25_bias";
 
 fn cpu_session(model: &[u8]) -> ort::Result<Session> {
@@ -117,14 +118,27 @@ fn main() -> Result<(), Box<dyn Error>> {
     let root = PathBuf::from(&args[2]);
     let mut model = fs::read(model_path)?;
     let vehicle = sha(&model) == VEHICLE_SHA;
-    if !vehicle && sha(&model) != MODEL_SHA {
+    let ocr = sha(&model) == OCR_SHA;
+    if !vehicle && !ocr && sha(&model) != MODEL_SHA {
         return Err("unrecognized smoke model SHA-256".into());
     }
-    if vehicle && args.len() != 3 {
+    if (vehicle || ocr) && args.len() != 3 {
         return Err("vehicle model does not support bias tuning".into());
     }
-    let side = if vehicle { 416usize } else { 224 };
-    let scale = if vehicle { 1.0 } else { 1.0 / 255.0 };
+    let (height, width) = if vehicle {
+        (416usize, 416)
+    } else if ocr {
+        (24, 94)
+    } else {
+        (224, 224)
+    };
+    let scale = if ocr {
+        1.0 / 127.5
+    } else if vehicle {
+        1.0
+    } else {
+        1.0 / 255.0
+    };
     ort::init_from(library)?
         .with_name("open-model-bundle-smoke")
         .with_telemetry(false)
@@ -138,7 +152,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("expected one input and at least one output".into());
     }
     let input = outlet(&session.inputs()[0], "nchw")?;
-    if input.shape != [1, 3, side as u64, side as u64] {
+    if input.shape != [1, 3, height as u64, width as u64] {
         return Err(format!("unexpected input shape: {:?}", input.shape).into());
     }
     let outputs = session
@@ -160,25 +174,27 @@ fn main() -> Result<(), Box<dyn Error>> {
     let decoded = image::load_from_memory(&image_bytes)?;
     let pixels = decoded
         .resize_exact(
-            side as u32,
-            side as u32,
+            width as u32,
+            height as u32,
             image::imageops::FilterType::Triangle,
         )
         .to_rgb8();
-    let mean = if vehicle {
+    let mean = if ocr {
+        [1.; 3]
+    } else if vehicle {
         [0.; 3]
     } else {
         [0.485_f32, 0.456, 0.406]
     };
-    let std = if vehicle {
+    let std = if vehicle || ocr {
         [1.; 3]
     } else {
         [0.229_f32, 0.224, 0.225]
     };
-    let mut data = vec![0_f32; 3 * side * side];
+    let mut data = vec![0_f32; 3 * height * width];
     for (index, pixel) in pixels.pixels().enumerate() {
         for channel in 0..3 {
-            data[channel * side * side + index] =
+            data[channel * height * width + index] =
                 (f32::from(pixel[channel]) * scale - mean[channel]) / std[channel];
         }
     }
@@ -195,7 +211,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
-    let tensor = Tensor::from_array((vec![1_usize, 3, side, side], data.into_boxed_slice()))?;
+    let tensor = Tensor::from_array((vec![1_usize, 3, height, width], data.into_boxed_slice()))?;
     let result = session.run(vec![(input.name.as_str(), tensor)])?;
     let mut values = Vec::<Value>::new();
     for contract in &outputs {
@@ -222,6 +238,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "task_kind":"vehicle_detection","output":"vehicles","threshold":0.30,"iou_threshold":0.45
             }}),
         )?
+    } else if ocr {
+        base::serde_json::to_vec(
+            &json!({"type":"object","required":["outputs"],"x-gmv-vision":{
+                "task_kind":"license_plate_ocr","output":"logits","alphabet":"京沪津渝冀晋蒙辽吉黑苏浙皖闽赣鲁豫鄂湘粤桂琼川贵云藏陕甘青宁新0123456789ABCDEFGHJKLMNPQRSTUVWXYZIO-","blank_index":67
+            }}),
+        )?
     } else {
         br#"{"type":"object","required":["outputs"]}"#.to_vec()
     };
@@ -238,6 +260,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         metadata: ModelIdentity {
             model_id: if vehicle {
                 "yolox-nano-vehicle"
+            } else if ocr {
+                "lprnet-china"
             } else {
                 "open-squeezenet"
             }
@@ -248,6 +272,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         capabilities: vec![
             if vehicle {
                 "vehicle.detect"
+            } else if ocr {
+                "license_plate.ocr"
             } else {
                 "tensor.test"
             }
@@ -269,14 +295,26 @@ fn main() -> Result<(), Box<dyn Error>> {
             version: 1,
             input: ExecutionInput {
                 kind: "encoded_image_tensor_v1".into(),
-                accepted_media_types: if vehicle {
+                accepted_media_types: if vehicle || ocr {
                     vec!["image/jpeg".into(), "image/png".into(), "image/webp".into()]
                 } else {
                     vec!["image/png".into()]
                 },
-                max_bytes: if vehicle { 16 * 1024 * 1024 } else { 1024 },
-                max_width: if vehicle { 4096 } else { decoded.width() },
-                max_height: if vehicle { 4096 } else { decoded.height() },
+                max_bytes: if vehicle || ocr {
+                    16 * 1024 * 1024
+                } else {
+                    1024
+                },
+                max_width: if vehicle || ocr {
+                    4096
+                } else {
+                    decoded.width()
+                },
+                max_height: if vehicle || ocr {
+                    4096
+                } else {
+                    decoded.height()
+                },
                 tensor: input.clone(),
                 preprocess: PreprocessContract {
                     resize: "exact".into(),
@@ -368,6 +406,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         resources["pretrained_sha256"] =
             json!("c789161ed43c8269fcd4e67c67eeeb4e80c622da2eb296a20bc6007bd18a0b7d");
         resources["preparation_sha256"] = json!(sha(include_bytes!("prepare_vehicle_model.py")));
+    } else if ocr {
+        resources["model_source"] = json!("https://github.com/sirius-ai/LPRNet_Pytorch");
+        resources["source_revision"] = json!("7c97666");
+        resources["pretrained_sha256"] =
+            json!("d1ca22ca7a251a90702a166c8ad8ce7f05acb39f5ef8055139a33d462716d1ad");
+        resources["preparation"] = json!(
+            "LPRNet PyTorch weights exported to static ONNX with a 3D-pool compatibility wrapper"
+        );
     }
     fs::write(
         root.join("resources.json"),
