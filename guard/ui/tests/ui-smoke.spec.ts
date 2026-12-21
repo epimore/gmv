@@ -1068,6 +1068,7 @@ test('停车场复选只申请一个模型，激活后标定、上传并回查',
   const offer = { ...contract, digest: 'a'.repeat(64), component_id: 'avai-1', architecture: 'x86_64',
     runtime: 'onnx-cpu', accelerator: 'cpu', memory_mb: 512, vram_mb: 0, content_size: 3703063 };
   let active = false;
+  let denial = '';
   let submits = 0;
   let request = '';
   await page.route('**/api/v2/avai/installations', route => route.fulfill({ json: [] }));
@@ -1079,6 +1080,10 @@ test('停车场复选只申请一个模型，激活后标定、上传并回查',
     const body = route.request().postDataJSON();
     expect(body.node_id).toBe('avai-one');
     expect(body.outputs).toEqual(['vehicle.detect','vehicle.count','parking.occupancy','parking.available']);
+    if (denial) {
+      expect(body.confirm_digest).toBe('');
+      return route.fulfill({ json: { error_code: denial } });
+    }
     if (!body.confirm_digest) request = body.request_id;
     else {
       expect(body.request_id).toBe(request);
@@ -1120,6 +1125,19 @@ test('停车场复选只申请一个模型，激活后标定、上传并回查',
   await page.getByText('交付测试 · tensor.test（无车辆检测）',{exact:true}).first().click();
   await page.getByRole('option',{name:/^车辆检测/}).click();
   await page.getByText('空余车位',{exact:true}).click();
+  for (const [code, hint] of [
+    ['no_authorized_deployment', '允许 Guard 按需申请'],
+    ['model_target_inventory_stale', '检查 Agent 是否持续上报清单'],
+    ['model_release_not_published', '核对发布与授权'],
+    ['model_rollout_owned', '核对编排和授权'],
+    ['model_target_architecture_mismatch', '主机架构与模型运行规格不匹配'],
+  ]) {
+    denial = code;
+    await page.getByRole('button', { name: '预览云端方案' }).click();
+    await expect(page.getByText(hint)).toBeVisible();
+    await expect(page.getByRole('button', { name: '确认下载并启用' })).toHaveCount(0);
+  }
+  denial = '';
   await page.getByRole('button',{name:'预览云端方案'}).click();
   await expect(page.getByText(/只需一个检测模型/)).toBeVisible();
   expect(active).toBeFalsy();

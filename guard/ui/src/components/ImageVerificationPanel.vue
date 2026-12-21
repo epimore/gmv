@@ -549,14 +549,29 @@ async function planVehicle(confirm: boolean) {
       if (controller.signal.aborted) return;
       if (reply.error_code) {
         const reasons: Record<string, string> = {
-          no_authorized_deployment: "云端未为该主机授权车辆检测模型",
+          no_authorized_deployment:
+            "云端未为该主机授权车辆检测模型。请在 GMVC 的“模型部署”中打开对应主机的 AVAI 目标详情，在“Guard 授权”勾选“允许 Guard 按需申请”，保存授权后重新预览。",
           ambiguous_deployment: "存在多个发布目标，请由中心管理员指定唯一版本",
           preview_changed: "发布版本已改变，请刷新方案",
           model_mutation_disabled: "中心未开放模型交付",
-          model_target_inventory_stale: "节点清单已过期，请等待 Agent 重新上报",
+          model_target_inventory_stale: "节点清单已过期，请稍后重新预览。若仍过期，请检查 Agent 是否持续上报清单。",
+          model_target_inventory_missing: "节点尚未上报清单，请检查 Agent 连接后重新预览",
+          model_target_inventory_incoherent: "主机和组件的清单不一致，请等待 Agent 重新上报",
+          model_target_host_missing: "目标主机不存在，请在 GMVC 核对主机",
+          model_target_component_missing: "清单中缺少目标组件，请核对 Agent 的 AVAI 组件配置",
+          model_target_not_avai: "目标组件不是可用的 AVAI，请核对部署目标",
+          model_target_architecture_mismatch: "主机架构与模型运行规格不匹配，请重新选择部署目标",
+          model_target_drift: "目标或发布状态已变化，请重新预览",
+          model_delivery_contract_unsupported: "节点不支持当前模型交付或导入协议，请核对 Agent 和 AVAI 版本",
+          model_rollout_owned: "该部署已由部署编排管理，请在 GMVC 核对编排和授权",
+          model_release_not_published: "授权的模型已不处于发布状态，请在 GMVC 核对发布与授权",
+          preview_expired: "预览已过期，请重新预览",
+          invalid_model_package: "云端模型包校验失败，请在 GMVC 核对模型包",
+          package_verification_unavailable: "云端暂时无法验证模型包，请检查 GMVC 验签配置",
+          model_object_unavailable: "云端模型文件不可用，请检查 GMVC 制品存储",
           model_delivery_failed: "交付失败，请核对节点状态",
           model_assignment_replay_conflict: "该目标已有交付记录，请先核对节点状态",
-          vehicle_package_incompatible: "模型包与车辆检测不兼容",
+          vehicle_package_incompatible: "车辆模型包或许可不符合要求，请在 GMVC 核对模型版本、输入输出和许可",
         };
         offer.value = undefined;
         planMessage.value = reasons[reply.error_code] || "方案被拒绝，请检查许可、目标和模型状态";
