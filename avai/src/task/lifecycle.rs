@@ -3,23 +3,20 @@ use super::*;
 impl TaskManager {
     pub async fn open(
         identity: NodeIdentity,
-        capabilities: Vec<String>,
         config: TaskManagerConfig,
         runtime: &GlobalRuntime,
     ) -> Result<Self, TaskError> {
-        Self::open_with_model_manager(identity, capabilities, config, None, runtime).await
+        Self::open_with_model_manager(identity, config, None, runtime).await
     }
 
     pub async fn open_with_model_manager(
         identity: NodeIdentity,
-        capabilities: Vec<String>,
         config: TaskManagerConfig,
         model_manager: Option<ModelManager>,
         runtime: &GlobalRuntime,
     ) -> Result<Self, TaskError> {
         Self::open_with_model_manager_and_observability(
             identity,
-            capabilities,
             config,
             model_manager,
             runtime,
@@ -30,7 +27,6 @@ impl TaskManager {
 
     pub async fn open_with_model_manager_and_observability(
         identity: NodeIdentity,
-        capabilities: Vec<String>,
         config: TaskManagerConfig,
         model_manager: Option<ModelManager>,
         runtime: &GlobalRuntime,
@@ -38,7 +34,6 @@ impl TaskManager {
     ) -> Result<Self, TaskError> {
         Self::open_with_feedback(
             identity,
-            capabilities,
             config,
             model_manager,
             runtime,
@@ -50,7 +45,6 @@ impl TaskManager {
 
     pub async fn open_with_feedback(
         identity: NodeIdentity,
-        capabilities: Vec<String>,
         config: TaskManagerConfig,
         model_manager: Option<ModelManager>,
         runtime: &GlobalRuntime,
@@ -92,11 +86,9 @@ impl TaskManager {
         let resolver = SourceResolver::new(identity.clone(), config.source_policy, runtime)
             .map_err(source_task_error)?;
         let provider = Arc::new(ProviderRegistry::new(
-            &capabilities,
             model_manager,
             config.max_result_bytes,
-        )?);
-        let capabilities = Arc::new(capabilities.into_iter().collect::<HashSet<_>>());
+        ));
         let (queue, receiver) = mpsc::channel(config.queue_size);
         let receiver = Arc::new(Mutex::new(receiver));
         let cancel = runtime.cancel.child_token();
@@ -149,7 +141,7 @@ impl TaskManager {
 
         let manager = Self {
             identity,
-            capabilities,
+            provider,
             repository,
             feedback,
             queue,
@@ -205,6 +197,10 @@ impl TaskManager {
 
     pub fn mark_runtime_ready(&self) {
         self.runtime_health.mark_ready();
+    }
+
+    pub async fn capabilities(&self) -> Vec<String> {
+        self.provider.capabilities().await
     }
 
     pub fn close_upgrade_admission(&self) {
@@ -281,8 +277,34 @@ impl TaskManager {
         }
         #[cfg(test)]
         self.pause_after_admission().await;
-        validate_request(&request, &self.identity, &self.capabilities, now_epoch_ms)?;
+        validate_request(&request, &self.identity, now_epoch_ms)?;
         let request_hash = request_hash(&request);
+        let capability = request_capability(&request);
+        if !self
+            .capabilities()
+            .await
+            .iter()
+            .any(|name| name == capability)
+        {
+            if let Some(existing) = self.repository.get(&request.task_id).await? {
+                return repository::existing_outcome(
+                    existing,
+                    request.operation.as_ref().expect("validated operation"),
+                    &request_hash,
+                )
+                .map(|outcome| outcome.record);
+            }
+            if capability == BUILTIN_CAPABILITY {
+                return Err(TaskError::new(
+                    "model_selection_conflict",
+                    "builtin capability conflicts with a managed model",
+                ));
+            }
+            return Err(TaskError::new(
+                "capability_not_found",
+                "requested capability is not currently available",
+            ));
+        }
         let task_id = request.task_id.clone();
         let inserted = self
             .repository

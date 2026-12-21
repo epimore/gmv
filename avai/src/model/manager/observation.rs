@@ -155,6 +155,78 @@ impl ModelManager {
         self.observability.set_ready_models(ready);
     }
 
+    pub(crate) async fn active_capabilities(&self) -> Vec<(String, bool)> {
+        self.slots
+            .read()
+            .await
+            .iter()
+            .filter(|(_, slot)| slot.active.is_some())
+            .map(|(name, slot)| (name.clone(), !slot.unhealthy))
+            .collect()
+    }
+
+    pub async fn refresh_active_health(&self) {
+        for identity in self.active_identities().await {
+            if self.runtime_cancellation.is_cancelled() {
+                return;
+            }
+            // Pin just this instance during the probe, without holding the lifecycle lock.
+            let (probe, generations) = {
+                let slots = self.slots.read().await;
+                let mut active = slots
+                    .values()
+                    .filter_map(|slot| slot.active.as_ref())
+                    .filter(|active| active.loaded.model.identity == identity);
+                let Some(first) = active.next() else { continue };
+                let mut generations = HashSet::from([first.generation]);
+                generations.extend(active.map(|other| other.generation));
+                first.loaded.in_flight.fetch_add(1, Ordering::AcqRel);
+                (
+                    super::ActiveModel {
+                        generation: first.clone(),
+                    },
+                    generations,
+                )
+            };
+            let result = probe
+                .generation
+                .loaded
+                .instance
+                .health(self.runtime_context(HEALTH_TIMEOUT))
+                .await;
+            if self.runtime_cancellation.is_cancelled() {
+                return;
+            }
+            let mut slots = self.slots.write().await;
+            let mut changed = false;
+            for slot in slots.values_mut() {
+                if slot.active.as_ref().is_some_and(|active| {
+                    generations.contains(&active.generation)
+                        && Arc::ptr_eq(&active.loaded, &probe.generation.loaded)
+                }) && slot.unhealthy != result.is_err()
+                {
+                    slot.unhealthy = result.is_err();
+                    changed = true;
+                }
+            }
+            if changed {
+                match result {
+                    Err(error) => base::log::warn!(
+                        "AVAI capability withdrawn: model_id={}, revision={}, error_code={}",
+                        identity.model_id,
+                        identity.revision,
+                        error.code
+                    ),
+                    Ok(()) => base::log::info!(
+                        "AVAI capability restored: model_id={}, revision={}",
+                        identity.model_id,
+                        identity.revision
+                    ),
+                }
+            }
+        }
+    }
+
     pub async fn active_identities(&self) -> HashSet<ModelIdentity> {
         self.slots
             .read()

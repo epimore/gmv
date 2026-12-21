@@ -144,7 +144,6 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
         ..Default::default()
     })
     .map_err(external_error)?;
-    let capabilities = server.capabilities.clone();
     let task_database_path = PathBuf::from(&server.task_database_path);
     let object_root = PathBuf::from(&server.object_root);
     let mut node = AvaiGuardNode::new(
@@ -153,7 +152,6 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
         server.host,
         guard.endpoint,
         u32::from(server.grpc_port),
-        capabilities.clone(),
     );
     node.installation_id = server.installation_id;
     node.host_id = server.host_id;
@@ -220,7 +218,6 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
     .map_err(external_error)?;
     let manager = TaskManager::open_with_feedback(
         node.identity.clone(),
-        capabilities.clone(),
         TaskManagerConfig {
             database_path: task_database_path.clone(),
             queue_size: server.task_queue_size,
@@ -244,7 +241,7 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
     .map_err(external_error)?;
     let uploads = UploadManager::open(
         node.identity.clone(),
-        capabilities.clone(),
+        &manager,
         UploadManagerConfig {
             database_path: task_database_path,
             object_root,
@@ -255,11 +252,16 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
     .await
     .map_err(external_error)?;
     let snapshot = manager.resource_snapshot().await;
-    let rpc = AvaiControlRpc::new_managed(manager.clone(), uploads.clone(), capabilities);
+    let rpc = AvaiControlRpc::new_managed(manager.clone(), uploads.clone());
     let metrics_rpc = rpc.clone();
     let metrics_observability = observability.clone();
     let mut reporter =
         NodeReporterConfig::new(node.guard_channel.clone(), node.register_request(snapshot));
+    let capability_manager = manager.clone();
+    reporter.capabilities = Some(Arc::new(move || {
+        let manager = capability_manager.clone();
+        Box::pin(async move { manager.capabilities().await })
+    }));
     reporter.business_metrics = Arc::new(move || {
         let mut metrics = metrics_observability.snapshot();
         metrics.insert(
@@ -324,6 +326,18 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
             GlobalRuntime::request_shutdown_with_error();
         }
     })?;
+    let health_cancel = cancel.clone();
+    let health_models = model_manager.clone();
+    let health_task = runtime.spawn("avai-model-health", async move {
+        loop {
+            base::tokio::select! {
+                _ = health_cancel.cancelled() => break,
+                _ = base::tokio::time::sleep(std::time::Duration::from_secs(30)) => {
+                    health_models.refresh_active_health().await;
+                }
+            }
+        }
+    })?;
     let cleanup_cancel = cancel.clone();
     let cleanup_uploads = uploads.clone();
     let upload_cleanup_task = runtime.spawn("avai-upload-cleanup", async move {
@@ -371,6 +385,7 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
     }
     upload_task.await.map_err(external_error)?;
     upload_cleanup_task.await.map_err(external_error)?;
+    health_task.await.map_err(external_error)?;
     if let Some(management_task) = management_task {
         management_task.await.map_err(external_error)?;
     }

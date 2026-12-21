@@ -112,6 +112,7 @@ impl ModelManager {
             for capability in &active.loaded.model.capabilities {
                 let slot = slots.entry(capability.clone()).or_default();
                 slot.previous = slot.active.replace(active.clone());
+                slot.unhealthy = false;
             }
             Ok(generation)
         }
@@ -301,6 +302,7 @@ impl ModelManager {
                 })?;
                 let replaced = slot.active.replace(restored.clone());
                 slot.previous = replaced;
+                slot.unhealthy = false;
             }
             Ok(generation)
         }
@@ -390,6 +392,7 @@ impl ModelManager {
             .ok_or_else(|| ModelError::new("model_not_active", "capability slot disappeared"))?;
         let replaced = slot.active.replace(restored);
         slot.previous = replaced;
+        slot.unhealthy = false;
         Ok(generation)
     }
 

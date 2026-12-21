@@ -123,6 +123,7 @@ enum LoadFailureEvidence {
 
 #[derive(Default)]
 struct CapabilitySlot {
+    unhealthy: bool,
     active: Option<Arc<ModelGeneration>>,
     previous: Option<Arc<ModelGeneration>>,
 }

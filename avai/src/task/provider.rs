@@ -22,39 +22,36 @@ pub(super) struct ProviderManifest {
     pub(super) result_schema_version: u32,
 }
 
-pub(super) struct ProviderRegistry {
+pub(crate) struct ProviderRegistry {
     providers: Vec<Arc<dyn ImageInferenceProvider>>,
     model_manager: Option<ModelManager>,
     max_result_bytes: usize,
 }
 
 impl ProviderRegistry {
-    pub(super) fn new(
-        configured_capabilities: &[String],
-        model_manager: Option<ModelManager>,
-        max_result_bytes: usize,
-    ) -> Result<Self, TaskError> {
-        let providers: Vec<Arc<dyn ImageInferenceProvider>> =
-            vec![Arc::new(BuiltinImageMetadataProvider)];
-        let builtin = providers
-            .iter()
-            .map(|provider| provider.manifest().capability)
-            .collect::<HashSet<_>>();
-        if model_manager.is_none()
-            && let Some(capability) = configured_capabilities
-                .iter()
-                .find(|capability| !builtin.contains(capability.as_str()))
-        {
-            return Err(TaskError::new(
-                "invalid_task_config",
-                format!("configured capability has no installed provider: {capability}"),
-            ));
-        }
-        Ok(Self {
-            providers,
+    pub(crate) fn new(model_manager: Option<ModelManager>, max_result_bytes: usize) -> Self {
+        Self {
+            providers: vec![Arc::new(BuiltinImageMetadataProvider)],
             model_manager,
             max_result_bytes,
-        })
+        }
+    }
+
+    pub(crate) async fn capabilities(&self) -> Vec<String> {
+        let mut names = self
+            .providers
+            .iter()
+            .map(|provider| provider.manifest().capability.to_owned())
+            .collect::<std::collections::BTreeSet<_>>();
+        if let Some(manager) = &self.model_manager {
+            for (name, healthy) in manager.active_capabilities().await {
+                // The dispatcher rejects a name owned by both a builtin and a model.
+                if !names.remove(&name) && healthy {
+                    names.insert(name);
+                }
+            }
+        }
+        names.into_iter().collect()
     }
 
     pub(super) async fn capture(

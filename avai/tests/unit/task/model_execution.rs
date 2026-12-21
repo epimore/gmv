@@ -339,6 +339,155 @@ fn now_epoch_ms() -> i64 {
 }
 
 #[tokio::test]
+async fn live_capabilities_gate_queries_uploads_and_tasks_across_health_changes() {
+    use avai::guard_integration::AvaiControlRpc;
+    use avai::upload::{UploadManager, UploadManagerConfig};
+    use gmv_protocol::avai::v1::{PrepareImageUploadRequest, avai_control_server::AvaiControl};
+    let root = TestRoot::new("dynamic");
+    let repository = model_repository(&root).await;
+    let fake = FakeRuntimeProvider::new(
+        "fake",
+        FakeRuntimeBehavior {
+            inference_output: Some(br#"{"ok":true}"#.to_vec()),
+            ..Default::default()
+        },
+    );
+    let manager = ModelManager::open(
+        repository.clone(),
+        vec![Arc::new(fake.clone())],
+        ModelManagerConfig::default(),
+    )
+    .await
+    .unwrap();
+    let rt = runtime("dynamic");
+    let tasks = TaskManager::open_with_model_manager(
+        node_identity(),
+        task_config(&root, 1, 1024),
+        Some(manager.clone()),
+        &rt,
+    )
+    .await
+    .unwrap();
+    let uploads = UploadManager::open(
+        node_identity(),
+        &tasks,
+        UploadManagerConfig {
+            database_path: root.database_path(),
+            object_root: root.object_root(),
+            public_url: "http://127.0.0.1:19083".into(),
+            max_image_bytes: 1024,
+        },
+    )
+    .await
+    .unwrap();
+    let rpc = AvaiControlRpc::new_managed(tasks.clone(), uploads.clone());
+    let query = || async {
+        rpc.query_capabilities(tonic::Request::new(Default::default()))
+            .await
+            .unwrap()
+            .into_inner()
+            .capabilities
+    };
+    let prepare = |key: &str| PrepareImageUploadRequest {
+        operation: Some(OperationRef {
+            operation_id: key.into(),
+            idempotency_key: key.into(),
+        }),
+        expected_avai: Some(node_identity()),
+        capability: CAPABILITY.into(),
+        content_type: "image/png".into(),
+        max_bytes: 1024,
+        deadline_epoch_ms: now_epoch_ms() + 60_000,
+    };
+    let request = task_request(&root, "dynamic-task", CAPABILITY, None, 0);
+    assert_eq!(query().await, [BUILTIN_CAPABILITY]);
+    install_model(
+        &repository,
+        &root,
+        "dynamic",
+        "1",
+        "r1",
+        &[OTHER_CAPABILITY, CAPABILITY],
+    )
+    .await;
+    let model = identity("dynamic", "1", "r1");
+    manager.preload(&model, 1).await.unwrap();
+    assert_eq!(query().await, [BUILTIN_CAPABILITY]);
+    assert_eq!(
+        uploads
+            .prepare(prepare("before"), now_epoch_ms())
+            .await
+            .error
+            .unwrap()
+            .code,
+        "capability_not_found"
+    );
+    assert_eq!(
+        tasks
+            .create_task(request.clone(), now_epoch_ms())
+            .await
+            .error
+            .unwrap()
+            .code,
+        "capability_not_found"
+    );
+    manager.activate(&model, 2).await.unwrap();
+    let all = [BUILTIN_CAPABILITY, CAPABILITY, OTHER_CAPABILITY];
+    assert_eq!(query().await, all);
+    assert!(
+        uploads
+            .prepare(prepare("active"), now_epoch_ms())
+            .await
+            .ticket
+            .is_some()
+    );
+    assert!(
+        tasks
+            .create_task(request.clone(), now_epoch_ms())
+            .await
+            .error
+            .is_none()
+    );
+    assert_eq!(
+        wait_terminal(&tasks, "dynamic-task").await.state,
+        AiTaskState::Succeeded as i32
+    );
+    let before = fake.started_health_checks();
+    fake.set_model_unhealthy("dynamic", true);
+    manager.refresh_active_health().await;
+    assert_eq!(fake.started_health_checks(), before + 1);
+    assert_eq!(query().await, [BUILTIN_CAPABILITY]);
+    assert!(manager.capture(CAPABILITY).await.is_err());
+    assert_eq!(
+        uploads
+            .prepare(prepare("new"), now_epoch_ms())
+            .await
+            .error
+            .unwrap()
+            .code,
+        "capability_not_found"
+    );
+    assert_eq!(
+        tasks.create_task(request, now_epoch_ms()).await.state,
+        AiTaskState::Succeeded as i32
+    );
+    fake.set_model_unhealthy("dynamic", false);
+    manager.refresh_active_health().await;
+    assert_eq!(query().await, all);
+    fake.set_model_unhealthy("dynamic", true);
+    manager
+        .reconcile_active_health(CAPABILITY, 3)
+        .await
+        .unwrap();
+    assert_eq!(query().await, [BUILTIN_CAPABILITY]);
+    manager.unload(&model, 4).await.unwrap();
+    assert_eq!(query().await, [BUILTIN_CAPABILITY]);
+    tasks.close_and_wait().await.unwrap();
+    uploads.close().await;
+    repository.close().await;
+}
+
+#[tokio::test]
 async fn dispatch_capture_survives_activation_switch_and_releases_old_revision() {
     let root = TestRoot::new("dispatch-switch");
     let repository = model_repository(&root).await;
@@ -370,7 +519,6 @@ async fn dispatch_capture_survives_activation_switch_and_releases_old_revision()
     let task_runtime = runtime("dispatch-switch");
     let tasks = TaskManager::open_with_model_manager_and_observability(
         node_identity(),
-        vec![CAPABILITY.to_string()],
         task_config(&root, 1, 1024),
         Some(manager.clone()),
         &task_runtime,
@@ -444,7 +592,6 @@ async fn terminal_before_binding_is_counted_once_without_actual_model() {
     let telemetry = Arc::new(Observability::new());
     let tasks = TaskManager::open_with_model_manager_and_observability(
         node_identity(),
-        vec![BUILTIN_CAPABILITY.to_string()],
         task_config(&root, 1, 1024),
         None,
         &task_runtime,
@@ -526,7 +673,6 @@ async fn requested_model_policy_is_exact_ready_only_and_never_implicitly_preload
     let task_runtime = runtime("requested-policy");
     let tasks = TaskManager::open_with_model_manager(
         node_identity(),
-        vec![CAPABILITY.to_string()],
         task_config(&root, 1, 1024),
         Some(manager.clone()),
         &task_runtime,
@@ -635,7 +781,6 @@ async fn recovered_binding_reacquires_exact_unloaded_revision_and_never_falls_ba
     let first_runtime = runtime("recovery-first");
     let first_tasks = TaskManager::open_with_model_manager(
         node_identity(),
-        vec![CAPABILITY.to_string()],
         task_config(&root, 1, 1024),
         Some(manager.clone()),
         &first_runtime,
@@ -679,7 +824,6 @@ async fn recovered_binding_reacquires_exact_unloaded_revision_and_never_falls_ba
     let second_runtime = runtime("recovery-second");
     let second_tasks = TaskManager::open_with_model_manager_and_observability(
         node_identity(),
-        vec![CAPABILITY.to_string()],
         task_config(&root, 1, 1024),
         Some(restarted),
         &second_runtime,
@@ -732,7 +876,6 @@ async fn recovered_binding_reacquires_exact_unloaded_revision_and_never_falls_ba
     let final_runtime = runtime("recovery-missing");
     let final_tasks = TaskManager::open_with_model_manager(
         node_identity(),
-        vec![CAPABILITY.to_string()],
         task_config(&root, 1, 1024),
         Some(final_manager),
         &final_runtime,
@@ -787,7 +930,6 @@ async fn cancellation_and_absolute_deadline_release_captured_executions() {
     let task_runtime = runtime("cancel-deadline");
     let tasks = TaskManager::open_with_model_manager(
         node_identity(),
-        vec![CAPABILITY.to_string()],
         task_config(&root, 1, 1024),
         Some(manager.clone()),
         &task_runtime,
@@ -878,7 +1020,6 @@ async fn managed_results_are_bounded_valid_json_and_builtin_conflicts_fail_close
         let task_runtime = runtime(name);
         let tasks = TaskManager::open_with_model_manager(
             node_identity(),
-            vec![CAPABILITY.to_string()],
             task_config(&root, 1, limit),
             Some(manager),
             &task_runtime,
@@ -929,23 +1070,26 @@ async fn managed_results_are_bounded_valid_json_and_builtin_conflicts_fail_close
     let task_runtime = runtime("selection-conflict");
     let tasks = TaskManager::open_with_model_manager(
         node_identity(),
-        vec![BUILTIN_CAPABILITY.to_string()],
         task_config(&root, 1, 1024),
         Some(manager),
         &task_runtime,
     )
     .await
     .unwrap();
-    tasks
+    assert!(
+        !tasks
+            .capabilities()
+            .await
+            .iter()
+            .any(|name| name == BUILTIN_CAPABILITY)
+    );
+    let rejected = tasks
         .create_task(
             task_request(&root, "conflict", BUILTIN_CAPABILITY, None, 0),
             now_epoch_ms(),
         )
         .await;
-    assert_eq!(
-        wait_terminal(&tasks, "conflict").await.error.unwrap().code,
-        "model_selection_conflict"
-    );
+    assert_eq!(rejected.error.unwrap().code, "model_selection_conflict");
     tasks.close_and_wait().await.unwrap();
     repository.close().await;
 }
@@ -994,14 +1138,9 @@ async fn exact_legacy_task_schema_upgrades_idempotently_and_preserves_rows() {
 
     for pass in 0..2 {
         let task_runtime = runtime(&format!("legacy-schema-{pass}"));
-        let tasks = TaskManager::open(
-            node_identity(),
-            vec![BUILTIN_CAPABILITY.to_string()],
-            task_config(&root, 1, 1024),
-            &task_runtime,
-        )
-        .await
-        .unwrap();
+        let tasks = TaskManager::open(node_identity(), task_config(&root, 1, 1024), &task_runtime)
+            .await
+            .unwrap();
         tasks.close_and_wait().await.unwrap();
     }
     let pool = open_sqlite(&root.database_path()).await;

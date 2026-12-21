@@ -90,6 +90,7 @@ impl ModelManager {
             self.slots.write().await.insert(
                 slot.capability.clone(),
                 CapabilitySlot {
+                    unhealthy: false,
                     active: Some(active),
                     previous,
                 },
@@ -145,6 +146,7 @@ impl ModelManager {
             slots.insert(
                 capability,
                 CapabilitySlot {
+                    unhealthy: false,
                     active: Some(Arc::new(ModelGeneration {
                         generation,
                         loaded: previous.loaded.clone(),
@@ -337,6 +339,7 @@ impl ModelManager {
             slots.insert(
                 capability,
                 CapabilitySlot {
+                    unhealthy: false,
                     active: Some(Arc::new(ModelGeneration { generation, loaded })),
                     previous: None,
                 },

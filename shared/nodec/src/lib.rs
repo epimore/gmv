@@ -27,6 +27,8 @@ pub mod error_code;
 pub type BusinessMetrics = Arc<dyn Fn() -> HashMap<String, String> + Send + Sync>;
 pub type ResourceSnapshotFuture = Pin<Box<dyn Future<Output = NodeResourceSnapshot> + Send>>;
 pub type ResourceSnapshotProvider = Arc<dyn Fn() -> ResourceSnapshotFuture + Send + Sync>;
+pub type CapabilityFuture = Pin<Box<dyn Future<Output = Vec<String>> + Send>>;
+pub type CapabilityProvider = Arc<dyn Fn() -> CapabilityFuture + Send + Sync>;
 pub type CommandFuture = Pin<Box<dyn Future<Output = CommandResult> + Send>>;
 pub type CommandHandler = Arc<dyn Fn(GuardCommand) -> CommandFuture + Send + Sync>;
 
@@ -36,18 +38,33 @@ pub struct NodeReporterConfig {
     pub register: RegisterNodeRequest,
     pub health: NodeHealth,
     pub business_metrics: BusinessMetrics,
+    pub capabilities: Option<CapabilityProvider>,
     pub resource_snapshot: Option<ResourceSnapshotProvider>,
     pub command_handler: Option<CommandHandler>,
     pub reconnect_delay: Duration,
 }
 
 impl NodeReporterConfig {
+    async fn capability_snapshot(&self, budget: Duration) -> Vec<String> {
+        let Some(provider) = &self.capabilities else {
+            return Vec::new();
+        };
+        match base::tokio::time::timeout(budget, provider()).await {
+            Ok(capabilities) => capabilities,
+            Err(_) => {
+                base::log::warn!("node capability snapshot timed out");
+                Vec::new()
+            }
+        }
+    }
+
     pub fn new(channel: RpcChannelConfig, register: RegisterNodeRequest) -> Self {
         Self {
             channel,
             register,
             health: NodeHealth::Ready,
             business_metrics: Arc::new(HashMap::new),
+            capabilities: None,
             resource_snapshot: None,
             command_handler: None,
             reconnect_delay: Duration::from_secs(3),
@@ -216,6 +233,9 @@ async fn run_connection(
     if let Some(resource_snapshot) = config.resource_snapshot.as_ref() {
         register.startup_snapshot = Some(resource_snapshot().await);
     }
+    if config.capabilities.is_some() {
+        register.capabilities = config.capability_snapshot(Duration::from_secs(1)).await;
+    }
     register.host_metrics = collector.sample().ok().map(host_metrics);
     let response = client.register_node(register.clone()).await?.into_inner();
     let interval_ms = response.heartbeat_interval_ms.max(1_000);
@@ -233,11 +253,13 @@ async fn run_connection(
             _ = cancel.cancelled() => return Ok(ControlStreamEnd::LocalCancelled),
             _ = interval.tick() => {
                 *sequence = sequence.saturating_add(1);
+                let capabilities = config.capability_snapshot(Duration::from_millis(interval_ms / 2)).await;
                 let message = NodeToGuardMessage {
                     identity: identity.clone(),
                     sequence: *sequence,
                     sent_at_epoch_ms: now_ms(),
                     payload: Some(node_to_guard_message::Payload::Heartbeat(NodeHeartbeat {
+                        capabilities,
                         health: config.health as i32,
                         metrics: (config.business_metrics)(),
                         host_metrics: collector.sample().ok().map(host_metrics),

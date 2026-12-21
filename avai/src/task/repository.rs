@@ -403,7 +403,7 @@ impl TaskRepository {
     }
 }
 
-fn existing_outcome(
+pub(super) fn existing_outcome(
     existing: TaskRecord,
     operation: &gmv_protocol::common::v1::OperationRef,
     request_hash: &str,

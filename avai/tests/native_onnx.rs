@@ -780,6 +780,10 @@ async fn vehicle_detection_real_image() {
     input.write_to(&mut png, image::ImageFormat::Png).unwrap();
     let input_bytes = png.into_inner();
     let (tasks, node, _runtime) = task_manager(&root, restarted, "avai-vehicle-regression").await;
+    assert_eq!(
+        tasks.capabilities().await,
+        ["image.metadata.inspect", "vehicle.detect"]
+    );
     std::fs::write(root.0.join("objects").join(object_id), &input_bytes).unwrap();
     create_owned_task(
         &tasks,
@@ -807,6 +811,54 @@ async fn vehicle_detection_real_image() {
     );
     tasks.close_and_wait().await.unwrap();
     drop(tasks);
+    provider.close_and_wait().await.unwrap();
+    repository.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires both signed vehicle and OCR bundles and ORT library"]
+async fn single_node_discovers_both_real_image_models_after_startup() {
+    let provider = OnnxCpuProvider::initialize_for_test(
+        &std::env::var("AVAI_TEST_ORT_LIBRARY").unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    let mut policy = policy();
+    let key = policy.trusted_signing_keys.remove("test-key").unwrap();
+    policy.trusted_signing_keys.insert("smoke-key".into(), key);
+    let root = TestRoot::new("dynamic-models");
+    let repository = ModelRepository::open(&root.0.join("models.db"), &root.0.join("models"))
+        .await
+        .unwrap();
+    let manager = ModelManager::open(
+        repository.clone(),
+        vec![Arc::new(provider.clone())],
+        ModelManagerConfig::default(),
+    )
+    .await
+    .unwrap();
+    let (tasks, _, _runtime) = task_manager(&root, manager.clone(), "avai-dynamic-models").await;
+    let mut expected = vec!["image.metadata.inspect"];
+    assert_eq!(tasks.capabilities().await, expected);
+    for (source, name) in [
+        ("AVAI_TEST_VEHICLE_MODEL", "vehicle.detect"),
+        ("AVAI_TEST_OCR_MODEL", "license_plate.ocr"),
+    ] {
+        let package =
+            verify_package(&PathBuf::from(std::env::var_os(source).unwrap()), &policy).unwrap();
+        let installed = repository.install(&package, 1).await.unwrap();
+        manager.preload(&installed.identity, 2).await.unwrap();
+        assert_eq!(tasks.capabilities().await, expected);
+        manager.activate(&installed.identity, 3).await.unwrap();
+        expected.push(name);
+        expected.sort_unstable();
+        assert_eq!(tasks.capabilities().await, expected);
+    }
+    manager.refresh_active_health().await;
+    assert_eq!(tasks.capabilities().await, expected);
+    tasks.close_and_wait().await.unwrap();
+    drop(tasks);
+    drop(manager);
     provider.close_and_wait().await.unwrap();
     repository.close().await;
 }
@@ -842,6 +894,10 @@ async fn license_plate_ocr_real_image() {
         .unwrap();
     let image_bytes = encoded.into_inner();
     let (tasks, node, _runtime) = task_manager(&root, manager, "avai-ocr-regression").await;
+    assert_eq!(
+        tasks.capabilities().await,
+        ["image.metadata.inspect", "license_plate.ocr"]
+    );
     std::fs::write(root.0.join("objects").join("plate"), &image_bytes).unwrap();
     create_owned_task(
         &tasks,
@@ -957,11 +1013,6 @@ async fn task_manager(
     .unwrap();
     let tasks = TaskManager::open_with_model_manager(
         node.clone(),
-        vec![
-            "tensor.test".to_string(),
-            "vehicle.detect".to_string(),
-            "license_plate.ocr".to_string(),
-        ],
         TaskManagerConfig {
             database_path: root.0.join("models.db"),
             queue_size: 2,

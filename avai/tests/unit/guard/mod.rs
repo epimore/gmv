@@ -8,27 +8,20 @@ fn avai_registers_filters_capabilities_and_handles_idempotent_tasks() {
         "127.0.0.1",
         "http://127.0.0.1:18080",
         19090,
-        vec!["ai.vehicle".to_string()],
     );
     let register = node.register_request(NodeResourceSnapshot {
         resources: vec![],
         full: true,
     });
     assert_eq!(register.identity.unwrap().kind, NodeKind::Avai as i32);
-    assert_eq!(register.capabilities, vec!["ai.vehicle".to_string()]);
     assert!(!register.takeover);
     node.takeover = true;
     assert!(
         node.register_request(NodeResourceSnapshot::default())
             .takeover
     );
-    let heartbeat = node.heartbeat_message(1, 1000, 0);
-    assert!(matches!(
-        heartbeat.payload,
-        Some(node_to_guard_message::Payload::Heartbeat(_))
-    ));
 
-    let mut control = AvaiControlAdapter::new(node.identity.clone(), node.capabilities.clone());
+    let mut control = AvaiControlAdapter::new(node.identity.clone(), vec!["ai.vehicle".into()]);
     let frame = FrameReference {
         frame_ref: "frame-1".to_string(),
         stream_id: "stream-1".to_string(),
@@ -84,9 +77,8 @@ fn avai_rejects_expired_frame_unknown_model_and_stale_instance() {
         "127.0.0.1",
         "http://127.0.0.1:18080",
         19090,
-        vec!["ai.vehicle".to_string()],
     );
-    let mut control = AvaiControlAdapter::new(node.identity.clone(), node.capabilities.clone());
+    let mut control = AvaiControlAdapter::new(node.identity.clone(), vec!["ai.vehicle".into()]);
     let expired = FrameReference {
         frame_ref: "frame-old".to_string(),
         stream_id: "stream-1".to_string(),

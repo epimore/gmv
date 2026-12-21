@@ -547,6 +547,7 @@ impl SessionGuardNode {
             sequence,
             sent_at_epoch_ms,
             payload: Some(node_to_guard_message::Payload::Heartbeat(NodeHeartbeat {
+                capabilities: Vec::new(),
                 health: NodeHealth::Ready as i32,
                 host_metrics: None,
                 metrics: HashMap::from([(

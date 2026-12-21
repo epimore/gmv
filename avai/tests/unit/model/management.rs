@@ -82,11 +82,6 @@ fn selector() -> ModelVariantSelector {
 async fn task_manager(root: &TestRoot, manager: ModelManager, name: &str) -> TaskManager {
     TaskManager::open_with_model_manager(
         node_identity(),
-        vec![
-            "image.metadata.inspect".into(),
-            "vehicle.detect".into(),
-            "vision.object.detect".into(),
-        ],
         TaskManagerConfig {
             database_path: root.path().join(format!("tasks-{name}.db")),
             queue_size: 4,

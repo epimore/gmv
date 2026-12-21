@@ -47,8 +47,6 @@ pub(super) struct ServerConf {
     pub(super) grpc_bind_ip: IpAddr,
     #[serde(default)]
     pub(super) grpc_tls: Option<base::web::ServerTlsFiles>,
-    #[serde(default = "default_capabilities")]
-    pub(super) capabilities: Vec<String>,
     #[serde(default = "default_task_database_path")]
     pub(super) task_database_path: String,
     #[serde(default = "default_object_root")]
@@ -289,10 +287,6 @@ fn default_grpc_bind_ip() -> IpAddr {
 
 fn default_grpc_port() -> u16 {
     19080
-}
-
-fn default_capabilities() -> Vec<String> {
-    vec!["image.metadata.inspect".to_string()]
 }
 
 fn default_task_database_path() -> String {

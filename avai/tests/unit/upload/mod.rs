@@ -33,9 +33,9 @@ async fn upload_is_idempotent_persistent_and_finalizes_to_local_source() {
         public_url: "http://127.0.0.1:19081".to_string(),
         max_image_bytes: 1024,
     };
-    let manager = UploadManager::open(
+    let manager = UploadManager::open_with_provider(
         identity(),
-        vec!["image.metadata.inspect".to_string()],
+        Arc::new(ProviderRegistry::new(None, 1024)),
         config.clone(),
     )
     .await
@@ -107,9 +107,9 @@ async fn upload_is_idempotent_persistent_and_finalizes_to_local_source() {
     );
     manager.close().await;
 
-    let reopened = UploadManager::open(
+    let reopened = UploadManager::open_with_provider(
         identity(),
-        vec!["image.metadata.inspect".to_string()],
+        Arc::new(ProviderRegistry::new(None, 1024)),
         config,
     )
     .await
@@ -136,9 +136,9 @@ async fn upload_is_idempotent_persistent_and_finalizes_to_local_source() {
 #[tokio::test]
 async fn browser_upload_allows_only_configured_origins_and_still_requires_proof() {
     let root = std::env::temp_dir().join(format!("avai-cors-{}", Uuid::new_v4()));
-    let manager = UploadManager::open(
+    let manager = UploadManager::open_with_provider(
         identity(),
-        vec!["tensor.test".into()],
+        Arc::new(ProviderRegistry::new(None, 1024)),
         UploadManagerConfig {
             database_path: root.join("avai.db"),
             object_root: root.join("objects"),
@@ -221,9 +221,9 @@ async fn invalid_public_url_is_rejected_before_startup() {
         std::process::id(),
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
     ));
-    let error = UploadManager::open(
+    let error = UploadManager::open_with_provider(
         identity(),
-        vec!["image.metadata.inspect".to_string()],
+        Arc::new(ProviderRegistry::new(None, 1024)),
         UploadManagerConfig {
             database_path: root.join("avai.db"),
             object_root: root.join("objects"),

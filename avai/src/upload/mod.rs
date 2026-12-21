@@ -1,4 +1,5 @@
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use crate::task::{ProviderRegistry, TaskManager};
+use std::{path::PathBuf, sync::Arc};
 
 use axum::{
     Router,
@@ -72,7 +73,7 @@ impl UploadError {
 #[derive(Clone)]
 pub struct UploadManager {
     identity: NodeIdentity,
-    capabilities: Arc<HashSet<String>>,
+    provider: Arc<ProviderRegistry>,
     pool: SqlitePool,
     object_root: Arc<PathBuf>,
     public_url: Arc<String>,
@@ -98,7 +99,15 @@ struct UploadRecord {
 impl UploadManager {
     pub async fn open(
         identity: NodeIdentity,
-        capabilities: Vec<String>,
+        tasks: &TaskManager,
+        config: UploadManagerConfig,
+    ) -> Result<Self, UploadError> {
+        Self::open_with_provider(identity, tasks.provider.clone(), config).await
+    }
+
+    async fn open_with_provider(
+        identity: NodeIdentity,
+        provider: Arc<ProviderRegistry>,
         config: UploadManagerConfig,
     ) -> Result<Self, UploadError> {
         if config.max_image_bytes == 0 {
@@ -153,7 +162,7 @@ impl UploadManager {
         .map_err(|error| UploadError::internal("initialize_schema", error))?;
         let manager = Self {
             identity,
-            capabilities: Arc::new(capabilities.into_iter().collect()),
+            provider,
             pool,
             object_root: Arc::new(object_root),
             public_url: Arc::new(public_url),
@@ -190,9 +199,7 @@ impl UploadManager {
             .operation
             .as_ref()
             .ok_or_else(|| UploadError::new("invalid_request", "upload operation is required"))?;
-        if operation.idempotency_key.trim().is_empty()
-            || !self.capabilities.contains(request.capability.trim())
-        {
+        if operation.idempotency_key.trim().is_empty() {
             return Err(UploadError::new(
                 "invalid_request",
                 "upload idempotency key and available capability are required",
@@ -224,6 +231,17 @@ impl UploadManager {
             return Err(UploadError::new(
                 "upload_conflict",
                 "idempotency key is already used by another upload request",
+            ));
+        }
+        if !self
+            .provider
+            .capabilities()
+            .await
+            .contains(&request.capability)
+        {
+            return Err(UploadError::new(
+                "capability_not_found",
+                "requested capability is not currently available",
             ));
         }
         let record = UploadRecord {

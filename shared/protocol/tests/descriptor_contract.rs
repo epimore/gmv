@@ -1803,8 +1803,27 @@ fn node_heartbeat_contains_structured_host_metrics() {
             .number
     };
     assert_eq!(field_number("NodeHeartbeat", "host_metrics"), Some(3));
+    assert_eq!(field_number("NodeHeartbeat", "capabilities"), Some(4));
     assert_eq!(field_number("HostMetrics", "cpu_usage_percent"), Some(1));
     assert_eq!(field_number("HostMetrics", "process_threads"), Some(14));
+}
+
+#[test]
+fn heartbeat_roundtrips_full_and_empty_capability_sets() {
+    use gmv_protocol::guard::v1::NodeHeartbeat;
+    for capabilities in [
+        vec![],
+        vec!["vehicle.detect".to_owned(), "license_plate.ocr".to_owned()],
+    ] {
+        let current = NodeHeartbeat {
+            capabilities,
+            ..Default::default()
+        };
+        assert_eq!(
+            NodeHeartbeat::decode(current.encode_to_vec().as_slice()).unwrap(),
+            current
+        );
+    }
 }
 
 #[test]

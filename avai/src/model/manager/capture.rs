@@ -74,6 +74,7 @@ impl ModelManager {
             .read()
             .await
             .get(capability)
+            .filter(|slot| !slot.unhealthy)
             .and_then(|slot| slot.active.clone())
             .ok_or_else(|| ModelError::new("model_not_active", "capability has no active model"))?;
         generation.loaded.in_flight.fetch_add(1, Ordering::AcqRel);

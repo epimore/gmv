@@ -21,6 +21,7 @@ use gmv_protocol::{
         DrainRequest, PrepareForUpgradeRequest,
     },
 };
+use std::collections::HashSet;
 use std::{io::Write, time::Duration};
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
@@ -70,7 +71,6 @@ async fn test_manager() -> (TaskManager, PathBuf) {
     .unwrap();
     let manager = TaskManager::open(
         test_identity(),
-        vec![BUILTIN_CAPABILITY.to_string()],
         TaskManagerConfig {
             database_path: root.join("avai.db"),
             worker_count: 1,
@@ -153,12 +153,12 @@ async fn wait_terminal(manager: &TaskManager, task_id: &str) -> QueryTaskRespons
     panic!("task did not reach a terminal state: {task_id}");
 }
 
-#[test]
-fn configured_capability_requires_an_installed_provider_manifest() {
-    let error = ProviderRegistry::new(&["asset.damage.detect".to_string()], None, 1024)
-        .err()
-        .unwrap();
-    assert_eq!(error.code, "invalid_task_config");
+#[tokio::test]
+async fn no_model_manager_only_advertises_builtin() {
+    assert_eq!(
+        ProviderRegistry::new(None, 1024).capabilities().await,
+        [BUILTIN_CAPABILITY]
+    );
 }
 
 async fn serve_image_once(bytes: Vec<u8>) -> (String, base::tokio::task::JoinHandle<()>) {
@@ -470,7 +470,6 @@ async fn recovery_feeder_does_not_block_startup_when_the_queue_is_full() {
         Duration::from_millis(500),
         TaskManager::open(
             test_identity(),
-            vec![BUILTIN_CAPABILITY.to_string()],
             TaskManagerConfig {
                 database_path,
                 worker_count: 1,
@@ -575,7 +574,6 @@ async fn full_queue_fails_the_new_task_without_unbounded_waiting() {
     });
     let manager = TaskManager::open(
         test_identity(),
-        vec![BUILTIN_CAPABILITY.to_string()],
         TaskManagerConfig {
             database_path: root.join("avai.db"),
             worker_count: 1,
@@ -678,7 +676,6 @@ async fn local_object_url_and_session_owned_sources_share_the_same_pipeline() {
     .unwrap();
     let manager = TaskManager::open(
         test_identity(),
-        vec![BUILTIN_CAPABILITY.to_string()],
         TaskManagerConfig {
             database_path: root.join("avai.db"),
             worker_count: 2,

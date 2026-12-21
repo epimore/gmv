@@ -49,10 +49,6 @@ server:
   # 返回给上传方的 HTTP(S) 基址，须能到达 upload_listen_addr 或其代理；禁止携带账号、query、fragment。跨机需改为上传方可达地址。
   upload_public_url: http://127.0.0.1:19083
   upload_allowed_origins: ["http://localhost:5174", "http://127.0.0.1:5174"]
-  # 向 Guard 声明并接受任务的 capability 列表；image.metadata.inspect 是内置图片元信息能力，不执行 ONNX 推理。托管模型 capability 还需安装并激活对应模型。
-  capabilities:
-    - image.metadata.inspect
-    - tensor.test
   # AVAI 自有任务/上传 SQLite 数据库文件；运行用户可写，不与 Guard/GMVC 数据库混用。
   task_database_path: ./data/avai.db
   # 上传图片及任务输入对象根目录，运行用户可写；不得与 feedback.spool_root 相互包含。

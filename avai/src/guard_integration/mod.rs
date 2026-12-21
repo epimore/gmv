@@ -16,8 +16,8 @@ use gmv_protocol::common::v1::{
     ResourceRef,
 };
 use gmv_protocol::guard::v1::{
-    EventPriority, NodeEvent, NodeHealth, NodeHeartbeat, NodeResourceSnapshot, NodeToGuardMessage,
-    RegisterNodeRequest, ResourceReport, ResourceState, node_to_guard_message,
+    EventPriority, NodeEvent, NodeResourceSnapshot, NodeToGuardMessage, RegisterNodeRequest,
+    ResourceReport, ResourceState, node_to_guard_message,
 };
 
 use crate::{task::TaskManager, upload::UploadManager};
@@ -29,7 +29,6 @@ pub struct AvaiGuardNode {
     pub software_version: String,
     pub started_at_epoch_ms: i64,
     pub endpoints: Vec<Endpoint>,
-    pub capabilities: Vec<String>,
     pub installation_id: String,
     pub host_id: String,
     pub takeover: bool,
@@ -42,7 +41,6 @@ impl AvaiGuardNode {
         host: impl Into<String>,
         guard_endpoint: impl Into<String>,
         grpc_port: u32,
-        capabilities: Vec<String>,
     ) -> Self {
         let host = host.into();
         Self {
@@ -62,7 +60,6 @@ impl AvaiGuardNode {
                 mode: EndpointMode::Single as i32,
                 labels: HashMap::new(),
             }],
-            capabilities,
             installation_id: String::new(),
             host_id: String::new(),
             takeover: false,
@@ -75,7 +72,7 @@ impl AvaiGuardNode {
             software_version: self.software_version.clone(),
             started_at_epoch_ms: self.started_at_epoch_ms,
             endpoints: self.endpoints.clone(),
-            capabilities: self.capabilities.clone(),
+            capabilities: Vec::new(),
             startup_snapshot: Some(snapshot),
             host_metrics: None,
             zone: String::new(),
@@ -100,24 +97,6 @@ impl AvaiGuardNode {
             ("installation_id".to_string(), self.installation_id.clone()),
             ("host_id".to_string(), self.host_id.clone()),
         ])
-    }
-
-    pub fn heartbeat_message(
-        &self,
-        sequence: u64,
-        sent_at_epoch_ms: i64,
-        running_tasks: usize,
-    ) -> NodeToGuardMessage {
-        NodeToGuardMessage {
-            identity: Some(self.identity.clone()),
-            sequence,
-            sent_at_epoch_ms,
-            payload: Some(node_to_guard_message::Payload::Heartbeat(NodeHeartbeat {
-                health: NodeHealth::Ready as i32,
-                host_metrics: None,
-                metrics: HashMap::from([("running_tasks".to_string(), running_tasks.to_string())]),
-            })),
-        }
     }
 }
 
@@ -162,7 +141,6 @@ impl FrameReference {
 #[derive(Clone)]
 pub struct AvaiControlRpc {
     inner: Arc<AvaiControlBackend>,
-    capabilities: Vec<String>,
 }
 
 enum AvaiControlBackend {
@@ -175,24 +153,17 @@ enum AvaiControlBackend {
 
 impl AvaiControlRpc {
     pub fn new(adapter: AvaiControlAdapter) -> Self {
-        let capabilities = adapter.capabilities.clone();
         Self {
             inner: Arc::new(AvaiControlBackend::Legacy(Mutex::new(adapter))),
-            capabilities,
         }
     }
 
-    pub fn new_managed(
-        manager: TaskManager,
-        uploads: UploadManager,
-        capabilities: Vec<String>,
-    ) -> Self {
+    pub fn new_managed(manager: TaskManager, uploads: UploadManager) -> Self {
         Self {
             inner: Arc::new(AvaiControlBackend::Managed {
                 tasks: manager,
                 uploads,
             }),
-            capabilities,
         }
     }
 
@@ -309,8 +280,8 @@ impl AvaiControl for AvaiControlRpc {
                 .lock()
                 .map_err(|_| tonic::Status::internal("avai control lock poisoned"))?
                 .query_capabilities(request),
-            AvaiControlBackend::Managed { .. } => QueryCapabilitiesResponse {
-                capabilities: self.capabilities.clone(),
+            AvaiControlBackend::Managed { tasks, .. } => QueryCapabilitiesResponse {
+                capabilities: tasks.capabilities().await,
                 page: Some(PageResponse {
                     next_page_token: String::new(),
                 }),

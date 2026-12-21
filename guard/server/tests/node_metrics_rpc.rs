@@ -114,6 +114,89 @@ fn node_reporter_registers_and_updates_host_metrics_over_grpc() {
 }
 
 #[test]
+fn avai_reporter_refreshes_capabilities_over_grpc() {
+    base::tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let incoming = base_rpc::tcp_incoming_from_std(listener).unwrap();
+            let store = InMemoryGuardStore::default();
+            let service = GuardNodeRpc::new(
+                RegistryService::new(store.clone()),
+                store.clone(),
+                1000,
+                5000,
+                None,
+            );
+            let shutdown = CancellationToken::new();
+            let stop = shutdown.clone();
+            let server = base::tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(GuardNodeControlServer::new(service))
+                    .serve_with_incoming_shutdown(incoming, async move { stop.cancelled().await })
+                    .await
+                    .unwrap();
+            });
+            let mut config = NodeReporterConfig::new(
+                RpcChannelConfig::new(format!("http://{address}")),
+                RegisterNodeRequest {
+                    identity: Some(NodeIdentity {
+                        node_id: "avai-hot".into(),
+                        instance_id: "instance-hot".into(),
+                        kind: NodeKind::Avai as i32,
+                    }),
+                    ..Default::default()
+                },
+            );
+            let (changes, current) =
+                base::tokio::sync::watch::channel(vec!["vehicle.detect".to_owned()]);
+            config.capabilities = Some(Arc::new(move || {
+                let snapshot = current.borrow().clone();
+                Box::pin(async move { snapshot })
+            }));
+            let cancel = CancellationToken::new();
+            let reporter = NodeReporter::spawn(config.clone(), cancel.clone());
+            let wait = |generation, expected: Vec<String>| {
+                let store = store.clone();
+                async move {
+                    base::tokio::time::timeout(Duration::from_secs(5), async {
+                        loop {
+                            if let Some(node) = store.get_node("avai-hot")
+                                && node.generation == generation
+                                && node.sequence > 0
+                                && node.capabilities == expected
+                            {
+                                break;
+                            }
+                            base::tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                }
+            };
+            wait(1, vec!["vehicle.detect".into()]).await;
+            changes
+                .send(vec!["vehicle.detect".into(), "license_plate.ocr".into()])
+                .unwrap();
+            wait(1, vec!["vehicle.detect".into(), "license_plate.ocr".into()]).await;
+            changes.send(vec![]).unwrap();
+            wait(1, vec![]).await;
+            cancel.cancel();
+            reporter.await.unwrap();
+            changes.send(vec!["license_plate.ocr".into()]).unwrap();
+            let cancel = CancellationToken::new();
+            let reporter = NodeReporter::spawn(config, cancel.clone());
+            wait(2, vec!["license_plate.ocr".into()]).await;
+            cancel.cancel();
+            reporter.await.unwrap();
+            shutdown.cancel();
+            server.await.unwrap();
+        });
+}
+
+#[test]
 fn register_consumes_startup_snapshot() {
     base::tokio::runtime::Runtime::new()
         .unwrap()

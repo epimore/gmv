@@ -74,6 +74,8 @@ message NodeHeartbeat {
   NodeHealth health = 1;
   map<string, string> metrics = 2;
   HostMetrics host_metrics = 3;
+  // AVAI reports its complete runnable set. Empty withdraws all capabilities.
+  repeated string capabilities = 4;
 }
 
 message HostMetrics {

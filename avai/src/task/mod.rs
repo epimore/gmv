@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -100,7 +100,7 @@ impl TaskError {
 #[derive(Clone)]
 pub struct TaskManager {
     identity: NodeIdentity,
-    capabilities: Arc<HashSet<String>>,
+    pub(crate) provider: Arc<ProviderRegistry>,
     repository: TaskRepository,
     feedback: Option<Arc<FeedbackManager>>,
     queue: mpsc::Sender<String>,
@@ -158,7 +158,6 @@ struct TaskRecord {
 fn validate_request(
     request: &CreateTaskRequest,
     identity: &NodeIdentity,
-    capabilities: &HashSet<String>,
     now_epoch_ms: i64,
 ) -> Result<(), TaskError> {
     if request.task_id.trim().is_empty() {
@@ -171,7 +170,7 @@ fn validate_request(
         .ok_or_else(|| TaskError::new("invalid_task", "operation.idempotency_key is required"))?;
     let _ = operation;
     let capability = request_capability(request);
-    if capability.is_empty() || !capabilities.contains(capability) {
+    if capability.is_empty() {
         return Err(TaskError::new(
             "capability_not_found",
             "requested capability is not advertised by this Avai node",
@@ -284,9 +283,10 @@ mod repository;
 
 use binding::{ExecutionBinding, ExecutionKind};
 use execution::{WorkerContext, worker_loop};
+use provider::ProviderManifest;
+pub(crate) use provider::ProviderRegistry;
 #[cfg(test)]
 use provider::{BuiltinImageMetadataProvider, ImageInferenceProvider};
-use provider::{ProviderManifest, ProviderRegistry};
 
 #[cfg(test)]
 #[path = "../../tests/unit/task/mod.rs"]

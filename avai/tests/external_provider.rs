@@ -1396,7 +1396,6 @@ async fn task_manager_owned_image_uses_external_provider_and_local_actual_model(
     let runtime = task_runtime("owned-image");
     let tasks = TaskManager::open_with_model_manager(
         node_identity(),
-        vec![CAPABILITY.to_string()],
         TaskManagerConfig {
             database_path: root.path().join("avai.db"),
             queue_size: 4,

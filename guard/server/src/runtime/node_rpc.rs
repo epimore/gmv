@@ -434,13 +434,9 @@ impl GuardNodeControl for GuardNodeRpc {
                     ),
                 }
                 let result = match message.payload {
-                    Some(node_to_guard_message::Payload::Heartbeat(heartbeat)) => apply_heartbeat(
-                        &registry,
-                        message.identity,
-                        sequence,
-                        message.sent_at_epoch_ms,
-                        heartbeat,
-                    ),
+                    Some(node_to_guard_message::Payload::Heartbeat(heartbeat)) => {
+                        apply_heartbeat(&registry, message_owner, sequence, heartbeat)
+                    }
                     Some(node_to_guard_message::Payload::Snapshot(snapshot)) => apply_snapshot(
                         &routes,
                         message_owner.identity,
@@ -550,14 +546,14 @@ fn endpoint_records(endpoints: Vec<ProtoEndpoint>) -> Vec<EndpointRecord> {
 
 fn apply_heartbeat(
     registry: &RegistryService,
-    identity_value: Option<ProtoIdentity>,
+    owner: ControlStreamOwner,
     sequence: u64,
-    _sent_at_epoch_ms: i64,
     heartbeat: NodeHeartbeat,
 ) -> Result<(), GuardError> {
     registry.heartbeat(HeartbeatReport {
-        identity: identity(identity_value)
-            .map_err(|error| GuardError::InvalidIdentity(error.message().to_string()))?,
+        identity: owner.identity,
+        generation: owner.generation,
+        capabilities: heartbeat.capabilities,
         health: health(heartbeat.health),
         sequence,
         now_ms: now_ms(),

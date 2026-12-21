@@ -560,7 +560,6 @@ async fn successful_inference_prepares_feedback_without_consumer() {
     };
     let manager = TaskManager::open_with_feedback(
         identity.clone(),
-        vec!["image.metadata.inspect".into()],
         TaskManagerConfig {
             database_path: root.join("task.db"),
             worker_count: 1,
@@ -1087,7 +1086,6 @@ async fn management_uds_mounts_feedback_with_existing_services() {
             instance_id: "instance".into(),
             kind: 4,
         },
-        vec!["image.metadata.inspect".into()],
         TaskManagerConfig {
             database_path: fixture.root.join("management-task.db"),
             queue_size: 4,
@@ -1395,7 +1393,6 @@ async fn byte_bound_and_source_failure_leave_task_truth_authoritative() {
     };
     let manager = TaskManager::open_with_feedback(
         identity.clone(),
-        vec!["image.metadata.inspect".into()],
         TaskManagerConfig {
             database_path: root.join("tasks.db"),
             queue_size: 4,

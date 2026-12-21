@@ -988,6 +988,11 @@ async fn unhealthy_active_model_rolls_back_to_healthy_previous() {
     let held_b = manager.capture(CAPABILITY).await.unwrap();
     assert_eq!(held_b.identity(), &model_b);
     fake.set_model_unhealthy("model-b", true);
+    manager.refresh_active_health().await;
+    assert_eq!(
+        manager.active_capabilities().await,
+        [(CAPABILITY.to_owned(), false)]
+    );
 
     let result = manager
         .reconcile_active_health(CAPABILITY, 44)
@@ -1014,6 +1019,10 @@ async fn unhealthy_active_model_rolls_back_to_healthy_previous() {
     );
     assert!(!manager.active_identities().await.contains(&model_b));
     assert_eq!(telemetry.snapshot()["ready_models"], "1");
+    assert_eq!(
+        manager.active_capabilities().await,
+        [(CAPABILITY.to_owned(), true)]
+    );
     let failed_observation = manager.observation(&model_b).await;
     assert!(failed_observation.loaded);
     assert_eq!(failed_observation.in_flight_tasks, 1);
