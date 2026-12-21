@@ -245,7 +245,24 @@ async fn snapshot_does_not_reclaim_a_previous_instances_guard_route() {
     let mut request = test_request("task-owned");
     request.route_id = "route-owned".into();
     manager.create_task(request, now_epoch_ms()).await;
-    wait_terminal(&manager, "task-owned").await;
+    let terminal = wait_terminal(&manager, "task-owned").await;
+    for _ in 0..2 {
+        let late = manager
+            .cancel_task(CancelTaskRequest {
+                task_id: "task-owned".into(),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(late.state, terminal.state);
+    }
+    let missing = manager
+        .cancel_task(CancelTaskRequest {
+            task_id: "unknown".into(),
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(missing.state(), AiTaskState::Unspecified);
+    assert_eq!(missing.error.unwrap().code, "task_not_found");
     let snapshot = manager.resource_snapshot().await;
     assert!(snapshot.full);
     assert_eq!(snapshot.resources.len(), 1);

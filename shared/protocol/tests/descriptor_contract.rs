@@ -639,6 +639,7 @@ fn gmv_center_agent_feedback_contract_is_additive_and_metadata_only() {
                 ("presence", 16),
                 ("model_actual_observation", 17),
                 ("feedback_intake", 18),
+                ("capability_request", 19),
             ][..],
         ),
         (
@@ -650,6 +651,7 @@ fn gmv_center_agent_feedback_contract_is_additive_and_metadata_only() {
                 ("upgrade_decision", 13),
                 ("model_actual_policy", 14),
                 ("feedback_intake_ack", 15),
+                ("capability_decision", 16),
             ][..],
         ),
     ] {
@@ -2237,5 +2239,26 @@ fn avai_local_model_management_is_typed_bounded_and_not_public_avai_control() {
         "UnloadModel",
     ] {
         assert!(!public_methods.contains(&forbidden_method));
+    }
+}
+
+#[test]
+fn capability_preview_and_task_evidence_use_distinct_wire_fields() {
+    let descriptor = descriptor();
+    let center = descriptor_file(&descriptor, "gmv.center_agent.v1");
+    let avai = descriptor_file(&descriptor, "gmv.avai.v1");
+    for (file, message, field, tag) in [
+        (center, "CapabilityRequest", "confirm_digest", 7),
+        (center, "CapabilityDecision", "offer", 5),
+        (center, "CapabilityOffer", "component_id", 15),
+        (avai, "QueryCapabilitiesResponse", "image_inputs", 3),
+        (avai, "QueryTaskResponse", "bound_model", 6),
+        (avai, "QueryTaskResponse", "elapsed_ms", 7),
+        (avai, "QueryTaskResponse", "route_id", 8),
+    ] {
+        assert_eq!(
+            descriptor_field_number(descriptor_message(file, message), field),
+            Some(tag)
+        );
     }
 }

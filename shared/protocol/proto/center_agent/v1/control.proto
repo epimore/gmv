@@ -23,6 +23,7 @@ message GmvCenterAgentToCenterMessage {
     GmvCenterAgentPresence presence = 16;
     ModelActualObservation model_actual_observation = 17;
     FeedbackIntake feedback_intake = 18;
+    CapabilityRequest capability_request = 19;
   }
 }
 
@@ -41,7 +42,47 @@ message CenterToGmvCenterAgentMessage {
     UpgradeDecision upgrade_decision = 13;
     ModelActualObservationPolicy model_actual_policy = 14;
     FeedbackIntakeAck feedback_intake_ack = 15;
+    CapabilityDecision capability_decision = 16;
   }
+}
+
+// Preview is read-only. Confirmation binds the exact target, selection and expiry.
+message CapabilityRequest {
+  string request_id = 1;
+  string installation_id = 2;
+  string host_id = 3;
+  string component_id = 4;
+  repeated string outputs = 5;
+  int64 expires_at_epoch_ms = 6;
+  string confirm_digest = 7;
+}
+
+message CapabilityDecision {
+  string request_id = 1;
+  string confirm_digest = 2;
+  string error_code = 3;
+  string assignment_id = 4;
+  CapabilityOffer offer = 5;
+  int64 expires_at_epoch_ms = 6;
+}
+
+message CapabilityOffer {
+  string digest = 1;
+  string model_id = 2;
+  string version = 3;
+  string revision = 4;
+  string runtime = 5;
+  string architecture = 6;
+  string accelerator = 7;
+  uint64 content_size = 8;
+  uint64 memory_mb = 9;
+  uint64 vram_mb = 10;
+  repeated string media_types = 11;
+  uint64 max_bytes = 12;
+  uint32 max_width = 13;
+  uint32 max_height = 14;
+  string component_id = 15;
+  string capability = 16;
 }
 
 message FeedbackIntake {

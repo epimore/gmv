@@ -366,3 +366,18 @@ test('节点与租约独立加载，Agent 状态按实例显示', async ({ page 
   await expect(page.getByRole('tabpanel', { name: '节点矩阵' }).getByText('节点状态暂不可用')).toBeVisible();
   await expect(page.getByRole('row', { name: /agent-1/ })).toHaveCount(0);
 });
+
+test('任务拥堵按 AVAI 心跳展示执行和排队，并单列租约',async ({page})=>{
+  await mockSystemHealth(page);
+  await page.route('**/api/v2/nodes',route=>route.fulfill({json:[
+    {...node('avai-a','READY','CONNECTED','ENABLED','avai'),business_metrics:{running_tasks:'0',queued_tasks:'2'}},
+    node('avai-b','READY','CONNECTED','ENABLED','avai')
+  ]}));
+  await page.route('**/api/v2/leases',route=>route.fulfill({json:[lease('avai-a',1,'confirmed')]}));
+  await page.goto('/system/health');
+  await page.getByRole('tab',{name:'任务拥堵'}).click();
+  const panel=page.getByRole('tabpanel',{name:'任务拥堵'});
+  await expect(panel.getByRole('img',{name:'avai-a：执行中 0，排队中 2，合计 2'})).toBeVisible();
+  await expect(panel.getByText('租约 1')).toBeVisible();
+  await expect(panel.getByText('执行 未知')).toBeVisible();
+});

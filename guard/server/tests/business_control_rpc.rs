@@ -995,6 +995,16 @@ fn guard_business_control_uses_registered_rpc_endpoints_for_live_ptz_and_stop() 
                 .await
                 .unwrap();
             assert_eq!(uploaded_task.source_type, "upload");
+            for _ in 0..2 {
+                let failed=control.query_ai(&uploaded_task.task_id).await.unwrap();
+                assert_eq!(failed.summary.state,gmv_guard_server::api::v2::model::AiTaskSummaryState::Failed);
+                assert_eq!(failed.error_code,"model_input_contract_mismatch");
+                assert_eq!(store.get_lease(&uploaded_task.lease_id).unwrap().state,gmv_guard_server::core::LeaseState::Released);
+                assert_eq!(store.get_route(&uploaded_task.route_id).unwrap().state,gmv_guard_server::core::RouteState::Closed);
+                assert_eq!(store.get_lease(&ai_task.lease_id).unwrap().state,gmv_guard_server::core::LeaseState::Confirmed);
+            }
+            let terminal=control.cancel_ai("late-cancel",&uploaded_task.task_id).await.unwrap();
+            assert_eq!(terminal.state,gmv_guard_server::api::v2::model::AiTaskSummaryState::Failed);
             let url_task = control
                 .start_ai_source(
                     "op-ai-url-rpc",
@@ -2099,11 +2109,22 @@ impl AvaiControl for FakeAvai {
         &self,
         request: tonic::Request<QueryTaskRequest>,
     ) -> Result<tonic::Response<QueryTaskResponse>, tonic::Status> {
+        if request.get_ref().task_id == "ai-op-ai-upload-rpc" {
+            return Ok(tonic::Response::new(QueryTaskResponse {
+                task_id: request.into_inner().task_id,
+                state: AiTaskState::Failed as i32,
+                error: Some(gmv_protocol::common::v1::ErrorDetail {
+                    code: "model_input_contract_mismatch".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }));
+        }
         Ok(tonic::Response::new(QueryTaskResponse {
             task_id: request.into_inner().task_id,
             state: AiTaskState::Running as i32,
             error: None,
-            typed_result: None,
+            ..Default::default()
         }))
     }
 
@@ -2112,6 +2133,7 @@ impl AvaiControl for FakeAvai {
         _request: tonic::Request<QueryCapabilitiesRequest>,
     ) -> Result<tonic::Response<QueryCapabilitiesResponse>, tonic::Status> {
         Ok(tonic::Response::new(QueryCapabilitiesResponse {
+            image_inputs: vec![],
             capabilities: vec!["ai.vehicle".to_string()],
             page: Some(PageResponse {
                 next_page_token: String::new(),

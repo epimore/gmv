@@ -140,6 +140,8 @@ pub fn router(state: HttpState) -> Router {
         )
         .route("/nodes", get(nodes))
         .route("/avai/installations", get(avai_installations))
+        .route("/avai/image-inputs/{node_id}", get(avai_image_inputs))
+        .route("/avai/vehicle-plans", post(avai_vehicle_plan))
         .route("/leases", get(leases))
         .route("/events", get(events))
         .route("/users", get(list_users).post(create_user))
@@ -752,7 +754,8 @@ fn integration_callback_payload_schema(
             "properties":{
                 "task_id":{"type":"string"}, "capability":{"type":"string"}, "route_id":{"type":"string"},
                 "state":{"type":"string"}, "result_available":{"type":"boolean"}, "error_code":{"type":["string","null"]},
-                "avai_node_id":{"type":"string"}, "avai_instance_id":{"type":"string"}
+                "avai_node_id":{"type":"string"}, "avai_instance_id":{"type":"string"},
+                "occurred_at_ms":{"type":["integer","null"],"description":"AVAI 记录的任务终态时间，单位毫秒。"}
             }
         }),
         IntegrationCallbackPayloadKind::AvaiTaskResult => base::serde_json::json!({
@@ -1456,6 +1459,7 @@ fn openapi_request_fields(method: &str, path: &str) -> &'static [(&'static str, 
             ("channel_id", false),
             ("upload_id", false),
             ("avai_node_id", false),
+            ("domain_config", false),
             ("snapshot", false),
             ("snapshot_count", false),
             ("snapshot_interval", false),
@@ -1465,6 +1469,8 @@ fn openapi_request_fields(method: &str, path: &str) -> &'static [(&'static str, 
             ("request_id", true),
             ("capability", true),
             ("content_type", true),
+            ("max_bytes", false),
+            ("avai_node_id", false),
         ],
         _ => &[],
     }
@@ -1504,6 +1510,25 @@ fn openapi_request_body(method: &str, path: &str) -> Option<base::serde_json::Va
 }
 
 fn openapi_field_schema(name: &str) -> base::serde_json::Value {
+    if name == "domain_config" {
+        return base::serde_json::json!({
+            "type":"object","description":"单图车位标定。最多 64 KiB，坐标相对原图归一化，按绘制顺序处理共边。",
+            "required":["schema","version","slots"],
+            "properties":{
+                "schema":{"const":"parking_roi_v1"},"version":{"const":1},
+                "slots":{"type":"array","minItems":1,"maxItems":1024,"items":{
+                    "type":"object","required":["slot_id","polygon"],
+                    "properties":{
+                        "slot_id":{"type":"string","minLength":1,"maxLength":64},
+                        "polygon":{"type":"array","minItems":3,"maxItems":64,"items":{
+                            "type":"array","minItems":2,"maxItems":2,
+                            "items":{"type":"number","minimum":0,"maximum":1}
+                        }}
+                    }
+                }}
+            }
+        });
+    }
     if name == "targets" {
         return base::serde_json::json!({
             "type": "array",
@@ -2229,6 +2254,7 @@ fn openapi_success_schema(method: &str, path: &str, summary: &str) -> base::serd
             "actual_model_version",
             "actual_model_revision",
             "actual_model_runtime",
+            "elapsed_ms",
             "result",
             "semantic_result",
             "error_code",
@@ -2403,6 +2429,9 @@ fn openapi_response_object_schema(
 
 fn openapi_response_field_schema(path: &str, field: &str) -> base::serde_json::Value {
     let description = openapi_response_field_description(field);
+    if path == "/ai/tasks/{task_id}" && field == "elapsed_ms" {
+        return base::serde_json::json!({"type":["integer","null"],"minimum":0,"description":"从 AVAI 受理到终态的毫秒数，未完成时为空。"});
+    }
     if path == "/ai/tasks/{task_id}" && matches!(field, "semantic_result" | "result") {
         return base::serde_json::json!({"description":if field=="result"{"原始输出。MQTT 查询固定返回 null。"}else{"分类或车辆检测结构化结果，无可用映射时为 null。"}});
     }
@@ -4690,6 +4719,110 @@ fn group_avai_installations(nodes: Vec<NodeRecord>) -> Vec<AvaiInstallationGroup
     groups.into_values().collect()
 }
 
+async fn avai_image_inputs(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<base::serde_json::Value>, HttpError> {
+    require_role(&state.auth, &headers, Role::Viewer)?;
+    let inputs = BusinessControl::new(state.api.store())
+        .image_inputs(&id)
+        .await?;
+    let contracts = inputs
+        .into_iter()
+        .filter_map(|v| {
+            let model = v.active_model?;
+            Some(base::serde_json::json!({
+                "capability": v.capability, "model_id": model.model_id,
+                "version": model.version, "revision": model.revision,
+                "media_types": v.media_types, "max_bytes": v.max_bytes,
+                "max_width": v.max_width, "max_height": v.max_height
+            }))
+        })
+        .collect();
+    Ok(Json(base::serde_json::Value::Array(contracts)))
+}
+
+#[derive(base::serde::Deserialize)]
+#[serde(crate = "base::serde", deny_unknown_fields)]
+struct VehiclePlanRequest {
+    node_id: String,
+    request_id: String,
+    outputs: Vec<String>,
+    expires_at_epoch_ms: i64,
+    #[serde(default)]
+    confirm_digest: String,
+}
+
+async fn avai_vehicle_plan(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<VehiclePlanRequest>,
+) -> Result<Json<base::serde_json::Value>, HttpError> {
+    use base::serde_json::json;
+    require_write(
+        &state.auth,
+        &headers,
+        if input.confirm_digest.is_empty() {
+            Role::Operator
+        } else {
+            Role::Admin
+        },
+    )?;
+    validate_request_id(&input.request_id)?;
+    let now = http_now_ms()?;
+    if input.expires_at_epoch_ms <= now
+        || input.expires_at_epoch_ms > now + 300_000
+        || input.outputs.len() > 4
+        || input.outputs.iter().any(|v| v.len() > 40)
+        || !(input.confirm_digest.is_empty()
+            || input.confirm_digest.len() == 64
+                && input.confirm_digest.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(HttpError::bad_request("invalid vehicle plan"));
+    }
+    let group = group_avai_installations(state.api.list_nodes())
+        .into_iter()
+        .find(|g| {
+            !g.installation_id.is_empty()
+                && !g.host_id.is_empty()
+                && g.avai_nodes.len() == 1
+                && g.avai_nodes[0].identity.node_id == input.node_id
+        })
+        .ok_or_else(|| HttpError::bad_request("unassigned or ambiguous AVAI host"))?;
+    let [agent] = group.gmv_center_agent_nodes.as_slice() else {
+        return Err(HttpError::bad_request("unique Agent required"));
+    };
+    let req = gmv_protocol::gmv_center_agent::v1::CapabilityRequest {
+        request_id: input.request_id,
+        installation_id: group.installation_id,
+        host_id: group.host_id,
+        component_id: String::new(),
+        outputs: input.outputs,
+        expires_at_epoch_ms: input.expires_at_epoch_ms,
+        confirm_digest: input.confirm_digest,
+    };
+    let decision = state
+        .node_control
+        .capability_request(&agent.identity.node_id, &agent.identity.instance_id, &req)
+        .await
+        .map_err(|_| HttpError::bad_request("agent request unavailable"))?;
+    let offer = decision.offer.map(|o| {
+        json!({
+            "digest": o.digest, "capability": o.capability, "model_id": o.model_id,
+            "version": o.version, "revision": o.revision, "runtime": o.runtime,
+            "architecture": o.architecture, "accelerator": o.accelerator,
+            "content_size": o.content_size, "memory_mb": o.memory_mb, "vram_mb": o.vram_mb,
+            "media_types": o.media_types, "max_bytes": o.max_bytes,
+            "max_width": o.max_width, "max_height": o.max_height, "component_id": o.component_id
+        })
+    });
+    Ok(Json(json!({
+        "request_id": decision.request_id, "expires_at_epoch_ms": decision.expires_at_epoch_ms,
+        "offer": offer, "assignment_id": decision.assignment_id, "error_code": decision.error_code
+    })))
+}
+
 async fn avai_installations(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -6850,6 +6983,8 @@ struct StartAiRequest {
 #[derive(Debug, base::serde::Deserialize)]
 #[serde(crate = "base::serde")]
 struct PrepareAiUploadRequest {
+    #[serde(default)]
+    avai_node_id: String,
     request_id: String,
     capability: String,
     content_type: String,
@@ -10470,11 +10605,12 @@ async fn prepare_ai_upload(
         Role::Operator,
     ))?;
     let result = BusinessControl::new(state.api.store())
-        .prepare_ai_upload(
+        .prepare_ai_upload_on(
             &request.request_id,
             request.capability.trim(),
             request.content_type.trim(),
             request.max_bytes,
+            &request.avai_node_id,
         )
         .await;
     match result {
@@ -10595,20 +10731,33 @@ async fn cancel_ai_task(
     debug!("/api/v2/ai/tasks/{{task_id}}/cancel, req: task_id={task_id}");
     let session = require_write(&state.auth, &headers, Role::Operator)?;
     let operation_id = format!("cancel-{task_id}");
-    state.api.start_operation(operation_request(
+    let (operation, created) = state.api.start_operation_once(operation_request(
         operation_id.clone(),
         "ai.cancel",
         &session,
         Role::Operator,
     ))?;
+    if !created && operation.status.is_terminal() {
+        return Ok(Json(
+            BusinessControl::new(state.api.store())
+                .query_ai(&task_id)
+                .await?
+                .summary,
+        ));
+    }
     let cancel_result = BusinessControl::new(state.api.store())
         .cancel_ai(&operation_id, &task_id)
         .await;
     match cancel_result {
         Ok(task) => {
-            state
-                .api
-                .succeed_operation(&operation_id, "ai task cancelled")?;
+            state.api.succeed_operation(
+                &operation_id,
+                if task.state == AiTaskSummaryState::Cancelled {
+                    "ai task cancelled"
+                } else {
+                    "ai task already terminal"
+                },
+            )?;
             Ok(Json(task))
         }
         Err(error) => {
@@ -10702,11 +10851,22 @@ pub(crate) fn ai_task_summaries(store: &InMemoryGuardStore) -> Vec<AiTaskSummary
         .filter(|route| route.resource_id.starts_with("ai-"))
         .map(|route| {
             let lease = leases.iter().find(|lease| lease.route_id == route.route_id);
+            let (observed, capability) = store.ai_observation(&route.route_id).unwrap_or_default();
+            let mut state = AiTaskSummaryState::from(observed);
+            if matches!(
+                state,
+                AiTaskSummaryState::Pending | AiTaskSummaryState::Running
+            ) && store.get_node(&route.node_id).is_none_or(|node| {
+                node.identity.instance_id != route.instance_id
+                    || node.connection != crate::core::ConnectionState::Connected
+            }) {
+                state = AiTaskSummaryState::Unknown;
+            }
             AiTaskSummary {
                 task_id: route.resource_id,
                 capability: lease
                     .map(|lease| lease.stream_type.clone())
-                    .unwrap_or_default(),
+                    .unwrap_or(capability),
                 model: String::new(),
                 source_type: String::new(),
                 stream_id: String::new(),
@@ -10716,24 +10876,7 @@ pub(crate) fn ai_task_summaries(store: &InMemoryGuardStore) -> Vec<AiTaskSummary
                     .map(|lease| lease.lease_id.clone())
                     .unwrap_or_default(),
                 route_id: route.route_id,
-                state: if lease
-                    .map(|lease| {
-                        lease.state == LeaseState::Failed || lease.state == LeaseState::Expired
-                    })
-                    .unwrap_or(false)
-                {
-                    AiTaskSummaryState::Failed
-                } else if route.state == RouteState::Closed
-                    || lease.is_some_and(|lease| lease.state == LeaseState::Released)
-                {
-                    AiTaskSummaryState::Cancelled
-                } else if matches!(route.state, RouteState::Orphaned | RouteState::Conflict) {
-                    AiTaskSummaryState::Failed
-                } else if route.state == RouteState::Allocated {
-                    AiTaskSummaryState::Pending
-                } else {
-                    AiTaskSummaryState::Running
-                },
+                state,
             }
         })
         .collect()

@@ -96,6 +96,69 @@ impl NodeControlHub {
         host_id: &str,
         timeout: Duration,
     ) -> Result<GmvCenterAgentStatusSnapshot, String> {
+        let result = self
+            .agent_request(
+                node_id,
+                expected_instance_id,
+                "gmv-center-agent.health.snapshot.v1",
+                GmvCenterAgentStatusQuery {
+                    installation_id: installation_id.to_owned(),
+                    host_id: host_id.to_owned(),
+                }
+                .encode_to_vec(),
+                timeout,
+            )
+            .await?;
+        let snapshot = GmvCenterAgentStatusSnapshot::decode(result.payload.as_slice())
+            .map_err(|error| format!("invalid gmv-center-agent status response: {error}"))?;
+        if snapshot.installation_id != installation_id {
+            return Err("gmv-center-agent status installation mismatch".to_string());
+        }
+        if snapshot.host_id != host_id {
+            return Err("gmv-center-agent status host mismatch".to_string());
+        }
+        if snapshot.gmv_center_agent_instance_id != expected_instance_id {
+            return Err("gmv-center-agent status instance mismatch".to_string());
+        }
+        Ok(snapshot)
+    }
+
+    pub(crate) async fn capability_request(
+        &self,
+        node_id: &str,
+        instance: &str,
+        request: &gmv_protocol::gmv_center_agent::v1::CapabilityRequest,
+    ) -> Result<gmv_protocol::gmv_center_agent::v1::CapabilityDecision, String> {
+        let result = self
+            .agent_request(
+                node_id,
+                instance,
+                "gmv-center-agent.capability.request.v1",
+                request.encode_to_vec(),
+                Duration::from_secs(3),
+            )
+            .await?;
+        let decision = gmv_protocol::gmv_center_agent::v1::CapabilityDecision::decode(
+            result.payload.as_slice(),
+        )
+        .map_err(|_| "invalid capability decision")?;
+        if decision.request_id != request.request_id
+            || decision.confirm_digest != request.confirm_digest
+            || decision.expires_at_epoch_ms != request.expires_at_epoch_ms
+        {
+            return Err("decision mismatch".into());
+        }
+        Ok(decision)
+    }
+
+    async fn agent_request(
+        &self,
+        node_id: &str,
+        expected_instance_id: &str,
+        kind: &str,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<CommandResult, String> {
         let connection = self
             .connections
             .lock()
@@ -121,18 +184,17 @@ impl NodeControlHub {
             payload: Some(guard_to_node_message::Payload::Command(GuardCommand {
                 command_id: command_id.clone(),
                 expected_instance_id: expected_instance_id.to_string(),
-                command_type: "gmv-center-agent.health.snapshot.v1".to_string(),
+                command_type: kind.to_owned(),
                 deadline_ms: u64::try_from(now_ms())
                     .unwrap_or(0)
                     .saturating_add(timeout.as_millis().min(u64::MAX as u128) as u64),
-                payload: GmvCenterAgentStatusQuery {
-                    installation_id: installation_id.to_string(),
-                    host_id: host_id.to_string(),
-                }
-                .encode_to_vec(),
+                payload,
             })),
         };
-        if connection.sender.send(Ok(message)).await.is_err() {
+        if !matches!(
+            base::tokio::time::timeout(timeout, connection.sender.send(Ok(message))).await,
+            Ok(Ok(()))
+        ) {
             self.pending.lock().remove(&command_id);
             return Err("gmv-center-agent control stream closed".to_string());
         }
@@ -151,18 +213,7 @@ impl NodeControlHub {
                 .filter(|message| !message.is_empty())
                 .unwrap_or_else(|| "gmv-center-agent rejected status query".to_string()));
         }
-        let snapshot = GmvCenterAgentStatusSnapshot::decode(result.payload.as_slice())
-            .map_err(|error| format!("invalid gmv-center-agent status response: {error}"))?;
-        if snapshot.installation_id != installation_id {
-            return Err("gmv-center-agent status installation mismatch".to_string());
-        }
-        if snapshot.host_id != host_id {
-            return Err("gmv-center-agent status host mismatch".to_string());
-        }
-        if snapshot.gmv_center_agent_instance_id != expected_instance_id {
-            return Err("gmv-center-agent status instance mismatch".to_string());
-        }
-        Ok(snapshot)
+        Ok(result)
     }
 
     fn attach(
@@ -321,8 +372,15 @@ impl GuardNodeControl for GuardNodeRpc {
                 .store
                 .get_node(&identity.node_id)
                 .map_or(1, |node| node.generation);
-            apply_snapshot(&self.routes, identity.clone(), generation, 1, snapshot)
-                .map_err(status)?;
+            apply_snapshot(
+                &self.store,
+                &self.routes,
+                identity.clone(),
+                generation,
+                1,
+                snapshot,
+            )
+            .map_err(status)?;
         }
         Ok(Response::new(RegisterNodeResponse {
             decision: match decision {
@@ -438,6 +496,7 @@ impl GuardNodeControl for GuardNodeRpc {
                         apply_heartbeat(&registry, message_owner, sequence, heartbeat)
                     }
                     Some(node_to_guard_message::Payload::Snapshot(snapshot)) => apply_snapshot(
+                        &store,
                         &routes,
                         message_owner.identity,
                         message_owner.generation,
@@ -445,6 +504,35 @@ impl GuardNodeControl for GuardNodeRpc {
                         snapshot,
                     ),
                     Some(node_to_guard_message::Payload::Event(event)) => {
+                        if event.topic == "avai.task.terminal" {
+                            #[derive(base::serde::Deserialize)]
+                            #[serde(crate = "base::serde")]
+                            struct Terminal {
+                                task_id: String,
+                                route_id: String,
+                                avai_node_id: String,
+                                avai_instance_id: String,
+                                capability: String,
+                                state: String,
+                            }
+                            if let Ok(t) = base::serde_json::from_slice::<Terminal>(&event.payload)
+                                && message_owner.identity.kind == NodeKind::Avai
+                                && t.avai_node_id == message_owner.identity.node_id
+                                && t.avai_instance_id == message_owner.identity.instance_id
+                                && matches!(t.state.as_str(), "succeeded" | "failed" | "cancelled")
+                                && store
+                                    .get_node(&t.avai_node_id)
+                                    .is_some_and(|n| n.generation == message_owner.generation)
+                            {
+                                store.observe_ai(
+                                    &message_owner.identity,
+                                    &t.route_id,
+                                    &t.task_id,
+                                    ai_state(&t.state),
+                                    &t.capability,
+                                );
+                            }
+                        }
                         apply_event(&store, forwarder.as_ref(), event).await
                     }
                     Some(node_to_guard_message::Payload::CommandResult(result)) => {
@@ -662,7 +750,20 @@ fn finish_control_stream(
     }
 }
 
+fn ai_state(name: &str) -> gmv_protocol::avai::v1::AiTaskState {
+    use gmv_protocol::avai::v1::AiTaskState::*;
+    match name {
+        "succeeded" => Succeeded,
+        "failed" => Failed,
+        "cancelled" => Cancelled,
+        "pending" => Pending,
+        "running" => Running,
+        _ => Unspecified,
+    }
+}
+
 fn apply_snapshot(
+    store: &InMemoryGuardStore,
     routes: &RouteService,
     owner: NodeIdentity,
     generation: u64,
@@ -670,6 +771,23 @@ fn apply_snapshot(
     snapshot: NodeResourceSnapshot,
 ) -> Result<(), GuardError> {
     let full = snapshot.full;
+    let observations = snapshot
+        .resources
+        .iter()
+        .filter_map(|r| {
+            let id = r.resource.as_ref()?;
+            if owner.kind != NodeKind::Avai || id.resource_type != "ai_task" {
+                return None;
+            }
+            Some((
+                id.resource_id.clone(),
+                r.labels.get("route_id")?.clone(),
+                ai_state(r.labels.get("task_state")?),
+                r.labels.get("capability").cloned().unwrap_or_default(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let source = owner.clone();
     routes.apply_snapshot(ResourceSnapshot {
         owner,
         generation,
@@ -700,6 +818,9 @@ fn apply_snapshot(
             })
             .collect(),
     })?;
+    for (task, route, state, capability) in observations {
+        store.observe_ai(&source, &route, &task, state, &capability);
+    }
     Ok(())
 }
 
@@ -880,6 +1001,54 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use gmv_protocol::guard::v1::{CenterConnectionState, CommandStatus};
+
+    #[test]
+    fn avai_terminal_snapshot_recovers_without_a_lease_and_rejects_late_running() {
+        use gmv_protocol::{
+            avai::v1::AiTaskState, common::v1::ResourceRef, guard::v1::ResourceReport,
+        };
+        let store = InMemoryGuardStore::default();
+        let routes = RouteService::new(store.clone());
+        let identity = NodeIdentity::new("avai-1", "current", NodeKind::Avai);
+        RegistryService::new(store.clone())
+            .register(RegisterRequest {
+                identity: identity.clone(),
+                capabilities: vec![],
+                endpoints: vec![],
+                host_metrics: Default::default(),
+                zone: None,
+                now_ms: 1,
+                takeover: false,
+                config: Default::default(),
+            })
+            .unwrap();
+        let snapshot = NodeResourceSnapshot {
+            full: true,
+            resources: vec![ResourceReport {
+                resource: Some(ResourceRef {
+                    resource_id: "ai-task".into(),
+                    resource_type: "ai_task".into(),
+                }),
+                state: ResourceState::Failed as i32,
+                labels: HashMap::from([
+                    ("route_id".into(), "route".into()),
+                    ("task_state".into(), "failed".into()),
+                    ("capability".into(), "tensor.test".into()),
+                ]),
+            }],
+        };
+        apply_snapshot(&store, &routes, identity.clone(), 1, 1, snapshot.clone()).unwrap();
+        apply_snapshot(&store, &routes, identity.clone(), 1, 2, snapshot).unwrap();
+        assert!(!store.observe_ai(&identity, "route", "ai-task", AiTaskState::Running, ""));
+        let stale = NodeIdentity::new("avai-1", "old", NodeKind::Avai);
+        assert!(!store.observe_ai(&stale, "route", "ai-task", AiTaskState::Succeeded, ""));
+        assert_eq!(
+            store.ai_observation("route"),
+            Some((AiTaskState::Failed, "tensor.test".into()))
+        );
+        assert_eq!(store.get_route("route").unwrap().state, RouteState::Closed);
+        assert!(store.leases().is_empty());
+    }
 
     fn owner() -> ControlStreamOwner {
         ControlStreamOwner {

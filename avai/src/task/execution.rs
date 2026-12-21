@@ -29,7 +29,11 @@ pub(super) async fn worker_loop(context: WorkerContext) {
         let result = process_task(&context, &task_id).await;
         context.running.fetch_sub(1, Ordering::AcqRel);
         match result {
-            Ok(Some(record)) => emit_terminal_event(&context, &record).await,
+            // Cancellation is reported by the caller that committed it, including queued tasks.
+            Ok(Some(record)) if record.state == AiTaskState::Cancelled => {}
+            Ok(Some(record)) => {
+                emit_terminal_event(&context.identity, &context.event_sender, &record).await
+            }
             Ok(None) => {}
             Err(error) => {
                 base::log::error!(
@@ -338,8 +342,12 @@ fn runtime_deadline(deadline_epoch_ms: i64) -> Instant {
     local.min(external)
 }
 
-async fn emit_terminal_event(context: &WorkerContext, record: &TaskRecord) {
-    let Some(sender) = context.event_sender.read().await.clone() else {
+pub(super) async fn emit_terminal_event(
+    identity: &NodeIdentity,
+    events: &RwLock<Option<NodeEventSender>>,
+    record: &TaskRecord,
+) {
+    let Some(sender) = events.read().await.clone() else {
         return;
     };
     let payload = base::serde_json::to_vec(&base::serde_json::json!({
@@ -347,10 +355,11 @@ async fn emit_terminal_event(context: &WorkerContext, record: &TaskRecord) {
         "capability": record.capability,
         "route_id": record.route_id,
         "state": state_name(record.state),
+        "occurred_at_ms": record.terminal_at_ms,
         "result_available": record.result.is_some(),
         "error_code": record.error_code,
-        "avai_node_id": context.identity.node_id,
-        "avai_instance_id": context.identity.instance_id,
+        "avai_node_id": identity.node_id,
+        "avai_instance_id": identity.instance_id,
     }))
     .unwrap_or_default();
     let event = NodeEvent {
@@ -377,6 +386,7 @@ async fn emit_terminal_event(context: &WorkerContext, record: &TaskRecord) {
             "task_type": record.capability,
             "route_id": record.route_id,
             "state": "succeeded",
+            "occurred_at_ms": record.terminal_at_ms,
             "result_schema": semantic.schema,
             "result_schema_version": semantic.version,
             "result": result,

@@ -3,9 +3,9 @@
     <MetricCard class="span-3" label="就绪节点" :value="nodesAvailable ? readyCount : '—'" trend="可调度" :hint="nodesAvailable ? `${nodes.length} 个节点` : '节点状态暂不可用'" />
     <MetricCard class="span-3" label="异常节点" :value="nodesAvailable ? warningCount : '—'" trend="需关注" hint="健康或调度异常" />
     <MetricCard class="span-3" label="离线节点" :value="nodesAvailable ? offlineCount : '—'" trend="连接中断" hint="离线" />
-    <MetricCard class="span-3" label="当前任务" :value="nodesAvailable && leasesAvailable ? currentTaskCount : '—'"
-      :trend="nodesAvailable && leasesAvailable ? `执行 ${runningTaskCount}` : '暂不可用'"
-      :hint="nodesAvailable && leasesAvailable ? `排队 ${queuedTaskCount}` : '无法确认节点的租约负载'" />
+    <MetricCard class="span-3" label="当前任务" :value="loadKnown ? currentTaskCount : '—'"
+      :trend="loadKnown ? `执行 ${runningTaskCount}` : '暂不可用'"
+      :hint="loadKnown ? `排队 ${queuedTaskCount}` : '无法确认节点的租约负载'" />
 
     <GlassPanel class="span-12 fill-panel">
       <div class="health-tabs-wrap">
@@ -55,14 +55,15 @@
                   </div>
                   <div class="node-load-visual">
                     <div class="node-load-track" role="img"
-                      :aria-label="`${item.node.node_id}：执行中 ${item.running}，排队中 ${item.queued}，合计 ${item.total}`">
+                      :aria-label="item.unknown ? '负载未知' : `${item.node.node_id}：执行中 ${item.running}，排队中 ${item.queued}，合计 ${item.total}`">
                       <span v-if="item.running" class="node-load-running" :style="{ width: taskWidth(item.running) }" />
                       <span v-if="item.queued" class="node-load-queued" :style="{ width: taskWidth(item.queued) }" />
                     </div>
                     <div class="node-load-counts">
-                      <span class="running">执行 {{ item.running }}</span>
-                      <span class="queued">排队 {{ item.queued }}</span>
-                      <b>合计 {{ item.total }}</b>
+                      <span class="running">执行 {{ item.unknown ? "未知" : item.running }}</span>
+                      <span class="queued">排队 {{ item.unknown ? "未知" : item.queued }}</span>
+                      <span v-if="item.node.service === 'avai'">租约 {{ item.leaseCount }}</span>
+                      <b>合计 {{ item.unknown ? "—" : item.total }}</b>
                     </div>
                   </div>
                 </article>
@@ -211,6 +212,8 @@ interface NodeTaskLoad {
   running: number;
   queued: number;
   total: number;
+  unknown: boolean;
+  leaseCount: number;
   alertLevel: NodeHealthLevel;
 }
 
@@ -266,11 +269,21 @@ const nodeLoads = computed<NodeTaskLoad[]>(() => {
   return nodes.value
     .map((node) => {
       const count = counts.get(node.node_id) ?? { running: 0, queued: 0 };
-      return { node, ...count, total: count.running + count.queued, alertLevel: nodeHealthLevel(node) };
+      const leaseCount = count.running + count.queued;
+      let unknown = false;
+      if (node.service === 'avai') {
+        const running = Number(node.business_metrics.running_tasks);
+        const queued = Number(node.business_metrics.queued_tasks);
+        unknown = node.connection !== 'CONNECTED' || ![running, queued].every(n => Number.isSafeInteger(n) && n >= 0);
+        count.running = unknown ? 0 : running;
+        count.queued = unknown ? 0 : queued;
+      }
+      return { node, ...count, unknown, leaseCount, total: count.running + count.queued, alertLevel: nodeHealthLevel(node) };
     })
     .sort((left, right) => compareNodes(left.node, right.node));
 });
 
+const loadKnown = computed(() => nodesAvailable.value && leasesAvailable.value && !nodeLoads.value.some(item => item.unknown));
 const sortedNodes = computed(() => [...nodes.value].sort(compareNodes));
 const kindOptions = computed(() => [...new Set(nodes.value.map((node) => node.kind))].sort(naturalCollator.compare));
 const healthOptions = computed(() => [...new Map(nodes.value.map((node) => [node.health, node.health_label])).entries()]

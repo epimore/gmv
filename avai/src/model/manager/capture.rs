@@ -8,6 +8,23 @@ use super::{
 use super::lifecycle::validate_instance;
 
 impl ActiveModel {
+    pub(crate) fn image_contract(
+        &self,
+        capability: &str,
+    ) -> Option<gmv_protocol::avai::v1::ImageInputContract> {
+        let input = self.generation.loaded.input.as_ref()?;
+        Some(gmv_protocol::avai::v1::ImageInputContract {
+            capability: capability.to_owned(),
+            active_model: Some(super::super::package::actual_model(
+                self.identity(),
+                self.runtime(),
+            )),
+            media_types: input.accepted_media_types.clone(),
+            max_bytes: input.max_bytes,
+            max_width: input.max_width,
+            max_height: input.max_height,
+        })
+    }
     pub fn identity(&self) -> &ModelIdentity {
         &self.generation.loaded.model.identity
     }
@@ -242,6 +259,7 @@ impl ModelManager {
             let loaded = Arc::new(LoadedModel {
                 model: model.clone(),
                 instance,
+                input: execution_contract.execution.map(|e| e.input),
                 vision: execution_contract.vision,
                 result_schema: execution_contract.result_schema,
                 in_flight: AtomicUsize::new(0),

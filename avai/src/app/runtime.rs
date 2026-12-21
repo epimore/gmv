@@ -253,7 +253,7 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
     .map_err(external_error)?;
     let snapshot = manager.resource_snapshot().await;
     let rpc = AvaiControlRpc::new(manager.clone(), uploads.clone());
-    let metrics_rpc = rpc.clone();
+    let metrics_rpc = manager.clone();
     let metrics_observability = observability.clone();
     let mut reporter =
         NodeReporterConfig::new(node.guard_channel.clone(), node.register_request(snapshot));
@@ -264,6 +264,10 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
     }));
     reporter.business_metrics = Arc::new(move || {
         let mut metrics = metrics_observability.snapshot();
+        metrics.insert(
+            "queued_tasks".to_string(),
+            metrics_rpc.queued_task_count().to_string(),
+        );
         metrics.insert(
             "running_tasks".to_string(),
             metrics_rpc.running_task_count().to_string(),

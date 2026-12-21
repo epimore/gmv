@@ -103,6 +103,7 @@ pub struct ModelManager {
 }
 
 struct LoadedModel {
+    input: Option<gmv_model_package::ExecutionInput>,
     vision: Option<super::vision::VisionAdapter>,
     model: InstalledModel,
     instance: Arc<dyn ModelInstance>,

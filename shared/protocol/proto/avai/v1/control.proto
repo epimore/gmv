@@ -55,13 +55,27 @@ message QueryTaskResponse {
   reserved "result";
   gmv.common.v1.ErrorDetail error = 4;
   AiTaskResult typed_result = 5;
+  // Captured execution identity is also available when no output was produced.
+  ModelRef bound_model = 6;
+  optional uint64 elapsed_ms = 7;
+  string route_id = 8;
 }
 
 message QueryCapabilitiesRequest {
   gmv.common.v1.PageRequest page = 1;
 }
 
+message ImageInputContract {
+  string capability = 1;
+  ModelRef active_model = 2;
+  repeated string media_types = 3;
+  uint64 max_bytes = 4;
+  uint32 max_width = 5;
+  uint32 max_height = 6;
+}
+
 message QueryCapabilitiesResponse {
+  repeated ImageInputContract image_inputs = 3;
   repeated string capabilities = 1;
   gmv.common.v1.PageResponse page = 2;
 }

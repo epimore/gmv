@@ -37,6 +37,23 @@ impl ProviderRegistry {
         }
     }
 
+    pub(crate) async fn image_inputs(
+        &self,
+        capabilities: &[String],
+    ) -> Vec<gmv_protocol::avai::v1::ImageInputContract> {
+        let mut inputs = Vec::new();
+        if let Some(manager) = &self.model_manager {
+            for capability in capabilities {
+                if let Ok(model) = manager.capture(capability).await
+                    && let Some(input) = model.image_contract(capability)
+                {
+                    inputs.push(input);
+                }
+            }
+        }
+        inputs
+    }
+
     pub(crate) async fn capabilities(&self) -> Vec<String> {
         let mut names = self
             .providers
@@ -312,6 +329,26 @@ impl CapturedExecution {
                 binding,
                 max_result_bytes,
             } => {
+                if let Some(input) = model.image_contract(capability)
+                    && (image.bytes.len() as u64 > input.max_bytes
+                        || image.width > input.max_width
+                        || image.height > input.max_height
+                        || !input.media_types.contains(&image.content_type))
+                {
+                    return Err(TaskError::new(
+                        "model_input_contract_mismatch",
+                        format!(
+                            "图片 {}×{}，{} 字节。模型支持 {}，最大 {}×{}，{} 字节",
+                            image.width,
+                            image.height,
+                            image.bytes.len(),
+                            input.media_types.join(" / "),
+                            input.max_width,
+                            input.max_height,
+                            input.max_bytes
+                        ),
+                    ));
+                }
                 let output = model
                     .infer(
                         RuntimeInput {
@@ -388,6 +425,11 @@ fn model_task_error(error: ModelError) -> TaskError {
             "requested model capability is incompatible",
         ),
         "model_not_active" => ("model_not_ready", "no active model is ready"),
+        "model_input_contract_mismatch" => (
+            "model_input_contract_mismatch",
+            "图片不符合模型输入要求，请检查格式、大小和分辨率",
+        ),
+        "invalid_parking_roi" => ("invalid_parking_roi", "车位标定无效，请检查编号和多边形"),
         _ => ("model_execution_failed", "managed model execution failed"),
     };
     TaskError::new(code, message)

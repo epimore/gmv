@@ -279,6 +279,9 @@ function payloadTimestamp(value: unknown): number | undefined {
   return undefined;
 }
 function decorateEvent(event: EventItem, fetchedAt: number): EventRow {
+  // AVAI 节点事件使用协议枚举 P0=1 至 P3=4。
+  if (event.topic.startsWith("avai.task.") && event.priority >= 1 && event.priority <= 4)
+    event = { ...event, priority: event.priority - 1 };
   const payload = payloadObject(event.payload);
   const topicParts = event.topic.split(".");
   const domain = (topicParts[0] || "other").toLowerCase();
@@ -299,12 +302,14 @@ function decorateEvent(event: EventItem, fetchedAt: number): EventRow {
     payloadText(payload?.producer_node_id) ??
     payloadText(payload?.node_id) ??
     payloadText(payload?.session_node_id) ??
+    payloadText(payload?.avai_node_id) ??
     payloadText(payload?.stream_node_id) ??
     "-";
   const message =
     payloadText(payload?.user_message) ??
     payloadText(payload?.message) ??
     payloadText(payload?.reason) ??
+    (payload?.error_code === "model_input_contract_mismatch" ? "推理失败，图片不符合模型输入要求" : undefined) ??
     payloadText(payload?.state) ??
     event.payload;
   let rawPayload = event.payload;

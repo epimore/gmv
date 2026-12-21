@@ -169,6 +169,10 @@ pub async fn start_guard(
             node_expirer::spawn(&runtime, registry.clone(), config.grpc.heartbeat_timeout_ms)?,
         ),
         (
+            "ai-reconcile",
+            lease_expirer::spawn_ai_reconciler(&runtime, api_store.clone())?,
+        ),
+        (
             "lease-expirer",
             lease_expirer::spawn(&runtime, api_store.clone())?,
         ),

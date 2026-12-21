@@ -191,6 +191,10 @@ impl TaskManager {
         *self.event_sender.write().await = Some(sender);
     }
 
+    pub fn queued_task_count(&self) -> usize {
+        self.queue.max_capacity() - self.queue.capacity()
+    }
+
     pub fn running_task_count(&self) -> usize {
         self.running.load(Ordering::Acquire)
     }
@@ -325,6 +329,10 @@ impl TaskManager {
                         now_epoch_ms,
                     )
                     .await?;
+                if let Some(record) = &failed {
+                    execution::emit_terminal_event(&self.identity, &self.event_sender, record)
+                        .await;
+                }
                 Ok(failed.unwrap_or(inserted.record))
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -337,6 +345,10 @@ impl TaskManager {
                         now_epoch_ms,
                     )
                     .await?;
+                if let Some(record) = &failed {
+                    execution::emit_terminal_event(&self.identity, &self.event_sender, record)
+                        .await;
+                }
                 Ok(failed.unwrap_or(inserted.record))
             }
         }
@@ -347,26 +359,31 @@ impl TaskManager {
             .repository
             .cancel(&request.task_id, now_epoch_ms())
             .await;
-        if outcome.as_ref().is_ok_and(|record| {
-            record
-                .as_ref()
-                .is_some_and(|record| record.state == AiTaskState::Cancelled)
-        }) && let Some(cancel) = self
-            .task_cancellations
-            .lock()
-            .await
-            .remove(&request.task_id)
-        {
-            cancel.cancel();
-        }
+        let outcome = match outcome {
+            Ok(Some(record)) => {
+                if let Some(cancel) = self
+                    .task_cancellations
+                    .lock()
+                    .await
+                    .remove(&request.task_id)
+                {
+                    cancel.cancel();
+                }
+                execution::emit_terminal_event(&self.identity, &self.event_sender, &record).await;
+                Ok(Some(record))
+            }
+            // No row changed. Preserve a terminal result that won the race with cancellation.
+            Ok(None) => self.repository.get(&request.task_id).await,
+            Err(error) => Err(error),
+        };
         match outcome {
             Ok(Some(record)) => CancelTaskResponse {
                 state: record.state as i32,
                 error: record.error_detail(),
             },
             Ok(None) => CancelTaskResponse {
-                state: AiTaskState::Cancelled as i32,
-                error: None,
+                state: AiTaskState::Unspecified as i32,
+                error: Some(error_detail("task_not_found", "task does not exist")),
             },
             Err(error) => CancelTaskResponse {
                 state: AiTaskState::Failed as i32,
@@ -380,15 +397,15 @@ impl TaskManager {
             Ok(Some(record)) => record.query_response(),
             Ok(None) => QueryTaskResponse {
                 task_id: request.task_id,
-                state: AiTaskState::Failed as i32,
+                state: AiTaskState::Unspecified as i32,
                 error: Some(error_detail("task_not_found", "task does not exist")),
-                typed_result: None,
+                ..Default::default()
             },
             Err(error) => QueryTaskResponse {
                 task_id: request.task_id,
-                state: AiTaskState::Failed as i32,
+                state: AiTaskState::Unspecified as i32,
                 error: Some(error_detail(error.code, &error.message)),
-                typed_result: None,
+                ..Default::default()
             },
         }
     }
@@ -416,6 +433,7 @@ impl TaskManager {
                         }),
                         state: resource_state(task.state) as i32,
                         labels: HashMap::from([
+                            ("task_state".to_string(), state_name(task.state).to_owned()),
                             ("capability".to_string(), task.capability),
                             ("route_id".to_string(), task.route_id),
                         ]),

@@ -179,8 +179,10 @@ impl AvaiControl for AvaiControlRpc {
     ) -> Result<tonic::Response<QueryCapabilitiesResponse>, tonic::Status> {
         let request = request.into_inner();
         base::log::debug!("avai_control.query_capabilities, req:{request:?}");
+        let capabilities = self.tasks.capabilities().await;
         let response = QueryCapabilitiesResponse {
-            capabilities: self.tasks.capabilities().await,
+            image_inputs: self.tasks.provider.image_inputs(&capabilities).await,
+            capabilities,
             page: Some(PageResponse::default()),
         };
         Ok(tonic::Response::new(response))

@@ -390,7 +390,9 @@ impl VisionAdapter {
             "schema":schema,"version":1,"task_kind":"vehicle_detection","vehicle_count":items.len(),"items":items
         });
         if let Some(config) = domain_config {
-            add_parking_slots(&mut result, config).map_err(|_| invalid())?;
+            add_parking_slots(&mut result, config).map_err(|_| {
+                ModelError::new("invalid_parking_roi", "invalid parking slot geometry")
+            })?;
         }
         Ok(VersionedPayload {
             schema: schema.into(),
@@ -400,31 +402,119 @@ impl VisionAdapter {
     }
 }
 
+type Point = (f64, f64);
+const EPS: f64 = 1e-10;
+
+fn cross(a: Point, b: Point, c: Point) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+fn on_segment(a: Point, b: Point, p: Point) -> bool {
+    cross(a, b, p).abs() <= EPS
+        && p.0 >= a.0.min(b.0) - EPS
+        && p.0 <= a.0.max(b.0) + EPS
+        && p.1 >= a.1.min(b.1) - EPS
+        && p.1 <= a.1.max(b.1) + EPS
+}
+
+fn edges(points: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
+    points
+        .iter()
+        .copied()
+        .zip(points.iter().copied().cycle().skip(1))
+}
+
+fn crosses(a: Point, b: Point, c: Point, d: Point) -> bool {
+    cross(a, b, c) * cross(a, b, d) < 0.0 && cross(c, d, a) * cross(c, d, b) < 0.0
+}
+
+fn valid_polygon(points: &[Point]) -> bool {
+    let n = points.len();
+    for (i, (a, b)) in edges(points).enumerate() {
+        if cross(a, b, points[(i + 2) % n]).abs() <= EPS {
+            return false;
+        }
+        for (j, (c, d)) in edges(points).enumerate().skip(i + 2) {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            if crosses(a, b, c, d)
+                || on_segment(a, b, c)
+                || on_segment(a, b, d)
+                || on_segment(c, d, a)
+                || on_segment(c, d, b)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn boundary(p: Point, poly: &[Point]) -> bool {
+    edges(poly).any(|(a, b)| on_segment(a, b, p))
+}
+
+fn overlaps(left: &[Point], right: &[Point]) -> bool {
+    let inside = |p, poly: &[Point]| !boundary(p, poly) && point_in_polygon(p, poly);
+    for (a, b) in edges(left) {
+        if inside(a, right) || inside(((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), right) {
+            return true;
+        }
+        for (c, d) in edges(right) {
+            if crosses(a, b, c, d) {
+                return true;
+            }
+            // Both polygons have positive winding. Shared boundaries must run in opposite directions.
+            if cross(a, b, c).abs() <= EPS
+                && cross(a, b, d).abs() <= EPS
+                && (b.0 - a.0) * (d.0 - c.0) + (b.1 - a.1) * (d.1 - c.1) > 0.0
+                && (a.0.min(b.0).max(c.0.min(d.0)) < a.0.max(b.0).min(c.0.max(d.0))
+                    || a.1.min(b.1).max(c.1.min(d.1)) < a.1.max(b.1).min(c.1.max(d.1)))
+            {
+                return true;
+            }
+        }
+    }
+    edges(right)
+        .any(|(a, b)| inside(a, left) || inside(((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), left))
+}
+
 fn add_parking_slots(result: &mut Value, config: &VersionedPayload) -> Result<(), ()> {
     if config.schema != "parking_roi_v1" || config.version != 1 {
         return Err(());
     }
+    use base::sha2::{Digest, Sha256};
+    if config.json.len() > 64 * 1024 {
+        return Err(());
+    }
+    let revision = format!("{:x}", Sha256::digest(&config.json));
     let slots = config.json.as_slice();
     let config: Value = serde_json::from_slice(slots).map_err(|_| ())?;
     if config["schema"] != "parking_roi_v1" || config["version"] != 1 {
         return Err(());
     }
     let slots = config["slots"].as_array().ok_or(())?;
-    if slots.len() > 1024 {
+    if slots.is_empty() || slots.len() > 1024 {
         return Err(());
     }
     let items = result["items"].as_array().ok_or(())?;
     let mut occupancy = Vec::with_capacity(slots.len());
+    let mut polygons: Vec<Vec<Point>> = Vec::with_capacity(slots.len());
+    let mut names = HashSet::new();
+    let mut assigned = HashSet::new();
     for slot in slots {
         let id = slot["slot_id"]
             .as_str()
-            .filter(|id| !id.is_empty())
+            .filter(|id| {
+                !id.trim().is_empty() && id.trim() == *id && id.len() <= 64 && names.insert(*id)
+            })
             .ok_or(())?;
         let polygon = slot["polygon"].as_array().ok_or(())?;
         if !(3..=64).contains(&polygon.len()) {
             return Err(());
         }
-        let points = polygon
+        let mut points = polygon
             .iter()
             .map(|point| {
                 let pair = point.as_array().ok_or(())?;
@@ -439,6 +529,19 @@ fn add_parking_slots(result: &mut Value, config: &VersionedPayload) -> Result<()
                 Ok((x, y))
             })
             .collect::<Result<Vec<_>, ()>>()?;
+        if !valid_polygon(&points) {
+            return Err(());
+        }
+        if edges(&points)
+            .map(|(a, b)| a.0 * b.1 - a.1 * b.0)
+            .sum::<f64>()
+            < 0.0
+        {
+            points.reverse();
+        }
+        if polygons.iter().any(|other| overlaps(&points, other)) {
+            return Err(());
+        }
         let object_ids = items
             .iter()
             .filter_map(|item| {
@@ -450,12 +553,21 @@ fn add_parking_slots(result: &mut Value, config: &VersionedPayload) -> Result<()
                     (bbox[0].as_f64()? + bbox[2].as_f64()?) / 2.0,
                     (bbox[1].as_f64()? + bbox[3].as_f64()?) / 2.0,
                 );
-                point_in_polygon(center, &points).then(|| item["object_id"].clone())
+                // A centre on a shared edge belongs to the first slot in the calibration.
+                ((point_in_polygon(center, &points) || boundary(center, &points))
+                    && assigned.insert(item["object_id"].as_u64()?))
+                .then(|| item["object_id"].clone())
             })
             .collect::<Vec<_>>();
+        polygons.push(points);
         occupancy
             .push(json!({"slot_id":id,"occupied":!object_ids.is_empty(),"object_ids":object_ids}));
     }
+    let occupied = occupancy
+        .iter()
+        .filter(|slot| slot["occupied"] == true)
+        .count();
+    result["parking_summary"] = json!({"total":slots.len(),"occupied":occupied,"available":slots.len()-occupied,"occupancy_rate":occupied as f64/slots.len() as f64,"calibration_revision":revision});
     result["parking_slots"] = Value::Array(occupancy);
     Ok(())
 }
@@ -594,6 +706,45 @@ mod tests {
         assert_eq!(result["parking_slots"][0]["occupied"], true);
         assert_eq!(result["parking_slots"][0]["object_ids"], json!([1]));
         assert_eq!(result["parking_slots"][1]["occupied"], false);
+    }
+
+    #[test]
+    fn parking_counts_unique_slots_and_rejects_ambiguous_geometry() {
+        let slot = |id: &str, x: f64, end: f64| json!({"slot_id":id,"polygon":[[x,0.0],[end,0.0],[end,1.0],[x,1.0]]});
+        let config = |slots: Value| VersionedPayload {
+            schema: "parking_roi_v1".into(),
+            version: 1,
+            json: serde_json::to_vec(&json!({"schema":"parking_roi_v1","version":1,"slots":slots}))
+                .unwrap(),
+        };
+        let a = slot("A", 0.05, 0.35);
+        let b = slot("B", 0.55, 0.95);
+        let mut result = json!({"items":[{"object_id":1,"bbox":[0.1,0.2,0.2,0.4]},{"object_id":2,"bbox":[0.2,0.6,0.3,0.8]},{"object_id":3,"bbox":[0.4,0.4,0.5,0.6]}]});
+        add_parking_slots(&mut result, &config(json!([a, b]))).unwrap();
+        assert_eq!(result["parking_slots"][0]["object_ids"], json!([1, 2]));
+        assert_eq!(result["parking_summary"]["available"], 1);
+        assert_eq!(result["parking_summary"]["occupancy_rate"], 0.5);
+        let mut empty = json!({"items":[]});
+        add_parking_slots(&mut empty, &config(json!([a, b]))).unwrap();
+        assert_eq!(empty["parking_summary"]["available"], 2);
+        for invalid in [
+            json!([]),
+            json!([a, a]),
+            json!([a, slot("B", 0.2, 0.5)]),
+            json!([a, slot("B", 0.05, 0.35)]),
+            json!([slot("A", 0.2, 0.2)]),
+            json!([slot("A", 0.3, 1.1)]),
+            json!([{"slot_id":"C","polygon":[[0,0],[1,1],[0,1],[1,0]]}]),
+        ] {
+            assert!(add_parking_slots(&mut result, &config(invalid)).is_err());
+        }
+        add_parking_slots(
+            &mut result,
+            &config(json!([slot("A", 0.0, 0.45), slot("B", 0.45, 1.0)])),
+        )
+        .unwrap();
+        assert_eq!(result["parking_slots"][0]["object_ids"], json!([1, 2, 3]));
+        assert_eq!(result["parking_summary"]["occupied"], 1);
     }
 
     #[test]

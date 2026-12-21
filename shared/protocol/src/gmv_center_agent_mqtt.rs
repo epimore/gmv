@@ -50,6 +50,14 @@ impl GmvCenterAgentTopics {
         self.upstream("receipt")
     }
 
+    pub fn capability_request(&self) -> String {
+        self.upstream("capability-request")
+    }
+
+    pub fn capability_decision(&self) -> String {
+        self.downstream("capability-decision")
+    }
+
     pub fn upgrade_request(&self) -> String {
         self.upstream("upgrade-request")
     }
@@ -262,8 +270,16 @@ mod tests {
     }
 
     #[test]
-    fn feedback_topics_are_covered_by_existing_wildcards() {
+    fn feedback_and_capability_topics_are_covered_by_existing_wildcards() {
         let topics = GmvCenterAgentTopics::new(DEFAULT_TOPIC_PREFIX, "site-01", "host-01").unwrap();
+        assert_eq!(
+            topics.capability_request(),
+            "gmvc/v1/installations/site-01/hosts/host-01/up/capability-request"
+        );
+        assert_eq!(
+            topics.capability_decision(),
+            "gmvc/v1/installations/site-01/hosts/host-01/down/capability-decision"
+        );
         let upstream_filter = center_upstream_filter(DEFAULT_TOPIC_PREFIX).unwrap();
         assert_eq!(upstream_filter, "gmvc/v1/installations/+/hosts/+/up/#");
         assert_eq!(

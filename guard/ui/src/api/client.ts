@@ -76,7 +76,7 @@ export interface MediaOperationSummary<T = unknown> {
   error: MediaOperationError | null;
 }
 export interface MediaTransportCapability { scheme: 'http' | 'https'; http_version: 'http/1.1' | 'h2'; multi_view_limit: number }
-export interface AiTaskSummary { task_id: string; capability: string; model: string; stream_id: string; node_id: string; state: 'pending' | 'running' | 'succeeded' | 'cancelled' | 'failed' }
+export interface AiTaskSummary { task_id: string; capability: string; model: string; stream_id: string; node_id: string; state: 'unknown' | 'pending' | 'running' | 'succeeded' | 'cancelled' | 'failed' }
 export interface AiTaskDetail extends AiTaskSummary {
   result_schema: string;
   result_schema_version: number;
@@ -87,6 +87,8 @@ export interface AiTaskDetail extends AiTaskSummary {
   result: unknown;
   semantic_result?: unknown;
   error_code: string;
+  error_message: string;
+  elapsed_ms?: number;
 }
 interface AiUploadTicket {
   upload_id: string;
@@ -230,10 +232,25 @@ export const listAiTasks = () => request<AiTaskSummary[]>('/ai/tasks');
 export const getAiTask = (taskId: string, signal: AbortSignal) =>
   request<AiTaskDetail>('/ai/tasks/' + encodeURIComponent(taskId), { signal });
 
-export async function startImageTask(file: File, capability: string, requestId: string, signal: AbortSignal) {
+export interface ImageContract {
+  capability: string; model_id: string; version: string; revision: string;
+  media_types: string[]; max_bytes: number; max_width: number; max_height: number;
+}
+export interface VehiclePlan {
+  node_id: string; request_id: string; outputs: string[]; expires_at_epoch_ms: number; confirm_digest?: string;
+}
+export interface VehicleDecision {
+  error_code: string; assignment_id: string; expires_at_epoch_ms: number;
+  offer: (ImageContract & { digest: string; component_id: string; architecture: string; runtime: string; accelerator: string; content_size: number; memory_mb: number; vram_mb: number }) | null;
+}
+export interface SlotRegion { slot_id: string; polygon: [number, number][] }
+export const imageInputs = (node: string) => request<ImageContract[]>('/avai/image-inputs/' + encodeURIComponent(node), {}, true, 4000);
+export const requestVehiclePlan = (plan: VehiclePlan, signal: AbortSignal) =>
+  request<VehicleDecision>('/avai/vehicle-plans', { method: 'POST', signal, body: JSON.stringify(plan) });
+export async function startImageTask(file: File, capability: string, requestId: string, signal: AbortSignal, node?: string, slots?: SlotRegion[]) {
   const ticket = await request<AiUploadTicket>('/ai/uploads', {
     method: 'POST', signal,
-    body: JSON.stringify({ request_id: requestId + '-upload', capability, content_type: file.type, max_bytes: file.size }),
+    body: JSON.stringify({ request_id: requestId + '-upload', capability, avai_node_id: node, content_type: file.type, max_bytes: file.size }),
   });
   if (file.size > ticket.max_bytes || file.type !== ticket.content_type || ticket.expires_at_epoch_ms <= Date.now()) {
     throw new ApiError(0, { user_message: '图片超出授权范围或授权已过期，请检查文件后重试' });
@@ -255,7 +272,8 @@ export async function startImageTask(file: File, capability: string, requestId: 
   }
   return request<AiTaskSummary>('/ai/tasks', {
     method: 'POST', signal,
-    body: JSON.stringify({ request_id: requestId + '-infer', capability, upload_id: ticket.upload_id, avai_node_id: ticket.node_id }),
+    body: JSON.stringify({ request_id: requestId + '-infer', capability, upload_id: ticket.upload_id, avai_node_id: ticket.node_id,
+      domain_config: slots ? { schema: 'parking_roi_v1', version: 1, slots } : undefined }),
   });
 }
 export const listAvaiInstallations = () => request<AvaiInstallationInfo[]>('/avai/installations');

@@ -17,6 +17,20 @@ impl TaskRecord {
             state: self.state as i32,
             error,
             typed_result: self.result,
+            bound_model: self
+                .execution_binding
+                .as_deref()
+                .and_then(|bytes| ExecutionBinding::decode(bytes).ok())
+                .map(|binding| ModelRef {
+                    model_id: binding.model_id,
+                    version: binding.model_version,
+                    runtime: binding.runtime,
+                    revision: binding.revision,
+                }),
+            elapsed_ms: self
+                .terminal_at_ms
+                .and_then(|end| u64::try_from(end.saturating_sub(self.created_at_ms)).ok()),
+            route_id: self.route_id,
         }
     }
 }
@@ -183,6 +197,8 @@ impl TaskRepository {
         Ok(InsertOutcome {
             created: true,
             record: TaskRecord {
+                created_at_ms: now_epoch_ms,
+                terminal_at_ms: None,
                 task_id: request.task_id.clone(),
                 idempotency_key: operation.idempotency_key.clone(),
                 request_hash: request_hash.to_string(),
@@ -403,9 +419,9 @@ pub(super) fn existing_outcome(
     }
 }
 
-const SELECT_TASK_BY_ID: &str = "SELECT task_id,idempotency_key,request_hash,request,capability,route_id,state,execution_binding,result,error_code,error_message FROM avai_task WHERE task_id=?";
-const SELECT_TASK_BY_IDEMPOTENCY: &str = "SELECT task_id,idempotency_key,request_hash,request,capability,route_id,state,execution_binding,result,error_code,error_message FROM avai_task WHERE idempotency_key=?";
-const SELECT_ALL_TASKS: &str = "SELECT task_id,idempotency_key,request_hash,request,capability,route_id,state,execution_binding,result,error_code,error_message FROM avai_task ORDER BY created_at_ms,task_id";
+const SELECT_TASK_BY_ID: &str = "SELECT task_id,idempotency_key,request_hash,request,capability,route_id,state,execution_binding,result,error_code,error_message,created_at_ms,terminal_at_ms FROM avai_task WHERE task_id=?";
+const SELECT_TASK_BY_IDEMPOTENCY: &str = "SELECT task_id,idempotency_key,request_hash,request,capability,route_id,state,execution_binding,result,error_code,error_message,created_at_ms,terminal_at_ms FROM avai_task WHERE idempotency_key=?";
+const SELECT_ALL_TASKS: &str = "SELECT task_id,idempotency_key,request_hash,request,capability,route_id,state,execution_binding,result,error_code,error_message,created_at_ms,terminal_at_ms FROM avai_task ORDER BY created_at_ms,task_id";
 
 fn decode_task_row(row: base_db::sqlx::sqlite::SqliteRow) -> Result<TaskRecord, TaskError> {
     let state: i32 = row
@@ -421,6 +437,12 @@ fn decode_task_row(row: base_db::sqlx::sqlite::SqliteRow) -> Result<TaskRecord, 
         })
         .transpose()?;
     Ok(TaskRecord {
+        created_at_ms: row
+            .try_get("created_at_ms")
+            .map_err(|e| TaskError::internal("decode_created_at", e))?,
+        terminal_at_ms: row
+            .try_get("terminal_at_ms")
+            .map_err(|e| TaskError::internal("decode_terminal_at", e))?,
         task_id: row
             .try_get("task_id")
             .map_err(|error| TaskError::internal("decode_task_id", error))?,

@@ -12,6 +12,7 @@ pub mod sqlite;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use gmv_protocol::avai::v1::AiTaskState;
 use parking_lot::RwLock;
 
 use crate::core::{GuardError, GuardResult, LeaseState, RouteState};
@@ -28,6 +29,7 @@ pub struct InMemoryGuardStore {
 
 #[derive(Debug, Default)]
 struct StoreInner {
+    ai_states: HashMap<String, (AiTaskState, String)>,
     nodes: HashMap<String, NodeRecord>,
     leases: HashMap<String, LeaseRecord>,
     routes: HashMap<String, RouteRecord>,
@@ -43,6 +45,73 @@ struct StoreInner {
 }
 
 impl InMemoryGuardStore {
+    // A terminal AVAI observation closes the matching allocation under the same lock.
+    pub(crate) fn observe_ai(
+        &self,
+        owner: &crate::core::NodeIdentity,
+        route_id: &str,
+        task_id: &str,
+        state: AiTaskState,
+        capability: &str,
+    ) -> bool {
+        let mut inner = self.inner.write();
+        if owner.kind != crate::core::NodeKind::Avai
+            || state == AiTaskState::Unspecified
+            || !inner
+                .nodes
+                .get(&owner.node_id)
+                .is_some_and(|node| &node.identity == owner)
+            || !inner.routes.get(route_id).is_some_and(|r| {
+                r.node_id == owner.node_id
+                    && r.instance_id == owner.instance_id
+                    && r.resource_id == task_id
+            })
+        {
+            return false;
+        }
+        let (previous, name) = inner
+            .ai_states
+            .entry(route_id.to_owned())
+            .or_insert((state, String::new()));
+        if matches!(
+            *previous,
+            AiTaskState::Succeeded | AiTaskState::Failed | AiTaskState::Cancelled
+        ) && *previous != state
+        {
+            return false;
+        }
+        if *previous == AiTaskState::Running && state == AiTaskState::Pending {
+            return false;
+        }
+        *previous = state;
+        if !capability.is_empty() {
+            *name = capability.to_owned();
+        }
+        if matches!(
+            state,
+            AiTaskState::Succeeded | AiTaskState::Failed | AiTaskState::Cancelled
+        ) {
+            inner
+                .routes
+                .get_mut(route_id)
+                .expect("validated route")
+                .state = RouteState::Closed;
+            for lease in inner.leases.values_mut().filter(|l| {
+                l.route_id == route_id
+                    && l.resource_id == task_id
+                    && l.node_id == owner.node_id
+                    && l.instance_id == owner.instance_id
+                    && matches!(l.state, LeaseState::Allocated | LeaseState::Confirmed)
+            }) {
+                lease.state = LeaseState::Released;
+            }
+        }
+        true
+    }
+    pub(crate) fn ai_observation(&self, route_id: &str) -> Option<(AiTaskState, String)> {
+        self.inner.read().ai_states.get(route_id).cloned()
+    }
+
     pub fn get_broadcast_operation(&self, broadcast_id: &str) -> Option<BroadcastOperationRecord> {
         self.inner
             .read()
@@ -122,6 +191,19 @@ impl InMemoryGuardStore {
                 lease.lease_id
             )));
         }
+        if inner
+            .ai_states
+            .get(&lease.route_id)
+            .is_some_and(|(state, _)| {
+                matches!(
+                    state,
+                    AiTaskState::Succeeded | AiTaskState::Failed | AiTaskState::Cancelled
+                )
+            })
+            && lease.state != LeaseState::Released
+        {
+            return Ok(());
+        }
         inner.leases.insert(lease.lease_id.clone(), lease);
         Ok(())
     }
@@ -135,10 +217,20 @@ impl InMemoryGuardStore {
     }
 
     pub fn upsert_route(&self, route: RouteRecord) {
-        self.inner
-            .write()
-            .routes
-            .insert(route.route_id.clone(), route);
+        let mut inner = self.inner.write();
+        if inner
+            .ai_states
+            .get(&route.route_id)
+            .is_some_and(|(state, _)| {
+                matches!(
+                    state,
+                    AiTaskState::Succeeded | AiTaskState::Failed | AiTaskState::Cancelled
+                )
+            })
+        {
+            return;
+        }
+        inner.routes.insert(route.route_id.clone(), route);
     }
 
     pub fn get_route(&self, route_id: &str) -> Option<RouteRecord> {

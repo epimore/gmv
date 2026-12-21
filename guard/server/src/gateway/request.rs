@@ -54,6 +54,7 @@ impl AllocationService {
                 request
                     .constraints
                     .get("expected_stream_node_id")
+                    .or_else(|| request.constraints.get("expected_avai_node_id"))
                     .filter(|value| !value.is_empty())
                     .is_none_or(|expected| node.identity.node_id == *expected)
             })

@@ -302,11 +302,25 @@ mod tests {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, base::serde::Serialize)]
 #[serde(crate = "base::serde", rename_all = "snake_case")]
 pub enum AiTaskSummaryState {
+    Unknown,
     Pending,
     Running,
     Succeeded,
     Cancelled,
     Failed,
+}
+impl From<gmv_protocol::avai::v1::AiTaskState> for AiTaskSummaryState {
+    fn from(value: gmv_protocol::avai::v1::AiTaskState) -> Self {
+        use gmv_protocol::avai::v1::AiTaskState::*;
+        match value {
+            Pending => Self::Pending,
+            Running => Self::Running,
+            Succeeded => Self::Succeeded,
+            Cancelled => Self::Cancelled,
+            Failed => Self::Failed,
+            Unspecified => Self::Unknown,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, base::serde::Serialize)]
@@ -327,6 +341,7 @@ pub struct AiTaskSummary {
 #[derive(Debug, Clone, base::serde::Serialize)]
 #[serde(crate = "base::serde")]
 pub struct AiTaskDetail {
+    pub elapsed_ms: Option<u64>,
     #[serde(flatten)]
     pub summary: AiTaskSummary,
     pub result_schema: String,

@@ -52,7 +52,7 @@ use crate::core::{
 };
 use crate::gateway::{AllocationRequest, AllocationService};
 use crate::lease::{LeaseRequest, LeaseService};
-use crate::route::{ResourceSnapshot, RouteService, SnapshotResource};
+use crate::route::RouteService;
 use crate::store::InMemoryGuardStore;
 use crate::store::model::{
     BroadcastOperationRecord, BroadcastTargetRecord, EndpointModeRecord, NodeRecord, RouteRecord,
@@ -3046,6 +3046,28 @@ impl BusinessControl {
         .await
     }
 
+    pub(crate) async fn image_inputs(
+        &self,
+        id: &str,
+    ) -> GuardResult<Vec<gmv_protocol::avai::v1::ImageInputContract>> {
+        let node = self
+            .store
+            .get_node(id)
+            .filter(|n| {
+                n.identity.kind == NodeKind::Avai && n.connection == ConnectionState::Connected
+            })
+            .ok_or_else(|| GuardError::NotFound("AVAI node unavailable".to_owned()))?;
+        let mut client = AvaiControlClient::new(connect_rpc(&grpc_uri(&node)?, "avai").await?);
+        let edge = RpcEdge::new("avai", "query_capabilities", id, "", "");
+        let response = edge.response(
+            client
+                .query_capabilities(gmv_protocol::avai::v1::QueryCapabilitiesRequest::default())
+                .await,
+        )?;
+        edge.success();
+        Ok(response.image_inputs)
+    }
+
     pub async fn prepare_ai_upload(
         &self,
         operation_id: &str,
@@ -3053,12 +3075,35 @@ impl BusinessControl {
         content_type: &str,
         max_bytes: u64,
     ) -> GuardResult<AiUploadTicketSummary> {
+        self.prepare_ai_upload_on(operation_id, capability, content_type, max_bytes, "")
+            .await
+    }
+    pub(crate) async fn prepare_ai_upload_on(
+        &self,
+        operation_id: &str,
+        capability: &str,
+        content_type: &str,
+        max_bytes: u64,
+        target: &str,
+    ) -> GuardResult<AiUploadTicketSummary> {
         if operation_id.trim().is_empty() || capability.trim().is_empty() {
             return Err(GuardError::InvalidConfig(
                 "AI upload operation and capability are required".to_string(),
             ));
         }
-        let avai = self.select_node(NodeKind::Avai, capability)?;
+        let avai = if target.is_empty() {
+            self.select_node(NodeKind::Avai, capability)?
+        } else {
+            self.store
+                .get_node(target)
+                .filter(|n| {
+                    n.identity.kind == NodeKind::Avai
+                        && n.connection == ConnectionState::Connected
+                        && n.scheduling == SchedulingState::Enabled
+                        && n.capabilities.iter().any(|v| v == capability)
+                })
+                .ok_or_else(|| GuardError::NotFound("AVAI capability unavailable".into()))?
+        };
         let mut client = AvaiControlClient::new(connect_rpc(&grpc_uri(&avai)?, "avai").await?);
         let edge = RpcEdge::new(
             "avai",
@@ -3354,7 +3399,10 @@ impl BusinessControl {
                 resource_id: task_id.clone(),
                 capability: capability.clone(),
                 zone: avai.zone.clone(),
-                constraints: std::collections::HashMap::new(),
+                constraints: HashMap::from([(
+                    "expected_avai_node_id".into(),
+                    avai.identity.node_id.clone(),
+                )]),
             })?;
         if allocation.owner.node_id != avai.identity.node_id {
             return Err(GuardError::Conflict(
@@ -3459,6 +3507,23 @@ impl BusinessControl {
                 return Err(error);
             }
         };
+        if response.task_id == task_id
+            && matches!(
+                response.state(),
+                AiTaskState::Succeeded | AiTaskState::Failed | AiTaskState::Cancelled
+            )
+        {
+            // AVAI can return a durable terminal row on replay or queue rejection.
+            edge.success();
+            self.store.observe_ai(
+                &avai.identity,
+                &route_id,
+                &task_id,
+                response.state(),
+                &capability,
+            );
+            return Ok(self.query_ai(&task_id).await?.summary);
+        }
         if let Some(error) = non_empty_error(response.error) {
             edge.business_rejection(&error);
             fail_ai_allocation(
@@ -3476,26 +3541,31 @@ impl BusinessControl {
                 true,
             ));
         }
-        let summary_state = match AiTaskState::try_from(response.state) {
-            Ok(AiTaskState::Pending) => AiTaskSummaryState::Pending,
-            Ok(AiTaskState::Running) => AiTaskSummaryState::Running,
-            _ => {
-                edge.invalid_response("task_not_accepted");
-                compensate_avai_task_start(&mut avai_client, operation_id, &task_id).await;
-                fail_ai_allocation(
-                    &self.store,
-                    &lease_id,
-                    &route_id,
-                    &avai.identity.instance_id,
-                );
-                return Err(GuardError::Conflict(
-                    "avai task was not accepted".to_string(),
-                ));
-            }
-        };
+        let accepted = AiTaskState::try_from(response.state).unwrap_or(AiTaskState::Unspecified);
+        if response.task_id != task_id
+            || !matches!(accepted, AiTaskState::Running | AiTaskState::Pending)
+        {
+            edge.invalid_response("task_not_accepted");
+            compensate_avai_task_start(&mut avai_client, operation_id, &task_id).await;
+            fail_ai_allocation(
+                &self.store,
+                &lease_id,
+                &route_id,
+                &avai.identity.instance_id,
+            );
+            return Err(GuardError::Conflict(
+                "avai task was not accepted".to_string(),
+            ));
+        }
         edge.success();
+        self.store
+            .observe_ai(&avai.identity, &route_id, &task_id, accepted, &capability);
         if let Err(error) =
             LeaseService::new(self.store.clone()).confirm(&lease_id, &avai.identity.instance_id)
+            && self
+                .store
+                .get_lease(&lease_id)
+                .is_none_or(|l| l.state != LeaseState::Released)
         {
             compensate_avai_task_start(&mut avai_client, operation_id, &task_id).await;
             fail_ai_allocation(
@@ -3506,29 +3576,18 @@ impl BusinessControl {
             );
             return Err(error);
         }
-        if let Err(error) = RouteService::new(self.store.clone()).apply_snapshot(ResourceSnapshot {
-            owner: avai.identity.clone(),
-            generation: 1,
-            sequence: 1,
-            full: false,
-            resources: vec![SnapshotResource {
-                resource_id: task_id.clone(),
-                resource_type: "ai_task".to_string(),
-                route_id: Some(route_id.clone()),
-                lease_id: Some(lease_id.clone()),
-                route_state: RouteState::Running,
-                endpoints: Vec::new(),
-            }],
-        }) {
-            compensate_avai_task_start(&mut avai_client, operation_id, &task_id).await;
-            fail_ai_allocation(
-                &self.store,
-                &lease_id,
-                &route_id,
-                &avai.identity.instance_id,
-            );
-            return Err(error);
+        if let Some(mut route) = self.store.get_route(&route_id)
+            && route.state == RouteState::Allocated
+        {
+            route.state = RouteState::Running;
+            self.store.upsert_route(route);
         }
+        let summary_state = self
+            .store
+            .ai_observation(&route_id)
+            .map(|v| v.0)
+            .unwrap_or(accepted)
+            .into();
         Ok(AiTaskSummary {
             task_id: response.task_id,
             capability,
@@ -3548,12 +3607,19 @@ impl BusinessControl {
             .store
             .routes()
             .into_iter()
-            .find(|route| route.resource_id == task_id && route.state != RouteState::Closed)
+            .find(|route| route.resource_id == task_id)
             .ok_or_else(|| GuardError::NotFound(format!("AI task {task_id}")))?;
         let avai = self
             .store
             .get_node(&route.node_id)
+            .filter(|node| {
+                node.identity.instance_id == route.instance_id
+                    && node.identity.kind == NodeKind::Avai
+            })
             .ok_or_else(|| GuardError::NotFound(format!("node {}", route.node_id)))?;
+        if route.state == RouteState::Closed {
+            return Ok(self.query_ai(task_id).await?.summary);
+        }
         let avai_grpc = grpc_uri(&avai)?;
         let mut avai_client = AvaiControlClient::new(connect_rpc(&avai_grpc, "avai").await?);
         let request = CancelTaskRequest {
@@ -3576,36 +3642,32 @@ impl BusinessControl {
             task_id,
         );
         let response = edge.response(avai_client.cancel_task(request).await)?;
-        if let Some(error) = non_empty_error(response.error) {
-            edge.business_rejection(&error);
-            return Err(remote_error(
-                "avai",
-                "cancel_task",
-                error,
-                "avai_cancel_rejected",
-                "AI 任务取消失败，请检查目标节点状态后重试",
-                true,
-            ));
-        }
-        if response.state != AiTaskState::Cancelled as i32 {
-            edge.invalid_response("task_not_cancelled");
+        if response.state != AiTaskState::Cancelled as i32
+            || non_empty_error(response.error).is_some()
+        {
+            let actual = self.query_ai(task_id).await?.summary;
+            if matches!(
+                actual.state,
+                AiTaskSummaryState::Failed
+                    | AiTaskSummaryState::Succeeded
+                    | AiTaskSummaryState::Cancelled
+            ) {
+                edge.success();
+                return Ok(actual);
+            }
             return Err(GuardError::Conflict(
-                "avai task did not enter cancelled state".to_string(),
+                "AVAI cancellation not confirmed".into(),
             ));
         }
         edge.success();
-        if let Some(mut stored_route) = self.store.get_route(&route.route_id) {
-            stored_route.state = RouteState::Closed;
-            self.store.upsert_route(stored_route);
-        }
-        if let Some(lease) = self
-            .store
-            .leases()
-            .into_iter()
-            .find(|lease| lease.resource_id == task_id && lease.state == LeaseState::Confirmed)
-        {
-            let _ = LeaseService::new(self.store.clone())
-                .release(&lease.lease_id, &avai.identity.instance_id);
+        if !self.store.observe_ai(
+            &avai.identity,
+            &route.route_id,
+            task_id,
+            AiTaskState::Cancelled,
+            "",
+        ) {
+            return Ok(self.query_ai(task_id).await?.summary);
         }
         Ok(AiTaskSummary {
             task_id: task_id.to_string(),
@@ -3626,12 +3688,21 @@ impl BusinessControl {
             .store
             .routes()
             .into_iter()
-            .find(|route| route.resource_id == task_id)
+            .find(|route| {
+                route.resource_id == task_id
+                    && self
+                        .store
+                        .get_node(&route.node_id)
+                        .is_some_and(|n| n.identity.kind == NodeKind::Avai)
+            })
             .ok_or_else(|| GuardError::NotFound(format!("AI task {task_id}")))?;
         let avai = self
             .store
             .get_node(&route.node_id)
-            .filter(|node| node.identity.instance_id == route.instance_id)
+            .filter(|node| {
+                node.identity.instance_id == route.instance_id
+                    && node.connection == ConnectionState::Connected
+            })
             .ok_or_else(|| {
                 GuardError::Conflict(format!("AI task owner for {task_id} is unavailable"))
             })?;
@@ -3644,7 +3715,17 @@ impl BusinessControl {
                 })
                 .await,
         )?;
-        if let Some(error) = non_empty_error(response.error.clone()) {
+        if response.task_id != task_id
+            || (!response.route_id.is_empty() && response.route_id != route.route_id)
+        {
+            return Err(GuardError::Conflict("AVAI task identity mismatch".into()));
+        }
+        if let Some(error) = non_empty_error(response.error.clone())
+            && response.state != AiTaskState::Failed as i32
+        {
+            if error.code == "task_not_found" {
+                return Err(GuardError::NotFound(format!("AI task {task_id}")));
+            }
             edge.business_rejection(&error);
             return Err(remote_error(
                 "avai",
@@ -3655,29 +3736,27 @@ impl BusinessControl {
                 true,
             ));
         }
-        let state = match AiTaskState::try_from(response.state) {
-            Ok(AiTaskState::Pending) => AiTaskSummaryState::Pending,
-            Ok(AiTaskState::Running) => AiTaskSummaryState::Running,
-            Ok(AiTaskState::Succeeded) => AiTaskSummaryState::Succeeded,
-            Ok(AiTaskState::Failed) => AiTaskSummaryState::Failed,
-            Ok(AiTaskState::Cancelled) => AiTaskSummaryState::Cancelled,
-            _ => {
-                edge.invalid_response("unknown_task_state");
-                return Err(GuardError::Conflict(
-                    "avai returned an unknown task state".to_string(),
-                ));
-            }
-        };
-        let lease = self
+        let observed = AiTaskState::try_from(response.state).unwrap_or(AiTaskState::Unspecified);
+        if !self
             .store
-            .leases()
-            .into_iter()
-            .find(|lease| lease.resource_id == task_id);
+            .observe_ai(&avai.identity, &route.route_id, task_id, observed, "")
+        {
+            return Err(GuardError::Conflict(
+                "AVAI returned a stale or invalid task observation".into(),
+            ));
+        }
+        let state = observed.into();
+        let lease = self.store.leases().into_iter().find(|lease| {
+            lease.resource_id == task_id
+                && lease.route_id == route.route_id
+                && lease.instance_id == route.instance_id
+        });
         let typed = response.typed_result;
         let output = typed.as_ref().and_then(|result| result.output.as_ref());
         let actual_model = typed
             .as_ref()
-            .and_then(|result| result.actual_model.as_ref());
+            .and_then(|result| result.actual_model.as_ref())
+            .or(response.bound_model.as_ref());
         let result = output.and_then(|output| base::serde_json::from_slice(&output.json).ok());
         let semantic_result = typed
             .as_ref()
@@ -3697,11 +3776,13 @@ impl BusinessControl {
             });
         edge.success();
         Ok(AiTaskDetail {
+            elapsed_ms: response.elapsed_ms,
             summary: AiTaskSummary {
                 task_id: task_id.to_string(),
                 capability: lease
                     .as_ref()
                     .map(|lease| lease.stream_type.clone())
+                    .or_else(|| self.store.ai_observation(&route.route_id).map(|v| v.1))
                     .unwrap_or_default(),
                 model: actual_model
                     .map(|model| model.model_id.clone())

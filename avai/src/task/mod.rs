@@ -142,6 +142,8 @@ struct InsertOutcome {
 
 #[derive(Debug, Clone)]
 struct TaskRecord {
+    created_at_ms: i64,
+    terminal_at_ms: Option<i64>,
     task_id: String,
     idempotency_key: String,
     request_hash: String,
@@ -173,6 +175,17 @@ fn validate_request(
         return Err(TaskError::new(
             "capability_not_found",
             "requested capability is not advertised by this Avai node",
+        ));
+    }
+    if let Some(config) = &request.domain_config
+        && config.schema == "parking_roi_v1"
+        && (request.capability != "vehicle.detect"
+            || config.version != 1
+            || config.json.len() > 64 * 1024)
+    {
+        return Err(TaskError::new(
+            "invalid_parking_roi",
+            "parking calibration requires vehicle.detect and a bounded v1 configuration",
         ));
     }
     if request.source.is_none() {

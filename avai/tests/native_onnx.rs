@@ -221,6 +221,17 @@ async fn create_owned_task(
                 }),
                 task_id: task_id.to_string(),
                 capability: capability.to_string(),
+                domain_config: (capability == "vehicle.detect").then(|| {
+                    gmv_protocol::avai::v1::VersionedPayload {
+                        schema: "parking_roi_v1".into(),
+                        version: 1,
+                        json: br#"{"schema":"parking_roi_v1","version":1,"slots":[
+                            {"slot_id":"A","polygon":[[0,0],[0.9,0],[0.9,1],[0,1]]},
+                            {"slot_id":"B","polygon":[[0.9,0],[1,0],[1,1],[0.9,1]]}
+                        ]}"#
+                        .to_vec(),
+                    }
+                }),
                 expected_avai: Some(node.clone()),
                 source: Some(SourceSpec {
                     source: Some(source_spec::Source::OwnedImage(OwnedImageRef {
@@ -421,6 +432,45 @@ async fn native_onnx_cpu_acceptance_and_cooperative_termination() {
         .unwrap();
     assert!(result.semantic_output.is_none());
     assert_eq!(result.actual_model.unwrap().runtime, "onnx-cpu");
+    let before_mismatch = provider.lifetime_snapshot().admitted_jobs;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1920, 1080)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let large = png.into_inner();
+    std::fs::write(root.0.join("objects/oversize"), &large).unwrap();
+    create_owned_task(
+        &tasks,
+        &node,
+        "tensor.test",
+        "too-large",
+        "oversize",
+        &large,
+        11,
+    )
+    .await;
+    let rejected = base::tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let response = tasks
+                .query_task(QueryTaskRequest {
+                    task_id: "too-large".into(),
+                })
+                .await;
+            if response.state() == AiTaskState::Failed {
+                break response;
+            }
+            base::tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let reason = rejected.error.unwrap();
+    assert_eq!(reason.code, "model_input_contract_mismatch");
+    assert!(reason.message.contains("1920×1080") && reason.message.contains("1×1"));
+    assert_eq!(rejected.bound_model.unwrap().model_id, "add-rgb");
+    assert!(rejected.elapsed_ms.is_some());
+    assert!(rejected.typed_result.is_none());
+    assert_eq!(provider.lifetime_snapshot().admitted_jobs, before_mismatch);
     let failed_root = root.0.join("failed");
     std::fs::create_dir_all(&failed_root).unwrap();
     write_package(&failed_root, "failed", "model.onnx", 1, true);
@@ -785,6 +835,7 @@ async fn vehicle_detection_real_image() {
         ["image.metadata.inspect", "vehicle.detect"]
     );
     std::fs::write(root.0.join("objects").join(object_id), &input_bytes).unwrap();
+    let before = provider.lifetime_snapshot().admitted_jobs;
     create_owned_task(
         &tasks,
         &node,
@@ -802,6 +853,25 @@ async fn vehicle_detection_real_image() {
     assert_eq!(semantic.schema, "vehicle_detection_v1");
     let value: base::serde_json::Value = base::serde_json::from_slice(&semantic.json).unwrap();
     println!("vehicle result {value}");
+    assert_eq!(value["parking_summary"]["total"], 2);
+    assert_eq!(value["parking_summary"]["occupied"], 1);
+    assert_eq!(value["parking_summary"]["available"], 1);
+    create_owned_task(
+        &tasks,
+        &node,
+        "vehicle.detect",
+        "vehicle",
+        object_id,
+        &input_bytes,
+        10,
+    )
+    .await;
+    let replay = wait_for_task(&tasks, "vehicle").await;
+    assert_eq!(
+        replay.typed_result.unwrap().semantic_output.unwrap(),
+        semantic
+    );
+    assert_eq!(provider.lifetime_snapshot().admitted_jobs, before + 1);
     let items = value["items"].as_array().unwrap();
     assert_eq!(value["vehicle_count"], items.len());
     assert!(
