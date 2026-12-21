@@ -279,7 +279,7 @@ impl TaskManager {
         self.pause_after_admission().await;
         validate_request(&request, &self.identity, now_epoch_ms)?;
         let request_hash = request_hash(&request);
-        let capability = request_capability(&request);
+        let capability = request.capability.as_str();
         if !self
             .capabilities()
             .await
@@ -381,14 +381,12 @@ impl TaskManager {
             Ok(None) => QueryTaskResponse {
                 task_id: request.task_id,
                 state: AiTaskState::Failed as i32,
-                result: Vec::new(),
                 error: Some(error_detail("task_not_found", "task does not exist")),
                 typed_result: None,
             },
             Err(error) => QueryTaskResponse {
                 task_id: request.task_id,
                 state: AiTaskState::Failed as i32,
-                result: Vec::new(),
                 error: Some(error_detail(error.code, &error.message)),
                 typed_result: None,
             },

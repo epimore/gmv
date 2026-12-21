@@ -2102,7 +2102,6 @@ impl AvaiControl for FakeAvai {
         Ok(tonic::Response::new(QueryTaskResponse {
             task_id: request.into_inner().task_id,
             state: AiTaskState::Running as i32,
-            result: vec![],
             error: None,
             typed_result: None,
         }))

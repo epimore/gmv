@@ -18,128 +18,8 @@ struct LegacyStartReceiveRequest {
     preferred_endpoints: Vec<gmv_protocol::common::v1::Endpoint>,
 }
 
-#[derive(Clone, PartialEq, Message)]
-struct LegacyTypedCommand {
-    #[prost(string, tag = "1")]
-    command_id: String,
-    #[prost(int32, tag = "2")]
-    command_type: i32,
-    #[prost(int64, tag = "3")]
-    deadline_epoch_ms: i64,
-    #[prost(string, tag = "4")]
-    expected_manifest_revision: String,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct LegacyCommandReceipt {
-    #[prost(string, tag = "1")]
-    command_id: String,
-    #[prost(int32, tag = "2")]
-    state: i32,
-    #[prost(string, tag = "3")]
-    stable_error_code: String,
-    #[prost(bytes = "vec", tag = "4")]
-    result: Vec<u8>,
-    #[prost(int64, tag = "5")]
-    completed_at_epoch_ms: i64,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct LegacyComponentObservationV10 {
-    #[prost(uint32, tag = "10")]
-    avai_model_import_contract_version: u32,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct LegacyGmvCenterAgentHeartbeatV4 {
-    #[prost(int64, tag = "1")]
-    observed_at_epoch_ms: i64,
-    #[prost(string, tag = "2")]
-    current_revision: String,
-    #[prost(string, tag = "3")]
-    desired_revision: String,
-    #[prost(string, tag = "4")]
-    staged_revision: String,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct LegacyArtifactManifest {
-    #[prost(string, tag = "1")]
-    artifact_id: String,
-    #[prost(string, tag = "2")]
-    version: String,
-    #[prost(string, tag = "3")]
-    revision: String,
-    #[prost(int32, tag = "4")]
-    kind: i32,
-    #[prost(string, tag = "5")]
-    platform: String,
-    #[prost(string, tag = "6")]
-    architecture: String,
-    #[prost(uint64, tag = "9")]
-    content_size: u64,
-    #[prost(string, tag = "13")]
-    package_layout_version: String,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct LegacyDesiredState {
-    #[prost(string, tag = "1")]
-    assignment_id: String,
-    #[prost(string, tag = "2")]
-    channel: String,
-    #[prost(message, optional, tag = "3")]
-    artifact: Option<LegacyArtifactManifest>,
-    #[prost(int64, tag = "4")]
-    deadline_epoch_ms: i64,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct LegacyImportStagedModelRequest {
-    #[prost(message, optional, tag = "1")]
-    operation: Option<gmv_protocol::common::v1::OperationRef>,
-    #[prost(int64, tag = "2")]
-    deadline_epoch_ms: i64,
-    #[prost(string, tag = "3")]
-    stage_id: String,
-    #[prost(message, optional, tag = "4")]
-    expected_identity: Option<gmv_protocol::avai::model_management::v1::ModelIdentity>,
-    #[prost(string, tag = "5")]
-    expected_manifest_sha256: String,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct LegacyModelRef {
-    #[prost(string, tag = "1")]
-    model_id: String,
-    #[prost(string, tag = "2")]
-    version: String,
-    #[prost(string, tag = "3")]
-    runtime: String,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct LegacyModelActualObservation {
-    #[prost(string, tag = "1")]
-    component_id: String,
-    #[prost(uint32, tag = "2")]
-    contract_version: u32,
-    #[prost(int32, tag = "3")]
-    probe_state: i32,
-    #[prost(int64, tag = "4")]
-    collection_started_at_epoch_ms: i64,
-    #[prost(int64, tag = "5")]
-    collection_completed_at_epoch_ms: i64,
-    #[prost(int64, tag = "6")]
-    list_observed_at_epoch_ms: i64,
-    #[prost(string, tag = "7")]
-    stable_error_code: String,
-    #[prost(message, repeated, tag = "8")]
-    models: Vec<gmv_protocol::gmv_center_agent::v1::ModelActualRow>,
-}
-
 #[test]
-fn model_actual_assignment_marker_is_additive() {
+fn model_actual_assignment_marker_roundtrips() {
     use gmv_protocol::gmv_center_agent::v1::ModelActualObservation;
 
     let descriptor = descriptor();
@@ -150,7 +30,7 @@ fn model_actual_assignment_marker_is_additive() {
         Some(9)
     );
 
-    let legacy = LegacyModelActualObservation {
+    let mut observation = ModelActualObservation {
         component_id: "avai-1".into(),
         contract_version: 1,
         probe_state: 1,
@@ -159,16 +39,15 @@ fn model_actual_assignment_marker_is_additive() {
         list_observed_at_epoch_ms: 2,
         stable_error_code: String::new(),
         models: Vec::new(),
+        completed_model_assignment_id: String::new(),
     };
-    let decoded = ModelActualObservation::decode(legacy.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(decoded.completed_model_assignment_id, "");
-    let current = ModelActualObservation {
-        completed_model_assignment_id: "assignment-1".into(),
-        ..decoded
-    };
-    let old_reader =
-        LegacyModelActualObservation::decode(current.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(old_reader, legacy);
+    for assignment in ["", "assignment-1"] {
+        observation.completed_model_assignment_id = assignment.into();
+        assert_eq!(
+            ModelActualObservation::decode(observation.encode_to_vec().as_slice()).unwrap(),
+            observation
+        );
+    }
 }
 
 fn descriptor() -> FileDescriptorSet {
@@ -632,20 +511,14 @@ fn gmv_center_agent_contract_has_stable_identity_and_typed_commands() {
         descriptor_field_number(heartbeat, "model_actual_observation_contract_version"),
         Some(5)
     );
-    let legacy_heartbeat = LegacyGmvCenterAgentHeartbeatV4 {
-        observed_at_epoch_ms: 1,
-        current_revision: "current".into(),
-        desired_revision: "desired".into(),
-        staged_revision: "staged".into(),
-    };
-    let current_heartbeat = gmv_protocol::gmv_center_agent::v1::GmvCenterAgentHeartbeat::decode(
-        legacy_heartbeat.encode_to_vec().as_slice(),
-    )
-    .unwrap();
-    assert_eq!(
-        current_heartbeat.model_actual_observation_contract_version,
-        0
-    );
+    for (name, number) in [
+        ("observed_at_epoch_ms", 1),
+        ("current_revision", 2),
+        ("desired_revision", 3),
+        ("staged_revision", 4),
+    ] {
+        assert_eq!(descriptor_field_number(heartbeat, name), Some(number));
+    }
     let command = descriptor_message(gmv_center_agent, "TypedCommand");
     for (field, number) in [
         ("command_id", 1),
@@ -671,11 +544,18 @@ fn gmv_center_agent_contract_has_stable_identity_and_typed_commands() {
     assert!(descriptor_field_number(command, "argv").is_none());
 
     let receipt = descriptor_message(gmv_center_agent, "CommandReceipt");
+    assert!(descriptor_field_number(receipt, "result").is_none());
+    assert!(receipt.reserved_name.iter().any(|name| name == "result"));
+    assert!(
+        receipt
+            .reserved_range
+            .iter()
+            .any(|range| range.start() <= 4 && 4 < range.end())
+    );
     for (field, number) in [
         ("command_id", 1),
         ("state", 2),
         ("stable_error_code", 3),
-        ("result", 4),
         ("completed_at_epoch_ms", 5),
         ("operation_id", 6),
         ("component_id", 7),
@@ -1025,16 +905,16 @@ fn artifact_compatibility_contract_is_additive_typed_and_safe() {
 }
 
 #[test]
-fn artifact_compatibility_extension_is_wire_compatible() {
+fn bundle_and_component_artifacts_roundtrip_with_unknown_enum_values_preserved() {
     use gmv_protocol::gmv_center_agent::v1::{
         ArtifactArchitecture, ArtifactConfigCompatibility, ArtifactKind, ArtifactManifest,
         ArtifactPackageLayout, ArtifactPlatform, DesiredState,
     };
 
-    let legacy = LegacyDesiredState {
-        assignment_id: "assignment-legacy".to_string(),
+    let bundle = DesiredState {
+        assignment_id: "assignment-bundle".to_string(),
         channel: "stable".to_string(),
-        artifact: Some(LegacyArtifactManifest {
+        artifact: Some(ArtifactManifest {
             artifact_id: "gmv".to_string(),
             version: "1.0.0".to_string(),
             revision: "revision-1".to_string(),
@@ -1043,16 +923,15 @@ fn artifact_compatibility_extension_is_wire_compatible() {
             architecture: "x86_64".to_string(),
             content_size: 1024,
             package_layout_version: "v1".to_string(),
+            ..Default::default()
         }),
         deadline_epoch_ms: 10_000,
+        ..Default::default()
     };
-    let current = DesiredState::decode(legacy.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(current.assignment_id, "assignment-legacy");
-    assert!(current.target_component_id.is_empty());
-    let current_manifest = current.artifact.unwrap();
-    assert_eq!(current_manifest.kind, ArtifactKind::GmvBundle as i32);
-    assert_eq!(current_manifest.target_platform, 0);
-    assert!(current_manifest.compatible_component_ids.is_empty());
+    assert_eq!(
+        DesiredState::decode(bundle.encode_to_vec().as_slice()).unwrap(),
+        bundle
+    );
 
     let current = DesiredState {
         assignment_id: "assignment-current".to_string(),
@@ -1080,10 +959,10 @@ fn artifact_compatibility_extension_is_wire_compatible() {
         target_component_id: "stream".to_string(),
         ai_model: None,
     };
-    let legacy_view = LegacyDesiredState::decode(current.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(legacy_view.assignment_id, "assignment-current");
-    assert_eq!(legacy_view.deadline_epoch_ms, 20_000);
-    assert_eq!(legacy_view.artifact.unwrap().version, "2.10.0");
+    assert_eq!(
+        DesiredState::decode(current.encode_to_vec().as_slice()).unwrap(),
+        current
+    );
 
     let unknown = ArtifactManifest {
         kind: 99_999,
@@ -1102,7 +981,7 @@ fn artifact_compatibility_extension_is_wire_compatible() {
 }
 
 #[test]
-fn model_delivery_selector_and_correlation_are_additive_and_wire_compatible() {
+fn model_delivery_selector_and_correlation_roundtrip() {
     use gmv_protocol::{
         common::v1::{ModelDeliveryCorrelation, ModelVariantSelector},
         gmv_center_agent::v1::{AiModelDesired, DesiredState},
@@ -1149,15 +1028,16 @@ fn model_delivery_selector_and_correlation_are_additive_and_wire_compatible() {
         Some(11)
     );
 
-    let legacy_observation = LegacyComponentObservationV10 {
+    use gmv_protocol::gmv_center_agent::v1::ComponentObservation;
+    let observation = ComponentObservation {
         avai_model_import_contract_version: 1,
+        ai_model_delivery_contract_version: 1,
+        ..Default::default()
     };
-    let decoded_observation = gmv_protocol::gmv_center_agent::v1::ComponentObservation::decode(
-        legacy_observation.encode_to_vec().as_slice(),
-    )
-    .unwrap();
-    assert_eq!(decoded_observation.avai_model_import_contract_version, 1);
-    assert_eq!(decoded_observation.ai_model_delivery_contract_version, 0);
+    assert_eq!(
+        ComponentObservation::decode(observation.encode_to_vec().as_slice()).unwrap(),
+        observation
+    );
 
     let current = DesiredState {
         assignment_id: "assignment-1".into(),
@@ -1184,9 +1064,6 @@ fn model_delivery_selector_and_correlation_are_additive_and_wire_compatible() {
     };
     let decoded = DesiredState::decode(current.encode_to_vec().as_slice()).unwrap();
     assert_eq!(decoded, current);
-    let legacy = LegacyDesiredState::decode(current.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(legacy.assignment_id, "assignment-1");
-    assert_eq!(legacy.deadline_epoch_ms, 42);
 }
 
 #[test]
@@ -1254,46 +1131,12 @@ fn gmv_center_agent_typed_command_payloads_roundtrip() {
 }
 
 #[test]
-#[allow(deprecated)]
-fn gmv_center_agent_command_extension_is_wire_compatible() {
+fn gmv_center_agent_command_and_receipt_roundtrip() {
     use gmv_protocol::gmv_center_agent::v1::{
         CommandFailureReason, CommandReceipt, CommandResultArtifactRef, CommandState,
         CommandStepResult, CommandStepState, GmvCenterAgentCommandType, ServiceStopRequest,
         TypedCommand, typed_command,
     };
-
-    let legacy_command = LegacyTypedCommand {
-        command_id: "legacy-command".to_string(),
-        command_type: GmvCenterAgentCommandType::HealthSnapshot as i32,
-        deadline_epoch_ms: 1_000,
-        expected_manifest_revision: "manifest-1".to_string(),
-    };
-    let decoded = TypedCommand::decode(legacy_command.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(decoded.command_id, legacy_command.command_id);
-    assert_eq!(decoded.command_type, legacy_command.command_type);
-    assert_eq!(decoded.deadline_epoch_ms, legacy_command.deadline_epoch_ms);
-    assert_eq!(
-        decoded.expected_manifest_revision,
-        legacy_command.expected_manifest_revision
-    );
-    assert!(decoded.operation_id.is_empty());
-    assert!(decoded.component_id.is_empty());
-    assert!(decoded.request.is_none());
-
-    let legacy_receipt = LegacyCommandReceipt {
-        command_id: "legacy-command".to_string(),
-        state: CommandState::Succeeded as i32,
-        stable_error_code: String::new(),
-        result: b"legacy-result".to_vec(),
-        completed_at_epoch_ms: 1_100,
-    };
-    let decoded = CommandReceipt::decode(legacy_receipt.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(decoded.command_id, legacy_receipt.command_id);
-    assert_eq!(decoded.state, legacy_receipt.state);
-    assert_eq!(decoded.result, legacy_receipt.result);
-    assert!(decoded.operation_id.is_empty());
-    assert!(decoded.steps.is_empty());
-    assert!(decoded.result_artifact.is_none());
 
     let current_command = TypedCommand {
         command_id: "current-command".to_string(),
@@ -1306,20 +1149,14 @@ fn gmv_center_agent_command_extension_is_wire_compatible() {
         component_id: "guard".to_string(),
         request: Some(typed_command::Request::ServiceStop(ServiceStopRequest {})),
     };
-    let legacy_decoded =
-        LegacyTypedCommand::decode(current_command.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(legacy_decoded.command_id, current_command.command_id);
-    assert_eq!(legacy_decoded.command_type, current_command.command_type);
     assert_eq!(
-        legacy_decoded.expected_manifest_revision,
-        current_command.expected_manifest_revision
+        TypedCommand::decode(current_command.encode_to_vec().as_slice()).unwrap(),
+        current_command
     );
-
     let current_receipt = CommandReceipt {
         command_id: "current-command".to_string(),
         state: CommandState::Rejected as i32,
         stable_error_code: "manifest_mismatch".to_string(),
-        result: Vec::new(),
         completed_at_epoch_ms: 2_100,
         operation_id: "operation-2".to_string(),
         component_id: "guard".to_string(),
@@ -1342,13 +1179,9 @@ fn gmv_center_agent_command_extension_is_wire_compatible() {
         }),
         failure_reason: CommandFailureReason::ManifestMismatch as i32,
     };
-    let legacy_receipt_view =
-        LegacyCommandReceipt::decode(current_receipt.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(legacy_receipt_view.command_id, current_receipt.command_id);
-    assert_eq!(legacy_receipt_view.state, current_receipt.state);
     assert_eq!(
-        legacy_receipt_view.completed_at_epoch_ms,
-        current_receipt.completed_at_epoch_ms
+        CommandReceipt::decode(current_receipt.encode_to_vec().as_slice()).unwrap(),
+        current_receipt
     );
 }
 
@@ -1972,8 +1805,6 @@ fn avai_multisource_task_contract_is_additive_and_typed() {
     }
     let create = descriptor_message(avai, "CreateTaskRequest");
     for (field, number) in [
-        ("task_type", 3),
-        ("payload", 6),
         ("capability", 7),
         ("requested_model", 8),
         ("source", 9),
@@ -2004,7 +1835,20 @@ fn avai_multisource_task_contract_is_additive_and_typed() {
         assert_eq!(descriptor_field_number(result, field), Some(number));
     }
     let query = descriptor_message(avai, "QueryTaskResponse");
-    assert_eq!(descriptor_field_number(query, "result"), Some(3));
+    for (message, field, number) in [
+        (create, "task_type", 3),
+        (create, "payload", 6),
+        (query, "result", 3),
+    ] {
+        assert!(descriptor_field_number(message, field).is_none());
+        assert!(message.reserved_name.iter().any(|name| name == field));
+        assert!(
+            message
+                .reserved_range
+                .iter()
+                .any(|range| range.start() <= number && number < range.end())
+        );
+    }
     assert_eq!(descriptor_field_number(query, "typed_result"), Some(5));
     let prepare_upload = descriptor_message(avai, "PrepareImageUploadRequest");
     assert_eq!(
@@ -2055,29 +1899,17 @@ fn avai_multisource_task_contract_is_additive_and_typed() {
 }
 
 #[test]
-fn model_ref_revision_is_wire_compatible_with_legacy_callers() {
-    let legacy = LegacyModelRef {
-        model_id: "model-a".to_string(),
-        version: "1".to_string(),
-        runtime: "fake".to_string(),
-    };
-    let current =
-        gmv_protocol::avai::v1::ModelRef::decode(legacy.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(current.model_id, legacy.model_id);
-    assert_eq!(current.version, legacy.version);
-    assert_eq!(current.runtime, legacy.runtime);
-    assert!(current.revision.is_empty());
-
+fn model_ref_roundtrips_exact_revision() {
     let current = gmv_protocol::avai::v1::ModelRef {
         model_id: "model-a".to_string(),
         version: "1".to_string(),
         runtime: "fake".to_string(),
         revision: "rev-a".to_string(),
     };
-    let legacy = LegacyModelRef::decode(current.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(legacy.model_id, current.model_id);
-    assert_eq!(legacy.version, current.version);
-    assert_eq!(legacy.runtime, current.runtime);
+    assert_eq!(
+        gmv_protocol::avai::v1::ModelRef::decode(current.encode_to_vec().as_slice()).unwrap(),
+        current
+    );
 }
 
 #[test]
@@ -2348,11 +2180,13 @@ fn avai_local_model_management_is_typed_bounded_and_not_public_avai_control() {
             accelerator: "cpu".into(),
         }),
     };
-    let legacy =
-        LegacyImportStagedModelRequest::decode(current.encode_to_vec().as_slice()).unwrap();
-    assert_eq!(legacy.stage_id, "stage-1");
-    assert_eq!(legacy.deadline_epoch_ms, 42);
-    assert_eq!(legacy.expected_manifest_sha256, "ab".repeat(32));
+    assert_eq!(
+        gmv_protocol::avai::model_management::v1::ImportStagedModelRequest::decode(
+            current.encode_to_vec().as_slice()
+        )
+        .unwrap(),
+        current
+    );
 
     let forbidden = [
         "path",

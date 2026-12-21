@@ -20,10 +20,7 @@ use base::{
     sha2::{Digest, Sha256},
     tokio_util::sync::CancellationToken,
 };
-use base_db::{
-    dbx::{DatabasePoolConfig, sqlitex::SqliteConnectionConfig},
-    sqlx::Row,
-};
+use base_db::dbx::{DatabasePoolConfig, sqlitex::SqliteConnectionConfig};
 use ed25519_dalek::{Signer, SigningKey};
 use gmv_protocol::common::v1::ModelVariantSelector;
 
@@ -468,7 +465,7 @@ async fn repository_installs_immutable_revision_and_persists_state() {
     let installed = repository.get(&model_a).await.unwrap().unwrap();
     assert_eq!(installed.state, ModelState::Installed);
     assert!(installed.installed_path.join("model/model.bin").is_file());
-    let selected = installed.selected_variant.as_ref().unwrap();
+    let selected = &installed.selected_variant;
     assert_eq!(selected.runtime, "fake");
     assert_eq!(selected.artifact, "model/model.bin");
     assert_eq!(
@@ -500,82 +497,56 @@ async fn repository_installs_immutable_revision_and_persists_state() {
 }
 
 #[tokio::test]
-async fn repository_upgrades_legacy_selected_variant_schema_idempotently() {
-    let root = TestRoot::new("selected-variant-migration");
-    let database_path = root.path().join("avai.db");
-    let pool = base_db::dbx::sqlitex::build_sqlite_pool(
-        SqliteConnectionConfig::new(&database_path),
-        DatabasePoolConfig {
-            max_size: 1,
-            min_idle: Some(1),
-            ..Default::default()
-        },
+async fn immutable_revision_replay_requires_the_same_selected_variant() {
+    let root = TestRoot::new("variant-replay");
+    let database = root.path().join("avai.db");
+    let models = root.path().join("models");
+    let source = root.path().join("source");
+    write_package(&source, "model-a", "1", "rev-a");
+    let manifest_path = source.join("manifest.yaml");
+    let manifest = std::fs::read_to_string(&manifest_path).unwrap();
+    let variant = manifest
+        .split_once("variants:\n")
+        .unwrap()
+        .1
+        .split_once("resources:\n")
+        .unwrap()
+        .0;
+    let second = variant.replace("accelerator: cpu", "accelerator: gpu");
+    std::fs::write(
+        &manifest_path,
+        resign_manifest(&manifest.replace(variant, &format!("{second}{variant}"))),
     )
     .unwrap();
-    base_db::sqlx::query(
-        "CREATE TABLE avai_model_revision (\
-         model_id TEXT NOT NULL, version TEXT NOT NULL, revision TEXT NOT NULL,\
-         capabilities_json TEXT NOT NULL, runtime TEXT NOT NULL, installed_path TEXT NOT NULL,\
-         manifest_sha256 TEXT NOT NULL, memory_mb INTEGER NOT NULL, vram_mb INTEGER NOT NULL,\
-         max_batch INTEGER NOT NULL, self_tests_json TEXT NOT NULL, state INTEGER NOT NULL,\
-         active_generation INTEGER NULL, installed_at_ms INTEGER NOT NULL,\
-         activated_at_ms INTEGER NULL, last_error TEXT NULL,\
-         PRIMARY KEY(model_id, version, revision))",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    pool.close().await;
-
-    for _ in 0..2 {
-        let repository = ModelRepository::open(&database_path, &root.path().join("models"))
-            .await
-            .unwrap();
-        repository.close().await;
-    }
-
-    let pool = base_db::dbx::sqlitex::build_sqlite_pool(
-        SqliteConnectionConfig::new(&database_path),
-        DatabasePoolConfig {
-            max_size: 1,
-            min_idle: Some(1),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let columns = base_db::sqlx::query("PRAGMA table_info(avai_model_revision)")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
+    let mut selector = ModelVariantSelector {
+        runtime: "fake".into(),
+        runtime_contract_version: 1,
+        architecture: std::env::consts::ARCH.into(),
+        accelerator: "cpu".into(),
+    };
+    let cpu = verify_package_for_selector(&source, &policy(), &selector).unwrap();
+    selector.accelerator = "gpu".into();
+    let gpu = verify_package_for_selector(&source, &policy(), &selector).unwrap();
+    let repository = ModelRepository::open(&database, &models).await.unwrap();
+    let installed = repository.install(&cpu, 1).await.unwrap();
+    repository.close().await;
+    let repository = ModelRepository::open(&database, &models).await.unwrap();
     assert_eq!(
-        columns
-            .iter()
-            .filter(|row| row.get::<String, _>("name") == "selected_variant_json")
-            .count(),
-        1
+        repository.install(&gpu, 2).await.unwrap_err().code,
+        "model_revision_conflict"
     );
-    pool.close().await;
+    let replay = repository.install(&cpu, 3).await.unwrap();
+    assert_eq!(replay.selected_variant, installed.selected_variant);
+    assert_eq!(replay.selected_variant.accelerator, "cpu");
+    repository.close().await;
 }
 
 #[tokio::test]
-async fn legacy_ambiguous_selected_variant_recovery_fails_closed() {
-    let root = TestRoot::new("legacy-ambiguous-variant");
-    let repository =
-        ModelRepository::open(&root.path().join("avai.db"), &root.path().join("models"))
-            .await
-            .unwrap();
-    install_test_model(&repository, &root, "model-a", "1", "rev-a", &[CAPABILITY]).await;
+async fn installed_variant_is_required_and_never_inferred() {
+    let root = TestRoot::new("variant-required");
+    let repository = repository_with_models(&root).await;
     let model_a = identity("model-a", "1", "rev-a");
     let installed = repository.get(&model_a).await.unwrap().unwrap();
-    let manifest_path = installed.installed_path.join("manifest.yaml");
-    let manifest = std::fs::read_to_string(&manifest_path).unwrap();
-    let variant = format!(
-        "  - runtime: fake\n    runtime_contract_version: 1\n    architecture: {}\n    accelerator: cpu\n    artifact: model/model.bin\n",
-        std::env::consts::ARCH
-    );
-    let ambiguous = resign_manifest(&manifest.replace(&variant, &format!("{variant}{variant}")));
-    std::fs::write(&manifest_path, &ambiguous).unwrap();
-    let manifest_sha256 = format!("{:x}", Sha256::digest(ambiguous.as_bytes()));
     let pool = base_db::dbx::sqlitex::build_sqlite_pool(
         SqliteConnectionConfig::new(root.path().join("avai.db")),
         DatabasePoolConfig {
@@ -585,19 +556,35 @@ async fn legacy_ambiguous_selected_variant_recovery_fails_closed() {
         },
     )
     .unwrap();
+    assert!(
+        base_db::sqlx::query(
+            "UPDATE avai_model_revision SET selected_variant_json=NULL WHERE model_id='model-a'"
+        )
+        .execute(&pool)
+        .await
+        .is_err()
+    );
+    let mut variant = base::serde_json::to_value(&installed.selected_variant).unwrap();
+    variant.as_object_mut().unwrap().remove("artifact_size");
+    for invalid in [variant.to_string(), "not-json".into()] {
+        base_db::sqlx::query(
+            "UPDATE avai_model_revision SET selected_variant_json=? WHERE model_id='model-a'",
+        )
+        .bind(invalid)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(repository.get(&model_a).await.is_err());
+    }
+    let mut tampered = installed.selected_variant;
+    tampered.artifact_size = 0;
     base_db::sqlx::query(
-        "UPDATE avai_model_revision SET selected_variant_json=NULL, manifest_sha256=? \
-         WHERE model_id=? AND version=? AND revision=?",
+        "UPDATE avai_model_revision SET selected_variant_json=? WHERE model_id='model-a'",
     )
-    .bind(manifest_sha256)
-    .bind(&model_a.model_id)
-    .bind(&model_a.version)
-    .bind(&model_a.revision)
+    .bind(base::serde_json::to_string(&tampered).unwrap())
     .execute(&pool)
     .await
     .unwrap();
-    pool.close().await;
-
     let manager = ModelManager::open(
         repository.clone(),
         vec![Arc::new(FakeRuntimeProvider::new(
@@ -610,8 +597,9 @@ async fn legacy_ambiguous_selected_variant_recovery_fails_closed() {
     .unwrap();
     assert_eq!(
         manager.preload(&model_a, 1).await.unwrap_err().code,
-        "model_selected_variant_ambiguous"
+        "model_package_changed"
     );
+    pool.close().await;
     repository.close().await;
 }
 

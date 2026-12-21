@@ -252,7 +252,7 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
     .await
     .map_err(external_error)?;
     let snapshot = manager.resource_snapshot().await;
-    let rpc = AvaiControlRpc::new_managed(manager.clone(), uploads.clone());
+    let rpc = AvaiControlRpc::new(manager.clone(), uploads.clone());
     let metrics_rpc = rpc.clone();
     let metrics_observability = observability.clone();
     let mut reporter =

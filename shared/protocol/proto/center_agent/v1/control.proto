@@ -421,7 +421,8 @@ message CommandReceipt {
   string command_id = 1;
   CommandState state = 2;
   string stable_error_code = 3;
-  bytes result = 4 [deprecated = true];
+  reserved 4;
+  reserved "result";
   int64 completed_at_epoch_ms = 5;
   string operation_id = 6;
   string component_id = 7;

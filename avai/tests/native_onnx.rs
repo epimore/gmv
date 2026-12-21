@@ -294,7 +294,7 @@ async fn native_onnx_cpu_acceptance_and_cooperative_termination() {
         .unwrap();
     let installed = repository.install(&package, 1).await.unwrap();
     assert_eq!(
-        installed.selected_variant.as_ref().unwrap().artifact_sha256,
+        installed.selected_variant.artifact_sha256,
         format!(
             "{:x}",
             base::sha2::Sha256::digest(
@@ -963,8 +963,8 @@ async fn vision_result_v1_open_model_regression() {
     .await;
     let task = wait_for_task(&tasks, "vision").await;
     let result = task.typed_result.unwrap();
-    assert_eq!(task.result, result.output.unwrap().json);
-    let raw: base::serde_json::Value = base::serde_json::from_slice(&task.result).unwrap();
+    let raw: base::serde_json::Value =
+        base::serde_json::from_slice(&result.output.unwrap().json).unwrap();
     let expected: base::serde_json::Value =
         base::serde_json::from_slice(&std::fs::read(source.join("tests/expected.json")).unwrap())
             .unwrap();

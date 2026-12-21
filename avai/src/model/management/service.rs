@@ -327,15 +327,13 @@ fn model_snapshot(
     error: Option<ErrorDetail>,
     observed_at_epoch_ms: i64,
 ) -> ModelSnapshot {
-    let selected_variant = model
-        .selected_variant
-        .as_ref()
-        .map(|variant| ModelVariantSelector {
-            runtime: variant.runtime.clone(),
-            runtime_contract_version: variant.runtime_contract_version,
-            architecture: variant.architecture.clone(),
-            accelerator: variant.accelerator.clone(),
-        });
+    let variant = &model.selected_variant;
+    let selected_variant = Some(ModelVariantSelector {
+        runtime: variant.runtime.clone(),
+        runtime_contract_version: variant.runtime_contract_version,
+        architecture: variant.architecture.clone(),
+        accelerator: variant.accelerator.clone(),
+    });
     ModelSnapshot {
         identity: Some(RpcModelIdentity {
             model_id: model.identity.model_id,

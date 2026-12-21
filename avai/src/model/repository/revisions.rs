@@ -12,12 +12,14 @@ impl ModelRepository {
         now_epoch_ms: i64,
     ) -> ModelResult<InstalledModel> {
         if let Some(existing) = self.get(&package.manifest.metadata).await? {
-            if existing.manifest_sha256 == package.manifest_sha256 {
+            if existing.manifest_sha256 == package.manifest_sha256
+                && existing.selected_variant == SelectedRuntimeVariant::from_verified(package)?
+            {
                 return Ok(existing);
             }
             return Err(ModelError::new(
                 "model_revision_conflict",
-                "immutable model revision already exists with different content",
+                "immutable model revision already exists with different content or variant",
             ));
         }
         let identity = &package.manifest.metadata;
@@ -305,7 +307,7 @@ fn decode_model(row: base_db::sqlx::sqlite::SqliteRow) -> ModelResult<InstalledM
     let vram_mb: i64 = row.try_get("vram_mb").map_err(decode_error)?;
     let max_batch: i64 = row.try_get("max_batch").map_err(decode_error)?;
     let active_generation: Option<i64> = row.try_get("active_generation").map_err(decode_error)?;
-    let selected_variant_json: Option<String> =
+    let selected_variant_json: String =
         row.try_get("selected_variant_json").map_err(decode_error)?;
     Ok(InstalledModel {
         identity: ModelIdentity {
@@ -316,12 +318,8 @@ fn decode_model(row: base_db::sqlx::sqlite::SqliteRow) -> ModelResult<InstalledM
         capabilities: base::serde_json::from_str(&capabilities_json)
             .map_err(|error| ModelError::io("parse model capabilities", error))?,
         runtime: row.try_get("runtime").map_err(decode_error)?,
-        selected_variant: selected_variant_json
-            .map(|json| {
-                base::serde_json::from_str(&json)
-                    .map_err(|error| ModelError::io("parse selected model variant", error))
-            })
-            .transpose()?,
+        selected_variant: base::serde_json::from_str(&selected_variant_json)
+            .map_err(|error| ModelError::io("parse selected model variant", error))?,
         installed_path: PathBuf::from(
             row.try_get::<String, _>("installed_path")
                 .map_err(decode_error)?,

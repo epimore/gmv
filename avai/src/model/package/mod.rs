@@ -120,11 +120,17 @@ pub struct SelectedRuntimeVariant {
     pub accelerator: String,
     pub artifact: String,
     pub artifact_sha256: String,
-    #[serde(default)]
     pub artifact_size: u64,
 }
 
 impl SelectedRuntimeVariant {
+    pub(crate) fn matches_selector(&self, selector: &ModelVariantSelector) -> bool {
+        self.runtime == selector.runtime
+            && self.runtime_contract_version == selector.runtime_contract_version
+            && self.architecture == selector.architecture
+            && self.accelerator == selector.accelerator
+    }
+
     pub(crate) fn from_verified(package: &VerifiedModelPackage) -> ModelResult<Self> {
         let artifact = safe_relative_path(&package.selected_variant.artifact)?;
         let file = package
@@ -175,66 +181,44 @@ pub(crate) fn load_installed_execution_contract(
             "installed model execution metadata no longer matches durable metadata",
         ));
     }
-    let selected_variant = match &model.selected_variant {
-        Some(selected) => {
-            if selected.version != 1 || selected.runtime != model.runtime {
-                return Err(ModelError::new(
-                    "model_selected_variant_invalid",
-                    "persisted selected variant is invalid",
-                ));
-            }
-            let matches = manifest.variants.iter().any(|variant| {
-                variant.runtime == selected.runtime
-                    && variant.runtime_contract_version == selected.runtime_contract_version
-                    && variant.architecture == selected.architecture
-                    && variant.accelerator == selected.accelerator
-                    && variant.artifact == selected.artifact
-            });
-            if !matches {
-                return Err(ModelError::new(
-                    "model_package_changed",
-                    "persisted selected variant no longer matches the immutable manifest",
-                ));
-            }
-            let declared_size = manifest
-                .files
-                .iter()
-                .find(|file| file.path == selected.artifact)
-                .map(|file| file.size)
-                .ok_or_else(|| {
-                    ModelError::new(
-                        "model_package_changed",
-                        "persisted selected artifact is not hash-declared",
-                    )
-                })?;
-            if selected.artifact_size != 0 && selected.artifact_size != declared_size {
-                return Err(ModelError::new(
-                    "model_package_changed",
-                    "persisted selected artifact size does not match the immutable manifest",
-                ));
-            }
-            selected.clone()
-        }
-        None => {
-            let mut matches = manifest
-                .variants
-                .iter()
-                .filter(|variant| variant.runtime == model.runtime);
-            let variant = matches.next().ok_or_else(|| {
-                ModelError::new(
-                    "model_selected_variant_missing",
-                    "legacy model has no matching runtime variant",
-                )
-            })?;
-            if matches.next().is_some() {
-                return Err(ModelError::new(
-                    "model_selected_variant_ambiguous",
-                    "legacy model runtime maps to multiple manifest variants",
-                ));
-            }
-            selected_from_manifest(&manifest, variant)?
-        }
-    };
+    let selected = &model.selected_variant;
+    if selected.version != 1 || selected.runtime != model.runtime {
+        return Err(ModelError::new(
+            "model_selected_variant_invalid",
+            "persisted selected variant is invalid",
+        ));
+    }
+    let matches = manifest.variants.iter().any(|variant| {
+        variant.runtime == selected.runtime
+            && variant.runtime_contract_version == selected.runtime_contract_version
+            && variant.architecture == selected.architecture
+            && variant.accelerator == selected.accelerator
+            && variant.artifact == selected.artifact
+    });
+    if !matches {
+        return Err(ModelError::new(
+            "model_package_changed",
+            "persisted selected variant no longer matches the immutable manifest",
+        ));
+    }
+    let declared_size = manifest
+        .files
+        .iter()
+        .find(|file| file.path == selected.artifact)
+        .map(|file| file.size)
+        .ok_or_else(|| {
+            ModelError::new(
+                "model_package_changed",
+                "persisted selected artifact is not hash-declared",
+            )
+        })?;
+    if selected.artifact_size != declared_size {
+        return Err(ModelError::new(
+            "model_package_changed",
+            "persisted selected artifact size does not match the immutable manifest",
+        ));
+    }
+    let selected_variant = selected.clone();
     verify_installed_file(
         model,
         &manifest,
@@ -271,36 +255,6 @@ pub(crate) fn load_installed_execution_contract(
         selected_variant,
         execution: manifest.execution,
         self_tests: manifest.self_test,
-    })
-}
-
-fn selected_from_manifest(
-    manifest: &ModelPackageManifest,
-    variant: &RuntimeVariant,
-) -> ModelResult<SelectedRuntimeVariant> {
-    let artifact = safe_relative_path(&variant.artifact)?;
-    let file = manifest
-        .files
-        .iter()
-        .find(|file| safe_relative_path(&file.path).is_ok_and(|path| path == artifact))
-        .ok_or_else(|| {
-            ModelError::new(
-                "model_package_changed",
-                "selected model artifact is not hash-declared",
-            )
-        })?;
-    Ok(SelectedRuntimeVariant {
-        version: 1,
-        runtime: variant.runtime.clone(),
-        runtime_contract_version: variant.runtime_contract_version,
-        architecture: variant.architecture.clone(),
-        accelerator: variant.accelerator.clone(),
-        artifact: variant.artifact.clone(),
-        artifact_sha256: file
-            .sha256
-            .trim_start_matches("sha256:")
-            .to_ascii_lowercase(),
-        artifact_size: file.size,
     })
 }
 

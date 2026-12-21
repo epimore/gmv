@@ -16,10 +16,10 @@ service AvaiControl {
 message CreateTaskRequest {
   gmv.common.v1.OperationRef operation = 1;
   string task_id = 2;
-  string task_type = 3;
+  reserved 3, 6;
+  reserved "task_type", "payload";
   string route_id = 4;
   gmv.common.v1.NodeIdentity expected_avai = 5;
-  bytes payload = 6;
   string capability = 7;
   ModelRef requested_model = 8;
   SourceSpec source = 9;
@@ -51,7 +51,8 @@ message QueryTaskRequest {
 message QueryTaskResponse {
   string task_id = 1;
   AiTaskState state = 2;
-  bytes result = 3;
+  reserved 3;
+  reserved "result";
   gmv.common.v1.ErrorDetail error = 4;
   AiTaskResult typed_result = 5;
 }

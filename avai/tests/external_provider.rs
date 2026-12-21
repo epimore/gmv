@@ -1417,7 +1417,6 @@ async fn task_manager_owned_image_uses_external_provider_and_local_actual_model(
     let terminal = wait_terminal(&tasks, "external-owned").await;
     assert_eq!(terminal.state, AiTaskState::Succeeded as i32);
     let result = terminal.typed_result.unwrap();
-    assert_eq!(terminal.result, RESULT);
     assert_eq!(result.output.unwrap().json, RESULT);
     let semantic = result.semantic_output.unwrap();
     assert_eq!(semantic.schema, "vision_result_v1");

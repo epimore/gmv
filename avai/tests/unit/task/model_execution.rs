@@ -380,7 +380,7 @@ async fn live_capabilities_gate_queries_uploads_and_tasks_across_health_changes(
     )
     .await
     .unwrap();
-    let rpc = AvaiControlRpc::new_managed(tasks.clone(), uploads.clone());
+    let rpc = AvaiControlRpc::new(tasks.clone(), uploads.clone());
     let query = || async {
         rpc.query_capabilities(tonic::Request::new(Default::default()))
             .await
@@ -400,6 +400,23 @@ async fn live_capabilities_gate_queries_uploads_and_tasks_across_health_changes(
         deadline_epoch_ms: now_epoch_ms() + 60_000,
     };
     let request = task_request(&root, "dynamic-task", CAPABILITY, None, 0);
+    for (code, mut invalid) in [
+        ("task_expired", request.clone()),
+        ("stale_instance", request.clone()),
+        ("invalid_source", request.clone()),
+    ] {
+        match code {
+            "task_expired" => invalid.deadline_epoch_ms = 1,
+            "stale_instance" => invalid.expected_avai.as_mut().unwrap().instance_id = "old".into(),
+            _ => invalid.source = None,
+        }
+        let response = rpc
+            .create_task(tonic::Request::new(invalid))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.error.unwrap().code, code);
+    }
     assert_eq!(query().await, [BUILTIN_CAPABILITY]);
     install_model(
         &repository,
@@ -1095,49 +1112,22 @@ async fn managed_results_are_bounded_valid_json_and_builtin_conflicts_fail_close
 }
 
 #[tokio::test]
-async fn exact_legacy_task_schema_upgrades_idempotently_and_preserves_rows() {
-    let root = TestRoot::new("legacy-schema");
+async fn task_schema_reopens_with_nullable_execution_binding() {
+    let root = TestRoot::new("task-reopen");
+    let rt = runtime("task-schema");
+    let tasks = TaskManager::open(node_identity(), task_config(&root, 1, 1024), &rt)
+        .await
+        .unwrap();
+    tasks.close_and_wait().await.unwrap();
     let pool = open_sqlite(&root.database_path()).await;
-    base_db::sqlx::query(
-        "CREATE TABLE avai_task (\
-         task_id TEXT PRIMARY KEY NOT NULL,\
-         idempotency_key TEXT NOT NULL UNIQUE,\
-         request_hash TEXT NOT NULL,\
-         request BLOB NOT NULL,\
-         capability TEXT NOT NULL,\
-         route_id TEXT NOT NULL,\
-         state INTEGER NOT NULL,\
-         result BLOB NULL,\
-         error_code TEXT NULL,\
-         error_message TEXT NULL,\
-         created_at_ms INTEGER NOT NULL,\
-         updated_at_ms INTEGER NOT NULL,\
-         terminal_at_ms INTEGER NULL\
-         )",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    base_db::sqlx::query(
-        "INSERT INTO avai_task(task_id,idempotency_key,request_hash,request,capability,route_id,state,created_at_ms,updated_at_ms,terminal_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?)",
-    )
-    .bind("legacy-task")
-    .bind("legacy-idempotency")
-    .bind("legacy-hash")
-    .bind(Vec::<u8>::new())
-    .bind(BUILTIN_CAPABILITY)
-    .bind("")
-    .bind(AiTaskState::Succeeded as i32)
-    .bind(1_i64)
-    .bind(2_i64)
-    .bind(2_i64)
-    .execute(&pool)
-    .await
-    .unwrap();
+    let task = task_request(&root, "unbound", BUILTIN_CAPABILITY, None, 0);
+    insert_raw_task(&pool, &task, AiTaskState::Cancelled, None).await;
+    let bound = task_request(&root, "bound", BUILTIN_CAPABILITY, None, 0);
+    insert_raw_task(&pool, &bound, AiTaskState::Succeeded, Some(b"binding")).await;
     pool.close().await;
 
     for pass in 0..2 {
-        let task_runtime = runtime(&format!("legacy-schema-{pass}"));
+        let task_runtime = runtime(&format!("task-reopen-{pass}"));
         let tasks = TaskManager::open(node_identity(), task_config(&root, 1, 1024), &task_runtime)
             .await
             .unwrap();
@@ -1157,19 +1147,26 @@ async fn exact_legacy_task_schema_upgrades_idempotently_and_preserves_rows() {
     );
     let row =
         base_db::sqlx::query("SELECT state, execution_binding FROM avai_task WHERE task_id=?")
-            .bind("legacy-task")
+            .bind("unbound")
             .fetch_one(&pool)
             .await
             .unwrap();
     assert_eq!(
         row.try_get::<i32, _>("state").unwrap(),
-        AiTaskState::Succeeded as i32
+        AiTaskState::Cancelled as i32
     );
     assert!(
         row.try_get::<Option<Vec<u8>>, _>("execution_binding")
             .unwrap()
             .is_none()
     );
+    let binding: Vec<u8> = base_db::sqlx::query_scalar(
+        "SELECT execution_binding FROM avai_task WHERE task_id='bound'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(binding, b"binding");
     pool.close().await;
 }
 

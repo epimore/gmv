@@ -370,13 +370,7 @@ impl MutationCommand {
             } => match service.repository.get(identity).await? {
                 Some(model)
                     if model.manifest_sha256.eq_ignore_ascii_case(manifest_sha256)
-                        && model.selected_variant.as_ref().is_some_and(|selected| {
-                            selected.runtime == selector.runtime
-                                && selected.runtime_contract_version
-                                    == selector.runtime_contract_version
-                                && selected.architecture == selector.architecture
-                                && selected.accelerator == selector.accelerator
-                        }) =>
+                        && model.selected_variant.matches_selector(selector) =>
                 {
                     Ok(true)
                 }
@@ -446,13 +440,8 @@ impl MutationCommand {
                     return if existing
                         .manifest_sha256
                         .eq_ignore_ascii_case(&manifest_sha256)
-                        && existing.selected_variant.as_ref().is_some_and(|selected| {
-                            selected.runtime == selector.runtime
-                                && selected.runtime_contract_version
-                                    == selector.runtime_contract_version
-                                && selected.architecture == selector.architecture
-                                && selected.accelerator == selector.accelerator
-                        }) {
+                        && existing.selected_variant.matches_selector(&selector)
+                    {
                         Ok(())
                     } else {
                         Err(ModelError::new(

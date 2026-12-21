@@ -11,7 +11,7 @@ use std::{
 
 use base_db::{
     dbx::{DatabasePoolConfig, sqlitex::SqliteConnectionConfig},
-    sqlx::{Row, SqlitePool},
+    sqlx::SqlitePool,
 };
 
 use super::{
@@ -54,7 +54,7 @@ pub struct InstalledModel {
     pub runtime: String,
     pub installed_path: PathBuf,
     pub manifest_sha256: String,
-    pub selected_variant: Option<SelectedRuntimeVariant>,
+    pub selected_variant: SelectedRuntimeVariant,
     pub resources: super::ResourceHints,
     pub self_tests: Vec<super::SelfTestCase>,
     pub state: ModelState,
@@ -150,6 +150,7 @@ impl ModelRepository {
              revision TEXT NOT NULL,\
              capabilities_json TEXT NOT NULL,\
              runtime TEXT NOT NULL,\
+             selected_variant_json TEXT NOT NULL,\
              installed_path TEXT NOT NULL,\
              manifest_sha256 TEXT NOT NULL,\
              memory_mb INTEGER NOT NULL,\
@@ -167,7 +168,6 @@ impl ModelRepository {
         .execute(&pool)
         .await
         .map_err(|error| ModelError::io("initialize model schema", error))?;
-        ensure_selected_variant_column(&pool).await?;
         base_db::sqlx::query(
             "CREATE TABLE IF NOT EXISTS avai_model_capability_slot (\
              capability TEXT NOT NULL PRIMARY KEY,\
@@ -211,26 +211,6 @@ impl ModelRepository {
     pub async fn close(&self) {
         self.pool.close().await;
     }
-}
-
-async fn ensure_selected_variant_column(pool: &SqlitePool) -> ModelResult<()> {
-    let columns = base_db::sqlx::query("PRAGMA table_info(avai_model_revision)")
-        .fetch_all(pool)
-        .await
-        .map_err(|error| ModelError::io("inspect model schema", error))?;
-    if columns.iter().any(|row| {
-        row.try_get::<String, _>("name")
-            .is_ok_and(|name| name == "selected_variant_json")
-    }) {
-        return Ok(());
-    }
-    base_db::sqlx::query(
-        "ALTER TABLE avai_model_revision ADD COLUMN selected_variant_json TEXT NULL",
-    )
-    .execute(pool)
-    .await
-    .map_err(|error| ModelError::io("migrate selected model variant", error))?;
-    Ok(())
 }
 
 fn decode_error(error: impl std::fmt::Display) -> ModelError {

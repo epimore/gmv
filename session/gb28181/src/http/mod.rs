@@ -29,7 +29,6 @@ pub struct Http {
     #[serde(default)]
     pub tls: HttpTlsConf,
     #[serde(default)]
-    #[serde(alias = "image_source_uds")]
     pub image_source_local: ImageSourceLocalConf,
 }
 
@@ -339,6 +338,25 @@ mod tests {
             };
             assert!(conf.public_endpoint().is_err());
         }
+    }
+
+    #[test]
+    fn image_source_uses_only_local_settings() {
+        let defaults: Http = base::serde_yaml::from_str("{}").unwrap();
+        let obsolete: Http =
+            base::serde_yaml::from_str("image_source_uds: {socket_path: /obsolete}").unwrap();
+        assert_eq!(
+            obsolete.image_source_local.socket_path,
+            defaults.image_source_local.socket_path
+        );
+        let conf: Http = base::serde_yaml::from_str(
+            "image_source_uds: {enabled: true}\nimage_source_local: {enabled: false, socket_path: ./run/custom.sock}"
+        ).unwrap();
+        assert!(!conf.image_source_local.enabled);
+        assert_eq!(
+            conf.image_source_local.socket_path,
+            std::path::Path::new("./run/custom.sock")
+        );
     }
 
     #[test]

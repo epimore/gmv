@@ -3422,10 +3422,8 @@ impl BusinessControl {
                 idempotency_key: operation_id.to_string(),
             }),
             task_id: task_id.clone(),
-            task_type: capability.clone(),
             route_id: route_id.clone(),
             expected_avai: Some(proto_identity(&avai.identity)),
-            payload: Vec::new(),
             capability: capability.clone(),
             requested_model: None,
             source: Some(source),
@@ -3433,14 +3431,13 @@ impl BusinessControl {
             deadline_epoch_ms,
         };
         base::log::debug!(
-            "guard rpc client outbound: method=avai_control.create_task, node={}, req: operation={:?}, task_id={}, task_type={}, route_id={}, expected_avai={:?}, payload_bytes={}",
+            "guard rpc client outbound: method=avai_control.create_task, node={}, req: operation={:?}, task_id={}, capability={}, route_id={}, expected_avai={:?}",
             avai.identity.node_id,
             request.operation,
             request.task_id,
-            request.task_type,
+            request.capability,
             request.route_id,
-            request.expected_avai,
-            request.payload.len()
+            request.expected_avai
         );
         let edge = RpcEdge::new(
             "avai",
@@ -3681,11 +3678,7 @@ impl BusinessControl {
         let actual_model = typed
             .as_ref()
             .and_then(|result| result.actual_model.as_ref());
-        let result_bytes =
-            output.map_or(response.result.as_slice(), |output| output.json.as_slice());
-        let result = (!result_bytes.is_empty())
-            .then(|| base::serde_json::from_slice(result_bytes).ok())
-            .flatten();
+        let result = output.and_then(|output| base::serde_json::from_slice(&output.json).ok());
         let semantic_result = typed
             .as_ref()
             .and_then(|result| result.semantic_output.as_ref())

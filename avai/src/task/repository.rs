@@ -12,15 +12,9 @@ impl TaskRecord {
 
     pub(super) fn query_response(self) -> QueryTaskResponse {
         let error = self.error_detail();
-        let result = self
-            .result
-            .as_ref()
-            .and_then(|result| result.output.as_ref())
-            .map_or_else(Vec::new, |output| output.json.clone());
         QueryTaskResponse {
             task_id: self.task_id,
             state: self.state as i32,
-            result,
             error,
             typed_result: self.result,
         }
@@ -98,20 +92,6 @@ impl TaskRepository {
         .execute(&pool)
         .await
         .map_err(|error| TaskError::internal("initialize_schema", error))?;
-        let columns = base_db::sqlx::query("PRAGMA table_info(avai_task)")
-            .fetch_all(&pool)
-            .await
-            .map_err(|error| TaskError::internal("inspect_schema", error))?;
-        let has_execution_binding = columns.iter().any(|row| {
-            row.try_get::<String, _>("name")
-                .is_ok_and(|name| name == "execution_binding")
-        });
-        if !has_execution_binding {
-            base_db::sqlx::query("ALTER TABLE avai_task ADD COLUMN execution_binding BLOB NULL")
-                .execute(&pool)
-                .await
-                .map_err(|error| TaskError::internal("upgrade_execution_binding", error))?;
-        }
         Ok(Self {
             pool,
             observability,
@@ -171,7 +151,7 @@ impl TaskRepository {
         .bind(&operation.idempotency_key)
         .bind(request_hash)
         .bind(encoded)
-        .bind(request_capability(request))
+        .bind(&request.capability)
         .bind(&request.route_id)
         .bind(AiTaskState::Pending as i32)
         .bind(now_epoch_ms)
@@ -207,7 +187,7 @@ impl TaskRepository {
                 idempotency_key: operation.idempotency_key.clone(),
                 request_hash: request_hash.to_string(),
                 request: request.encode_to_vec(),
-                capability: request_capability(request).to_string(),
+                capability: request.capability.clone(),
                 route_id: request.route_id.clone(),
                 state: AiTaskState::Pending,
                 execution_binding: None,

@@ -1,24 +1,17 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use base_rpc::RpcChannelConfig;
 use gmv_protocol::avai::v1::{
-    AiTaskState, CancelTaskRequest, CancelTaskResponse, CreateTaskRequest, CreateTaskResponse,
+    CancelTaskRequest, CancelTaskResponse, CreateTaskRequest, CreateTaskResponse,
     FinalizeImageUploadRequest, FinalizeImageUploadResponse, PrepareImageUploadRequest,
     PrepareImageUploadResponse, QueryCapabilitiesRequest, QueryCapabilitiesResponse,
     QueryTaskRequest, QueryTaskResponse, avai_control_server::AvaiControl,
 };
-use gmv_protocol::common::v1::{
-    Endpoint, EndpointMode, ErrorDetail, NodeIdentity, NodeKind, OperationRef, PageResponse,
-    ResourceRef,
-};
-use gmv_protocol::guard::v1::{
-    EventPriority, NodeEvent, NodeResourceSnapshot, NodeToGuardMessage, RegisterNodeRequest,
-    ResourceReport, ResourceState, node_to_guard_message,
-};
+use gmv_protocol::common::v1::{Endpoint, EndpointMode, NodeIdentity, NodeKind, PageResponse};
+use gmv_protocol::guard::v1::{NodeResourceSnapshot, RegisterNodeRequest};
 
 use crate::{task::TaskManager, upload::UploadManager};
 
@@ -100,90 +93,23 @@ impl AvaiGuardNode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FrameReference {
-    pub frame_ref: String,
-    pub stream_id: String,
-    pub expires_at_epoch_ms: i64,
-}
-
-impl FrameReference {
-    pub fn encode(&self) -> Vec<u8> {
-        format!(
-            "frame_ref={};stream_id={};expires_at_epoch_ms={}",
-            self.frame_ref, self.stream_id, self.expires_at_epoch_ms
-        )
-        .into_bytes()
-    }
-
-    pub fn decode(payload: &[u8]) -> Option<Self> {
-        let text = std::str::from_utf8(payload).ok()?;
-        let mut frame_ref = None;
-        let mut stream_id = None;
-        let mut expires_at_epoch_ms = None;
-        for part in text.split(';') {
-            let (key, value) = part.split_once('=')?;
-            match key {
-                "frame_ref" => frame_ref = Some(value.to_string()),
-                "stream_id" => stream_id = Some(value.to_string()),
-                "expires_at_epoch_ms" => expires_at_epoch_ms = value.parse::<i64>().ok(),
-                _ => {}
-            }
-        }
-        Some(Self {
-            frame_ref: frame_ref?,
-            stream_id: stream_id?,
-            expires_at_epoch_ms: expires_at_epoch_ms?,
-        })
-    }
-}
-
 #[derive(Clone)]
 pub struct AvaiControlRpc {
-    inner: Arc<AvaiControlBackend>,
-}
-
-enum AvaiControlBackend {
-    Legacy(Mutex<AvaiControlAdapter>),
-    Managed {
-        tasks: TaskManager,
-        uploads: UploadManager,
-    },
+    tasks: TaskManager,
+    uploads: UploadManager,
 }
 
 impl AvaiControlRpc {
-    pub fn new(adapter: AvaiControlAdapter) -> Self {
-        Self {
-            inner: Arc::new(AvaiControlBackend::Legacy(Mutex::new(adapter))),
-        }
-    }
-
-    pub fn new_managed(manager: TaskManager, uploads: UploadManager) -> Self {
-        Self {
-            inner: Arc::new(AvaiControlBackend::Managed {
-                tasks: manager,
-                uploads,
-            }),
-        }
+    pub fn new(tasks: TaskManager, uploads: UploadManager) -> Self {
+        Self { tasks, uploads }
     }
 
     pub fn running_task_count(&self) -> usize {
-        match self.inner.as_ref() {
-            AvaiControlBackend::Legacy(adapter) => adapter
-                .lock()
-                .map_or(0, |adapter| adapter.running_task_count()),
-            AvaiControlBackend::Managed { tasks, .. } => tasks.running_task_count(),
-        }
+        self.tasks.running_task_count()
     }
 
     pub async fn resource_snapshot(&self) -> NodeResourceSnapshot {
-        match self.inner.as_ref() {
-            AvaiControlBackend::Legacy(adapter) => adapter.lock().map_or_else(
-                |_| NodeResourceSnapshot::default(),
-                |adapter| adapter.resource_snapshot(),
-            ),
-            AvaiControlBackend::Managed { tasks, .. } => tasks.resource_snapshot().await,
-        }
+        self.tasks.resource_snapshot().await
     }
 }
 
@@ -194,42 +120,32 @@ impl AvaiControl for AvaiControlRpc {
         request: tonic::Request<CreateTaskRequest>,
     ) -> Result<tonic::Response<CreateTaskResponse>, tonic::Status> {
         let request = request.into_inner();
-        let capability = request_capability(&request).to_string();
+        let capability = request.capability.clone();
         base::log::debug!(
-            "avai_control.create_task, req: operation={:?}, task_id={}, capability={}, route_id={}, expected_avai={:?}, legacy_payload_bytes={}, typed_source={}",
+            "avai_control.create_task, req: operation={:?}, task_id={}, capability={}, route_id={}, expected_avai={:?}, typed_source={}",
             request.operation,
             request.task_id,
             capability,
             request.route_id,
             request.expected_avai,
-            request.payload.len(),
             request.source.is_some()
         );
         let task_id = request.task_id.clone();
-        let task_type = capability;
         let route_id = request.route_id.clone();
-        let response = match self.inner.as_ref() {
-            AvaiControlBackend::Legacy(control) => control
-                .lock()
-                .map_err(|_| tonic::Status::internal("avai control lock poisoned"))?
-                .create_task(request, now_epoch_ms()),
-            AvaiControlBackend::Managed { tasks, .. } => {
-                tasks.create_task(request, now_epoch_ms()).await
-            }
-        };
+        let response = self.tasks.create_task(request, now_epoch_ms()).await;
         if let Some(error) = &response.error {
             base::log::warn!(
-                "Avai task rejected: action=ai_task, stage=create, outcome=rejected, task_id={}, task_type={}, route_id={}, error_code={}",
+                "Avai task rejected: action=ai_task, stage=create, outcome=rejected, task_id={}, capability={}, route_id={}, error_code={}",
                 task_id,
-                task_type,
+                capability,
                 route_id,
                 error.code
             );
         } else {
             base::log::debug!(
-                "Avai task create returned: action=ai_task, stage=create, outcome=existing, task_id={}, task_type={}, route_id={}, state={}",
+                "Avai task create returned: action=ai_task, stage=create, outcome=existing, task_id={}, capability={}, route_id={}, state={}",
                 task_id,
-                task_type,
+                capability,
                 route_id,
                 response.state
             );
@@ -243,13 +159,7 @@ impl AvaiControl for AvaiControlRpc {
     ) -> Result<tonic::Response<CancelTaskResponse>, tonic::Status> {
         let request = request.into_inner();
         base::log::debug!("avai_control.cancel_task, req:{request:?}");
-        let response = match self.inner.as_ref() {
-            AvaiControlBackend::Legacy(control) => control
-                .lock()
-                .map_err(|_| tonic::Status::internal("avai control lock poisoned"))?
-                .cancel_task(request),
-            AvaiControlBackend::Managed { tasks, .. } => tasks.cancel_task(request).await,
-        };
+        let response = self.tasks.cancel_task(request).await;
         Ok(tonic::Response::new(response))
     }
 
@@ -259,13 +169,7 @@ impl AvaiControl for AvaiControlRpc {
     ) -> Result<tonic::Response<QueryTaskResponse>, tonic::Status> {
         let request = request.into_inner();
         base::log::debug!("avai_control.query_task, req:{request:?}");
-        let response = match self.inner.as_ref() {
-            AvaiControlBackend::Legacy(control) => control
-                .lock()
-                .map_err(|_| tonic::Status::internal("avai control lock poisoned"))?
-                .query_task(request),
-            AvaiControlBackend::Managed { tasks, .. } => tasks.query_task(request).await,
-        };
+        let response = self.tasks.query_task(request).await;
         Ok(tonic::Response::new(response))
     }
 
@@ -275,17 +179,9 @@ impl AvaiControl for AvaiControlRpc {
     ) -> Result<tonic::Response<QueryCapabilitiesResponse>, tonic::Status> {
         let request = request.into_inner();
         base::log::debug!("avai_control.query_capabilities, req:{request:?}");
-        let response = match self.inner.as_ref() {
-            AvaiControlBackend::Legacy(control) => control
-                .lock()
-                .map_err(|_| tonic::Status::internal("avai control lock poisoned"))?
-                .query_capabilities(request),
-            AvaiControlBackend::Managed { tasks, .. } => QueryCapabilitiesResponse {
-                capabilities: tasks.capabilities().await,
-                page: Some(PageResponse {
-                    next_page_token: String::new(),
-                }),
-            },
+        let response = QueryCapabilitiesResponse {
+            capabilities: self.tasks.capabilities().await,
+            page: Some(PageResponse::default()),
         };
         Ok(tonic::Response::new(response))
     }
@@ -294,18 +190,10 @@ impl AvaiControl for AvaiControlRpc {
         &self,
         request: tonic::Request<PrepareImageUploadRequest>,
     ) -> Result<tonic::Response<PrepareImageUploadResponse>, tonic::Status> {
-        let response = match self.inner.as_ref() {
-            AvaiControlBackend::Managed { uploads, .. } => {
-                uploads.prepare(request.into_inner(), now_epoch_ms()).await
-            }
-            AvaiControlBackend::Legacy(_) => PrepareImageUploadResponse {
-                ticket: None,
-                error: Some(error(
-                    "upload_unavailable",
-                    "image upload is unavailable on the legacy Avai adapter",
-                )),
-            },
-        };
+        let response = self
+            .uploads
+            .prepare(request.into_inner(), now_epoch_ms())
+            .await;
         Ok(tonic::Response::new(response))
     }
 
@@ -313,273 +201,12 @@ impl AvaiControl for AvaiControlRpc {
         &self,
         request: tonic::Request<FinalizeImageUploadRequest>,
     ) -> Result<tonic::Response<FinalizeImageUploadResponse>, tonic::Status> {
-        let response = match self.inner.as_ref() {
-            AvaiControlBackend::Managed { uploads, .. } => {
-                uploads.finalize(request.into_inner(), now_epoch_ms()).await
-            }
-            AvaiControlBackend::Legacy(_) => FinalizeImageUploadResponse {
-                source: None,
-                error: Some(error(
-                    "upload_unavailable",
-                    "image upload is unavailable on the legacy Avai adapter",
-                )),
-            },
-        };
+        let response = self
+            .uploads
+            .finalize(request.into_inner(), now_epoch_ms())
+            .await;
         Ok(tonic::Response::new(response))
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct AvaiControlAdapter {
-    identity: NodeIdentity,
-    capabilities: Vec<String>,
-    tasks: HashMap<String, AiTask>,
-}
-
-#[derive(Debug, Clone)]
-struct AiTask {
-    task_type: String,
-    route_id: String,
-    frame: Option<FrameReference>,
-    state: AiTaskState,
-    result: Vec<u8>,
-}
-
-impl AvaiControlAdapter {
-    pub fn new(identity: NodeIdentity, capabilities: Vec<String>) -> Self {
-        Self {
-            identity,
-            capabilities,
-            tasks: HashMap::new(),
-        }
-    }
-
-    pub fn create_task(&mut self, request: CreateTaskRequest, now_ms: i64) -> CreateTaskResponse {
-        if !self.matches_expected(request.expected_avai.as_ref()) {
-            return create_response(
-                &request.task_id,
-                AiTaskState::Failed,
-                Some(error("stale_instance", "avai instance does not match")),
-            );
-        }
-        let capability = request_capability(&request).to_string();
-        if !self
-            .capabilities
-            .iter()
-            .any(|available| available == &capability)
-        {
-            return create_response(
-                &request.task_id,
-                AiTaskState::Failed,
-                Some(error(
-                    "capability_not_found",
-                    "model capability is not available",
-                )),
-            );
-        }
-        if let Some(existing) = self.tasks.get(&request.task_id) {
-            return create_response(&request.task_id, existing.state, None);
-        }
-        let frame = if request.source.is_some() || request.payload.is_empty() {
-            None
-        } else {
-            FrameReference::decode(&request.payload)
-        };
-        if let Some(frame) = &frame
-            && frame.expires_at_epoch_ms <= now_ms
-        {
-            return create_response(
-                &request.task_id,
-                AiTaskState::Failed,
-                Some(error("frame_expired", "frame reference has expired")),
-            );
-        }
-        let _ = (capability, request.route_id, frame);
-        create_response(
-            &request.task_id,
-            AiTaskState::Failed,
-            Some(error(
-                "executor_unavailable",
-                "avai model executor is not configured",
-            )),
-        )
-    }
-
-    pub fn cancel_task(&mut self, request: CancelTaskRequest) -> CancelTaskResponse {
-        let task_id = request.task_id;
-        let state = match self.tasks.get_mut(&task_id) {
-            Some(task) => {
-                if task.state == AiTaskState::Cancelled {
-                    base::log::debug!(
-                        "Avai task cancel reused: action=ai_task, stage=terminal, outcome=duplicate, task_id={}",
-                        task_id
-                    );
-                } else {
-                    base::log::info!(
-                        "Avai task completed: action=ai_task, stage=terminal, outcome=cancelled, task_id={}, task_type={}, route_id={}",
-                        task_id,
-                        task.task_type,
-                        task.route_id
-                    );
-                }
-                task.state = AiTaskState::Cancelled;
-                AiTaskState::Cancelled
-            }
-            None => {
-                base::log::debug!(
-                    "Avai task cancel returned idempotently: action=ai_task, stage=terminal, outcome=not_found, task_id={}",
-                    task_id
-                );
-                AiTaskState::Cancelled
-            }
-        };
-        CancelTaskResponse {
-            state: state as i32,
-            error: None,
-        }
-    }
-
-    pub fn query_task(&self, request: QueryTaskRequest) -> QueryTaskResponse {
-        match self.tasks.get(&request.task_id) {
-            Some(task) => QueryTaskResponse {
-                task_id: request.task_id,
-                state: task.state as i32,
-                result: task.result.clone(),
-                error: None,
-                typed_result: None,
-            },
-            None => QueryTaskResponse {
-                task_id: request.task_id,
-                state: AiTaskState::Failed as i32,
-                result: vec![],
-                error: Some(error("task_not_found", "task does not exist")),
-                typed_result: None,
-            },
-        }
-    }
-
-    pub fn running_task_count(&self) -> usize {
-        self.tasks
-            .values()
-            .filter(|task| task.state == AiTaskState::Running)
-            .count()
-    }
-
-    pub fn query_capabilities(
-        &self,
-        _request: QueryCapabilitiesRequest,
-    ) -> QueryCapabilitiesResponse {
-        QueryCapabilitiesResponse {
-            capabilities: self.capabilities.clone(),
-            page: Some(PageResponse {
-                next_page_token: String::new(),
-            }),
-        }
-    }
-
-    pub fn complete_task(&mut self, task_id: &str, result: Vec<u8>) -> Option<NodeToGuardMessage> {
-        let task = self.tasks.get_mut(task_id)?;
-        if task.state == AiTaskState::Succeeded {
-            base::log::debug!(
-                "Avai task completion reused: action=ai_task, stage=terminal, outcome=duplicate, task_id={}",
-                task_id
-            );
-        } else {
-            base::log::info!(
-                "Avai task completed: action=ai_task, stage=terminal, outcome=succeeded, task_id={}, task_type={}, route_id={}, result_bytes={}",
-                task_id,
-                task.task_type,
-                task.route_id,
-                result.len()
-            );
-        }
-        task.state = AiTaskState::Succeeded;
-        task.result = result.clone();
-        let payload = avai_task_result_payload(task_id, task, &result)?;
-        Some(self.task_event(task_id, "avai.task.result", EventPriority::P1, payload))
-    }
-
-    pub fn progress_event(&self, task_id: &str, progress: u8) -> Option<NodeToGuardMessage> {
-        let task = self.tasks.get(task_id)?;
-        let payload = base::serde_json::to_vec(&base::serde_json::json!({
-            "task_id": task_id,
-            "task_type": task.task_type,
-            "route_id": task.route_id,
-            "state": "running",
-            "progress": progress
-        }))
-        .ok()?;
-        Some(self.task_event(task_id, "avai.task.progress", EventPriority::P2, payload))
-    }
-
-    pub fn resource_snapshot(&self) -> NodeResourceSnapshot {
-        NodeResourceSnapshot {
-            full: true,
-            resources: self
-                .tasks
-                .iter()
-                .map(|(task_id, task)| ResourceReport {
-                    resource: Some(ResourceRef {
-                        resource_id: task_id.clone(),
-                        resource_type: "ai_task".to_string(),
-                    }),
-                    state: match task.state {
-                        AiTaskState::Running => ResourceState::Running as i32,
-                        AiTaskState::Succeeded | AiTaskState::Cancelled => {
-                            ResourceState::Stopped as i32
-                        }
-                        AiTaskState::Failed => ResourceState::Failed as i32,
-                        _ => ResourceState::Starting as i32,
-                    },
-                    labels: labels_for(task),
-                })
-                .collect(),
-        }
-    }
-
-    fn task_event(
-        &self,
-        task_id: &str,
-        topic: &str,
-        priority: EventPriority,
-        payload: Vec<u8>,
-    ) -> NodeToGuardMessage {
-        NodeToGuardMessage {
-            identity: Some(self.identity.clone()),
-            sequence: 1,
-            sent_at_epoch_ms: 0,
-            payload: Some(node_to_guard_message::Payload::Event(NodeEvent {
-                event_id: format!("ai-{task_id}-{}", priority as i32),
-                topic: topic.to_string(),
-                priority: priority as i32,
-                payload,
-            })),
-        }
-    }
-
-    fn matches_expected(&self, expected: Option<&NodeIdentity>) -> bool {
-        expected
-            .map(|expected| {
-                expected.node_id == self.identity.node_id
-                    && expected.instance_id == self.identity.instance_id
-            })
-            .unwrap_or(true)
-    }
-}
-
-fn avai_task_result_payload(task_id: &str, task: &AiTask, result: &[u8]) -> Option<Vec<u8>> {
-    let result =
-        base::serde_json::from_slice::<base::serde_json::Value>(result).unwrap_or_else(|_| {
-            base::serde_json::Value::String(String::from_utf8_lossy(result).into_owned())
-        });
-    base::serde_json::to_vec(&base::serde_json::json!({
-        "task_id": task_id,
-        "task_type": task.task_type,
-        "route_id": task.route_id,
-        "state": "succeeded",
-        "result": result
-    }))
-    .ok()
 }
 
 fn now_epoch_ms() -> i64 {
@@ -587,49 +214,6 @@ fn now_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
-}
-
-fn labels_for(task: &AiTask) -> HashMap<String, String> {
-    let mut labels = HashMap::from([
-        ("task_type".to_string(), task.task_type.clone()),
-        ("route_id".to_string(), task.route_id.clone()),
-    ]);
-    if let Some(frame) = &task.frame {
-        labels.insert("frame_ref".to_string(), frame.frame_ref.clone());
-        labels.insert("stream_id".to_string(), frame.stream_id.clone());
-    }
-    labels
-}
-
-fn create_response(
-    task_id: &str,
-    state: AiTaskState,
-    error: Option<ErrorDetail>,
-) -> CreateTaskResponse {
-    CreateTaskResponse {
-        task_id: task_id.to_string(),
-        state: state as i32,
-        error,
-    }
-}
-
-fn request_capability(request: &CreateTaskRequest) -> &str {
-    if request.capability.is_empty() {
-        &request.task_type
-    } else {
-        &request.capability
-    }
-}
-
-fn error(code: &str, message: &str) -> ErrorDetail {
-    gmv_nodec::error::error_detail(code, message)
-}
-
-pub fn operation(operation_id: &str) -> OperationRef {
-    OperationRef {
-        operation_id: operation_id.to_string(),
-        idempotency_key: operation_id.to_string(),
-    }
 }
 
 #[cfg(test)]

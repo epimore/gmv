@@ -169,8 +169,7 @@ fn validate_request(
         .filter(|operation| !operation.idempotency_key.trim().is_empty())
         .ok_or_else(|| TaskError::new("invalid_task", "operation.idempotency_key is required"))?;
     let _ = operation;
-    let capability = request_capability(request);
-    if capability.is_empty() {
+    if request.capability.is_empty() {
         return Err(TaskError::new(
             "capability_not_found",
             "requested capability is not advertised by this Avai node",
@@ -197,14 +196,6 @@ fn request_hash(request: &CreateTaskRequest) -> String {
     let mut normalized = request.clone();
     normalized.operation = None;
     format!("{:x}", Sha256::digest(normalized.encode_to_vec()))
-}
-
-fn request_capability(request: &CreateTaskRequest) -> &str {
-    if request.capability.is_empty() {
-        &request.task_type
-    } else {
-        &request.capability
-    }
 }
 
 fn source_task_error(error: SourceError) -> TaskError {
