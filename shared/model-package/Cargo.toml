@@ -5,7 +5,7 @@ edition.workspace = true
 authors.workspace = true
 
 [dependencies]
-base = { path = "../../../pigs/base" }
+base.workspace = true
 tar = "0.4"
 
 [dev-dependencies]

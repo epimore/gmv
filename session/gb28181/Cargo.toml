@@ -4,19 +4,15 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-# base_rpc = { git = "https://github.com/epimore/pigs.git", rev = "6ef154f" }
-base_rpc = { path = "../../../pigs/base_rpc" }
+base_rpc.workspace = true
 gmv-protocol = { path = "../../shared/protocol" }
 gmv-nodec = { path = "../../shared/nodec" }
 tonic = "0.14"
 prost = "0.14"
 gmv-domain = { path = "../../shared/domain" }
-# base = { git = "https://github.com/epimore/pigs.git", rev = "6ef154f", features = ["net"] }
-base = { path = "../../../pigs/base", features = ["net"] }
-# base_db = { git = "https://github.com/epimore/pigs.git", rev = "6ef154f", default-features = false }
-base_db = { path = "../../../pigs/base_db", default-features = false }
-# gmv_pjsip = { git = "https://github.com/epimore/gmv_pjsip.git", rev = "3d4217b" }
-gmv_pjsip = { path = "../../../gmv_pjsip" }
+base = { workspace = true, features = ["net"] }
+base_db.workspace = true
+gmv_pjsip.workspace = true
 sqlx = { version = "0.9", default-features = false }
 quick-xml = { version = "0.31", features = ["encoding_rs", "encoding"] }
 encoding_rs = "0.8"

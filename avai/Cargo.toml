@@ -9,10 +9,8 @@ authors.workspace = true
 native-onnx-tests = []
 
 [dependencies]
-# base_rpc = { git = "https://github.com/epimore/pigs.git", rev = "6ef154f" }
-base_rpc = { path = "../../pigs/base_rpc" }
-# base_db = { git = "https://github.com/epimore/pigs.git", rev = "6ef154f", default-features = false, features = ["sqlite"] }
-base_db = { path = "../../pigs/base_db", default-features = false, features = ["sqlite"] }
+base_rpc.workspace = true
+base_db = { workspace = true, features = ["sqlite"] }
 gmv-protocol = { path = "../shared/protocol" }
 gmv-model-package = { path = "../shared/model-package" }
 gmv-nodec = { path = "../shared/nodec" }
@@ -21,8 +19,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 tower.workspace = true
 tower-http = { workspace = true, features = ["cors"] }
 axum.workspace = true
-# base = { git = "https://github.com/epimore/pigs.git", rev = "6ef154f", features = ["net"] }
-base = { path = "../../pigs/base", features = ["net", "web"] }
+base = { workspace = true, features = ["net", "web"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 ort.workspace = true
 prost = "0.14"

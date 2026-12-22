@@ -20,6 +20,12 @@ authors = ["Kz. <kz986542@gmail.com>"]
 #about = "致力于打造一个音视频AI平台:信令+流媒体+AI"
 
 [workspace.dependencies]
+base = { git = "https://github.com/epimore/pigs.git", rev = "5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc" }
+base_db = { git = "https://github.com/epimore/pigs.git", rev = "5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc", default-features = false }
+base_mqtt = { git = "https://github.com/epimore/pigs.git", rev = "5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc" }
+base_rpc = { git = "https://github.com/epimore/pigs.git", rev = "5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc" }
+sys_metrics = { git = "https://github.com/epimore/pigs.git", rev = "5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc" }
+gmv_pjsip = { git = "https://github.com/epimore/gmv_pjsip.git", rev = "5fbb1555f7a55f8f0dc8a0b3da0abf7179788faf" }
 anyhow = "1"
 parking_lot = "0.12"
 crossbeam-channel = "0.5"
