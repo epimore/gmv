@@ -24,16 +24,22 @@ pub struct GuardAppConfig {
     pub database: DatabaseConfig,
     #[serde(default)]
     pub bootstrap: BootstrapConfig,
+    #[serde(default)]
+    pub management_socket: Option<PathBuf>,
+    #[serde(default = "default_management_component_id")]
+    pub management_component_id: String,
 }
 
 impl GuardAppConfig {
-    pub fn load(path: impl Into<String>) -> Self {
-        base::cfg_lib::conf::init_cfg(path.into());
-        Self::conf()
+    pub fn load(
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, base::cfg_lib::conf::ConfigError> {
+        base::cfg_lib::conf::try_init_cfg(path)?;
+        Self::try_conf()
     }
 
-    pub fn current() -> Self {
-        Self::conf()
+    pub fn current() -> Result<Self, base::cfg_lib::conf::ConfigError> {
+        Self::try_conf()
     }
 
     pub fn validate(&self) -> GuardResult<()> {
@@ -41,8 +47,25 @@ impl GuardAppConfig {
         self.grpc.validate()?;
         self.registry.validate()?;
         self.database.validate()?;
-        self.bootstrap.validate()
+        self.bootstrap.validate()?;
+        if self.management_component_id.trim().is_empty() {
+            return Err(GuardError::InvalidConfig(
+                "guard.management_component_id must not be empty".to_string(),
+            ));
+        }
+        if let Some(socket) = &self.management_socket
+            && !gmv_nodec::component_management::local_transport::valid_management_endpoint(socket)
+        {
+            return Err(GuardError::InvalidConfig(
+                "guard.management_socket must be an absolute normalized path".to_string(),
+            ));
+        }
+        Ok(())
     }
+}
+
+fn default_management_component_id() -> String {
+    "guard".to_string()
 }
 
 impl CheckFromConf for GuardAppConfig {
@@ -188,6 +211,7 @@ fn parse_allowed_node_kind(kind: &str) -> Option<(crate::core::NodeKind, &'stati
         "session-onvif" => Some((crate::core::NodeKind::Session, "session-onvif")),
         "stream" => Some((crate::core::NodeKind::Stream, "stream")),
         "avai" => Some((crate::core::NodeKind::Avai, "avai")),
+        "gmv-center-agent" => Some((crate::core::NodeKind::GmvCenterAgent, "gmv-center-agent")),
         _ => None,
     }
 }
@@ -530,52 +554,30 @@ impl BootstrapConfig {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(crate = "base::serde")]
 pub struct BootstrapAdminConfig {
-    #[serde(default = "default_admin_username")]
-    pub username: String,
-    #[serde(default)]
-    pub pass_crypto_enable: bool,
-    #[serde(default)]
-    pub pass: String,
-    #[serde(default = "default_true")]
-    pub local_login_only: bool,
-}
-
-impl Default for BootstrapAdminConfig {
-    fn default() -> Self {
-        Self {
-            username: default_admin_username(),
-            pass_crypto_enable: false,
-            pass: String::new(),
-            local_login_only: true,
-        }
-    }
+    #[serde(flatten)]
+    pub credentials: base::bootstrap::AdminCredentials,
 }
 
 impl BootstrapAdminConfig {
     fn validate(&self) -> GuardResult<()> {
-        if self.username.trim().is_empty() {
-            return Err(GuardError::InvalidConfig(
-                "guard.bootstrap.admin username is required".to_string(),
-            ));
-        }
-        Ok(())
+        self.credentials.validate().map_err(|_| {
+            GuardError::InvalidConfig("guard.bootstrap.admin username is required".to_string())
+        })
     }
 
     pub fn password_hash(&self) -> GuardResult<String> {
-        if self.pass.is_empty() {
+        if self.credentials.pass.is_empty() {
             return Err(GuardError::InvalidConfig(
                 "guard.bootstrap.admin pass is required for empty guard_user".to_string(),
             ));
         }
-        let password = if self.pass_crypto_enable {
-            default_decrypt(&self.pass)
-                .map_err(|error| GuardError::InvalidConfig(error.to_string()))?
-        } else {
-            self.pass.clone()
-        };
+        let password = self
+            .credentials
+            .password()
+            .map_err(|error| GuardError::InvalidConfig(error.to_string()))?;
         hash_password(&password)
     }
 }
@@ -649,9 +651,6 @@ fn default_pool_idle_sec() -> u64 {
 fn default_mysql_port() -> u16 {
     3306
 }
-fn default_admin_username() -> String {
-    "admin".to_string()
-}
 #[cfg(test)]
 mod tests {
     use argon2::PasswordHash;
@@ -663,10 +662,12 @@ mod tests {
     #[test]
     fn bootstrap_admin_hashes_plaintext_password_source() {
         let config = BootstrapAdminConfig {
-            username: "admin".to_string(),
-            pass_crypto_enable: false,
-            pass: "admin-secret".to_string(),
-            local_login_only: true,
+            credentials: base::bootstrap::AdminCredentials {
+                username: "admin".to_string(),
+                pass_crypto_enable: false,
+                pass: "admin-secret".to_string(),
+                local_login_only: true,
+            },
         };
         let hash = config.password_hash().unwrap();
         let parsed = PasswordHash::new(&hash).unwrap();
@@ -679,10 +680,12 @@ mod tests {
     fn bootstrap_admin_hashes_encrypted_password_source() {
         let encrypted = default_encrypt("admin-secret").unwrap();
         let config = BootstrapAdminConfig {
-            username: "admin".to_string(),
-            pass_crypto_enable: true,
-            pass: encrypted,
-            local_login_only: true,
+            credentials: base::bootstrap::AdminCredentials {
+                username: "admin".to_string(),
+                pass_crypto_enable: true,
+                pass: encrypted,
+                local_login_only: true,
+            },
         };
         let hash = config.password_hash().unwrap();
         let parsed = PasswordHash::new(&hash).unwrap();
@@ -694,10 +697,12 @@ mod tests {
     #[test]
     fn bootstrap_admin_password_source_can_be_omitted_after_initialization() {
         let config = BootstrapAdminConfig {
-            username: "admin".to_string(),
-            pass_crypto_enable: false,
-            pass: String::new(),
-            local_login_only: true,
+            credentials: base::bootstrap::AdminCredentials {
+                username: "admin".to_string(),
+                pass_crypto_enable: false,
+                pass: String::new(),
+                local_login_only: true,
+            },
         };
 
         config.validate().unwrap();
@@ -751,10 +756,16 @@ mod tests {
     fn allowed_node_kind_accepts_uppercase_canonical_values() {
         let config = RegistryConfig {
             node_check_enabled: true,
-            allowed_nodes: vec![AllowedNodeConfig {
-                id: "session-gb-1".to_string(),
-                kind: "SESSION-GB28181".to_string(),
-            }],
+            allowed_nodes: vec![
+                AllowedNodeConfig {
+                    id: "session-gb-1".to_string(),
+                    kind: "SESSION-GB28181".to_string(),
+                },
+                AllowedNodeConfig {
+                    id: "agent-1".to_string(),
+                    kind: "GMV-CENTER-AGENT".to_string(),
+                },
+            ],
         };
 
         config.validate().unwrap();
@@ -762,15 +773,20 @@ mod tests {
         let node = policy.allowed_nodes.get("session-gb-1").unwrap();
         assert_eq!(node.kind, crate::core::NodeKind::Session);
         assert_eq!(node.service, "session-gb28181");
+        let agent = policy.allowed_nodes.get("agent-1").unwrap();
+        assert_eq!(agent.kind, crate::core::NodeKind::GmvCenterAgent);
+        assert_eq!(agent.service, "gmv-center-agent");
     }
 
     #[test]
     fn bootstrap_admin_password_hash_requires_source_when_consumed() {
         let config = BootstrapAdminConfig {
-            username: "admin".to_string(),
-            pass_crypto_enable: false,
-            pass: String::new(),
-            local_login_only: true,
+            credentials: base::bootstrap::AdminCredentials {
+                username: "admin".to_string(),
+                pass_crypto_enable: false,
+                pass: String::new(),
+                local_login_only: true,
+            },
         };
         let error = config.password_hash().unwrap_err();
         assert!(error.to_string().contains("empty guard_user"));

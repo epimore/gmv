@@ -38,11 +38,20 @@ pub async fn stream_register(register_stream_info: RegisterStreamInfo) {
 
 pub async fn stream_input_timeout(stream_state: StreamState) -> InTimeoutEventRes {
     let stream_id = stream_state.base_stream_info.stream_id;
+    let log_id = if (1..=128).contains(&stream_id.len())
+        && stream_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
+    {
+        stream_id.as_str()
+    } else {
+        "<redacted>"
+    };
     let key_stream_in_id = format!("{}{}", KEY_STREAM_IN, stream_id);
     let _ = state::session::Cache::notify_stream_wait(&key_stream_in_id, None);
     if state::session::Cache::stream_is_closing(&stream_id) {
         debug!(
-            "stream input timeout observation preserved: action=input_timeout, outcome=keep_alive, reason=stream_closing, stream_id={stream_id}"
+            "action=input_timeout, stage=close_decision, outcome=keep_alive, reason=stream_closing, stream_id={log_id}"
         );
         return InTimeoutEventRes::KeepAlive;
     }
@@ -50,21 +59,27 @@ pub async fn stream_input_timeout(stream_state: StreamState) -> InTimeoutEventRe
     match SipDialogSessionRepository::find_playback_pause_lease(&stream_id).await {
         Ok(lease) if keep_alive_paused_playback(lease.as_ref(), Local::now().naive_local()) => {
             debug!(
-                "stream input timeout kept alive: action=input_timeout, outcome=keep_alive, reason=playback_paused, stream_id={stream_id}"
+                "action=input_timeout, stage=close_decision, outcome=keep_alive, reason=playback_paused, stream_id={log_id}"
             );
             return InTimeoutEventRes::KeepAlive;
         }
         Ok(_) => {}
-        Err(err) => {
+        Err(_) => {
             error!(
-                "query playback state on input timeout failed: action=input_timeout, outcome=close_all, reason=state_query_failed, stream_id={stream_id}, err={err}"
+                "action=input_timeout, stage=playback_state, outcome=failed, reason=state_query_failed, stream_id={log_id}"
             );
         }
     }
     stream_close::begin(stream_id.clone());
     if state::session::Cache::stream_is_closing(&stream_id) {
+        debug!(
+            "action=input_timeout, stage=close_decision, outcome=keep_alive, reason=stream_closing, stream_id={log_id}"
+        );
         InTimeoutEventRes::KeepAlive
     } else {
+        debug!(
+            "action=input_timeout, stage=close_decision, outcome=close_all, reason=not_closing, stream_id={log_id}"
+        );
         InTimeoutEventRes::CloseAll
     }
 }

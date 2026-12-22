@@ -106,6 +106,21 @@ fn mqtt_runtime_config_uses_cas_and_never_serializes_ciphertext() {
                 .await
                 .unwrap();
             assert_eq!(second.desired_revision, 2);
+            assert!(
+                !repository
+                    .update_mqtt_runtime_state(
+                        1,
+                        None,
+                        MqttRuntimeApplyState::Degraded,
+                        Some("mqtt_connect_failed"),
+                        None,
+                        250,
+                    )
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(repository.mqtt_runtime_config().await.unwrap(), Some(second));
+            assert!(repository.mqtt_runtime_revision(2).await.unwrap().is_some());
             repository
                 .update_mqtt_runtime_state(
                     2,

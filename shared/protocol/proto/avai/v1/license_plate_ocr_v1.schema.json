@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "license_plate_ocr_v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "version", "task_kind", "plates"],
+  "properties": {
+    "schema": { "const": "license_plate_ocr_v1" },
+    "version": { "const": 1 },
+    "task_kind": { "const": "license_plate_ocr" },
+    "plates": {
+      "type": "array", "maxItems": 64,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["text", "confidence"],
+        "properties": {
+          "text": { "type": "string", "minLength": 0, "maxLength": 32 },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+      }
+    }
+  }
+}

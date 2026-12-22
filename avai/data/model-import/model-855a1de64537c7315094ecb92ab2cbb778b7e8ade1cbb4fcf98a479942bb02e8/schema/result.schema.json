@@ -1,0 +1,1 @@
+{"required":["outputs"],"type":"object","x-gmv-vision":{"iou_threshold":0.45,"output":"vehicles","task_kind":"vehicle_detection","threshold":0.3}}

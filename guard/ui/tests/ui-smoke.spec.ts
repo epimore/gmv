@@ -885,6 +885,128 @@ test('管理员可恢复并再次隐藏实验功能，直达路由与偏好保�
   await expect(page.getByRole('menuitem', { name: /ONVIF/ })).toHaveCount(0);
 });
 
+test('节点与模型交付区分当前和期望版本，缺少观测时不推断当前版本', async ({ page }) => {
+  await mockAuth(page, true);
+  await page.addInitScript(() => localStorage.setItem('gmv.preview.experimental_features.admin', 'true'));
+  await page.route('**/api/v2/avai/installations', route => route.fulfill({ json: [{
+    installation_id: 'installation', host_id: 'host', avai_nodes: [], gmv_center_agent_nodes: [],
+    center_connection: 'CONNECTED', status_available: true, stale: false, current_revision: 'software-version',
+    model_deliveries: [
+      { component_id: 'avai-1', model_id: 'first-model', desired_version: '2', desired_revision: 'r2', current_version: '1', current_revision: 'r1', phase: 'ACTIVATING' },
+      { component_id: 'avai-2', model_id: 'second-model', desired_version: '3', desired_revision: 'r3', current_version: '', current_revision: '', phase: 'ACTIVATED' },
+    ],
+  }] }));
+  await page.route('**/api/v2/ai/tasks', route => route.fulfill({ json: [] }));
+  await page.goto('/ai');
+  const first = page.getByRole('row', { name: /first-model/ });
+  await expect(first).toContainText('1 / r1');
+  await expect(first).toContainText('2 / r2');
+  await expect(first).toContainText('激活中');
+  const second = page.getByRole('row', { name: /second-model/ });
+  await expect(second).toContainText('未确认');
+  await expect(second).toContainText('已激活');
+  await expect(second).not.toContainText('software-version');
+});
+
+test('图片交付验证直传到 AVAI，按实际结果比对并可回读', async ({ page }) => {
+  await mockAuth(page, true);
+  await page.addInitScript(() => localStorage.setItem('gmv.preview.experimental_features.admin', 'true'));
+  await page.route('**/api/v2/avai/installations', route => route.fulfill({ json: [] }));
+  await page.route('**/api/v2/nodes', route => route.fulfill({ json: [{
+    ...readySessionNode, node_id: 'avai-test', service: 'avai', kind: 'avai', capabilities: ['tensor.test'],
+  }] }));
+  await page.route('**/api/v2/avai/image-inputs/avai-test', route => route.fulfill({ json: [{
+    capability: 'tensor.test', model_id: 'test', version: '1', revision: 'r1', media_types: ['image/png'],
+    max_bytes: 1024, max_width: 1, max_height: 1,
+  }] }));
+  const file = await page.evaluate(() => {
+    const c = document.createElement('canvas');
+    c.width=1; c.height=1;
+    return c.toDataURL();
+  }).then(data => Buffer.from(data.split(',')[1], 'base64'));
+  const uploadUrl = 'http://127.0.0.1:19083/internal/uploads/image-1';
+  const summary = { task_id: 'task-1', node_id: 'avai-test', capability: 'tensor.test', model: '', state: 'succeeded' };
+  const sample = { outputs: [{ name: 'out', dtype: 'f32', shape: [1, 2], data: [1, 2] }] };
+  let uploads = 0;
+  let tasks = 0;
+  let reads = 0;
+  let trusted = false;
+  await page.route('**/api/v2/ai/uploads', async route => {
+    const request = route.request();
+    expect(request.postDataJSON()).toMatchObject({ capability: 'tensor.test', content_type: 'image/png', max_bytes: file.length });
+    await route.fulfill({ status: 201, json: {
+      upload_id: 'image-1', upload_url: trusted ? uploadUrl : 'https://untrusted.invalid/internal/uploads/image-1',
+      proof: 'test-only', node_id: 'avai-test', content_type: 'image/png', max_bytes: file.length, expires_at_epoch_ms: Date.now() + 60000,
+    } });
+  });
+  await page.route(uploadUrl, async route => {
+    const request = route.request();
+    const headers = await request.allHeaders();
+    expect(request.method()).toBe('POST');
+    expect(headers['x-gmv-upload-proof']).toBe('test-only');
+    expect(headers.cookie || headers.authorization || headers['x-csrf-token']).toBeUndefined();
+    expect(request.postDataBuffer()).toEqual(file);
+    uploads++;
+    await route.fulfill({ status: 204, headers: { 'access-control-allow-origin': 'http://127.0.0.1:5174' } });
+  });
+  await page.route('**/api/v2/ai/tasks', async route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: tasks ? [summary] : [] });
+    expect(route.request().postDataJSON()).toMatchObject({ upload_id: 'image-1', avai_node_id: 'avai-test', capability: 'tensor.test' });
+    tasks++;
+    await route.fulfill({ status: 202, json: { ...summary, state: 'pending' } });
+  });
+  await page.route('**/api/v2/ai/tasks/task-1', route => route.fulfill({ json: {
+    ...summary, state: ++reads === 1 ? 'running' : 'succeeded', actual_model_id: 'deployed-model',
+    actual_model_version: '2', actual_model_revision: 'r4', actual_model_runtime: 'onnx-cpu',
+    result_schema: 'gmv.tensor.outputs', result_schema_version: 1, result: sample,
+    semantic_result: reads === 5 ? {
+      schema: 'vehicle_detection_v1', version: 1, task_kind: 'vehicle_detection', vehicle_count: 1,
+      items: [{ label: 'bus', display_name: '客车', object_id: 1, confidence: 0.89, bbox: [0, 0.2, 0.99, 0.7] }],
+    } : reads === 3 ? undefined : {
+      schema: 'vision_result_v1', version: 1, task_kind: 'classification',
+      items: [
+        { label: 'car', display_name: '汽车', class_id: 1, confidence: reads === 4 ? 'invalid' : 0.96 },
+        { label: 'bus', display_name: '公交车', class_id: 0, confidence: 0.04 },
+      ],
+    },
+  } }));
+  await page.goto('/ai');
+  const panel = page.locator('section').filter({ has: page.getByRole('heading', { name: '模型交付验证' }) }).last();
+  const submit = panel.getByRole('button', { name: '上传并推理' });
+  await expect(submit).toBeDisabled();
+  await panel.locator('input[type=file]').first().setInputFiles({ name: 'input.png', mimeType: 'image/png', buffer: file });
+  await submit.click();
+  await expect(panel.getByText(/上传地址未获许可/)).toBeVisible();
+  expect(tasks).toBe(0);
+  trusted = true;
+  await submit.click();
+  await expect(panel.getByText('SUCCEEDED')).toBeVisible();
+  await expect(panel.getByText('deployed-model / 2 / r4')).toBeVisible();
+  await expect(panel.getByText('汽车')).toBeVisible();
+  await expect(panel.getByText('置信度 96.00%')).toBeVisible();
+  await expect(panel.getByText('公交车')).toBeVisible();
+  const baseline = panel.locator('input[accept=".json"]');
+  await baseline.setInputFiles({ name: 'expected.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(sample)) });
+  await expect(panel.getByText(/符合基准 2\/2/)).toBeVisible();
+  sample.outputs[0].data[1] = 5;
+  await baseline.setInputFiles({ name: 'different.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(sample)) });
+  await expect(panel.getByText(/符合基准 1\/2/)).toBeVisible();
+  await page.getByRole('button', { name: '结果', exact: true }).click();
+  await expect.poll(() => reads).toBe(3);
+  await expect(panel.getByText(/符合基准/)).toHaveCount(0);
+  await expect(panel.getByText('图片分类')).toHaveCount(0);
+  await expect(panel.getByText('本地比对基准 JSON')).toBeVisible();
+  await panel.getByText('刷新结果').click();
+  await expect.poll(() => reads).toBe(4);
+  await expect(panel.getByText('本地比对基准 JSON')).toBeVisible();
+  await expect(panel.getByText('图片分类')).toHaveCount(0);
+  await panel.getByText('刷新结果').click();
+  await expect(panel.getByText('车辆检测 · 1 辆')).toBeVisible();
+  await expect(panel.getByText('置信度 89.00%')).toBeVisible();
+  expect(uploads).toBe(1);
+  expect(tasks).toBe(1);
+});
+
 test('非管理员不能显示实验功能，本地状态不构成授权', async ({ page }) => {
   const viewerSession = { ...session, username: 'viewer', nickname: '观察员', role: 'viewer' as const };
   await mockAuth(page, true, viewerSession);
@@ -936,4 +1058,115 @@ test('多画面工作台已选通道空状态居中', async ({ page }) => {
   expect(emptyBox).not.toBeNull();
   expect(Math.abs((listBox!.x + listBox!.width / 2) - (emptyBox!.x + emptyBox!.width / 2))).toBeLessThan(2);
   expect(Math.abs((listBox!.y + listBox!.height / 2) - (emptyBox!.y + emptyBox!.height / 2))).toBeLessThan(2);
+});
+
+test('停车场复选只申请一个模型，激活后标定、上传并回查', async ({ page }) => {
+  await mockAuth(page, true);
+  await page.addInitScript(() => localStorage.setItem('gmv.preview.experimental_features.admin', 'true'));
+  const contract = { capability: 'vehicle.detect', model_id: 'car-detector', version: '1', revision: 'r1',
+    media_types: ['image/png'], max_bytes: 1048576, max_width: 800, max_height: 600 };
+  const offer = { ...contract, digest: 'a'.repeat(64), component_id: 'avai-1', architecture: 'x86_64',
+    runtime: 'onnx-cpu', accelerator: 'cpu', memory_mb: 512, vram_mb: 0, content_size: 3703063 };
+  let active = false;
+  let denial = '';
+  let submits = 0;
+  let request = '';
+  await page.route('**/api/v2/avai/installations', route => route.fulfill({ json: [] }));
+  await page.route('**/api/v2/nodes', route => route.fulfill({ json: [{
+    ...readySessionNode, node_id: 'avai-one', service: 'avai', kind: 'avai', capabilities: active ? ['vehicle.detect'] : ['tensor.test'],
+  }] }));
+  await page.route('**/api/v2/avai/image-inputs/avai-one', route => route.fulfill({ json: active ? [contract] : [] }));
+  await page.route('**/api/v2/avai/vehicle-plans', async route => {
+    const body = route.request().postDataJSON();
+    expect(body.node_id).toBe('avai-one');
+    expect(body.outputs).toEqual(['vehicle.detect','vehicle.count','parking.occupancy','parking.available']);
+    if (denial) {
+      expect(body.confirm_digest).toBe('');
+      return route.fulfill({ json: { error_code: denial } });
+    }
+    if (!body.confirm_digest) request = body.request_id;
+    else {
+      expect(body.request_id).toBe(request);
+      expect(body.confirm_digest).toBe(offer.digest);
+      active = true;
+    }
+    await route.fulfill({ json: { offer, assignment_id: active ? 'accepted' : '', error_code: '' } });
+  });
+  const task = { task_id: 'parking-1', node_id: 'avai-one', capability: 'vehicle.detect', model: '', state: 'succeeded' };
+  const failed = { ...task, task_id: 'old-task', state: 'failed' };
+  const uploadUrl = 'http://127.0.0.1:19083/internal/uploads/photo';
+  await page.route('**/api/v2/ai/uploads', route => route.fulfill({ status: 201, json: {
+    upload_id:'photo', upload_url:uploadUrl, proof:'test-only', node_id:'avai-one', content_type:'image/png',
+    expires_at_epoch_ms: Date.now()+60000, max_bytes:1048576,
+  }}));
+  await page.route(uploadUrl, route => route.fulfill({ status: 204, headers:{'access-control-allow-origin':'http://127.0.0.1:5174'} }));
+  await page.route('**/api/v2/ai/tasks', async route => {
+    if (route.request().method()==='GET') return route.fulfill({json:submits ? [task,failed] : [failed]});
+    const body=route.request().postDataJSON();
+    expect(body.avai_node_id).toBe('avai-one');
+    expect(body.domain_config.schema).toBe('parking_roi_v1');
+    expect(body.domain_config.slots[0].slot_id).toBe('A');
+    expect(body.domain_config.slots[0].polygon).toHaveLength(4);
+    submits++;
+    await route.fulfill({json:task});
+  });
+  await page.route('**/api/v2/ai/tasks/old-task',route=>route.fulfill({json:{
+    ...failed,error_code:'model_input_contract_mismatch',actual_model_id:'tensor-demo',elapsed_ms:220,
+  }}));
+  await page.route('**/api/v2/ai/tasks/parking-1',route=>route.fulfill({json:{
+    ...task,actual_model_id:contract.model_id,elapsed_ms:310,
+    semantic_result:{schema:'vehicle_detection_v1',version:1,task_kind:'vehicle_detection',vehicle_count:0,items:[],
+      parking_slots:[{slot_id:'A',occupied:false,object_ids:[]}],
+      parking_summary:{total:1,occupied:0,available:1,occupancy_rate:0,calibration_revision:'123456789abc'}}}}));
+  await page.goto('/ai');
+  await page.getByRole('row',{name:/old-task/}).getByText('结果').click();
+  await expect(page.getByText(/推理失败：图片超过/)).toBeVisible();
+  await expect(page.getByText('220 毫秒')).toBeVisible();
+  await page.getByText('交付测试 · tensor.test（无车辆检测）',{exact:true}).first().click();
+  await page.getByRole('option',{name:/^车辆检测/}).click();
+  await page.getByText('空余车位',{exact:true}).click();
+  for (const [code, hint] of [
+    ['no_authorized_deployment', '允许 Guard 按需申请'],
+    ['model_target_inventory_stale', '检查 Agent 是否持续上报清单'],
+    ['model_release_not_published', '核对发布与授权'],
+    ['model_rollout_owned', '核对编排和授权'],
+    ['model_target_architecture_mismatch', '主机架构与模型运行规格不匹配'],
+  ]) {
+    denial = code;
+    await page.getByRole('button', { name: '预览云端方案' }).click();
+    await expect(page.getByText(hint)).toBeVisible();
+    await expect(page.getByRole('button', { name: '确认下载并启用' })).toHaveCount(0);
+  }
+  denial = '';
+  await page.getByRole('button',{name:'预览云端方案'}).click();
+  await expect(page.getByText(/只需一个检测模型/)).toBeVisible();
+  expect(active).toBeFalsy();
+  await page.getByRole('button',{name:'确认下载并启用'}).click();
+  await expect(page.getByText(/同一版本已在本机就绪/)).toBeVisible({timeout:10000});
+  const submit=page.getByRole('button',{name:'上传并推理'});
+  const file=page.locator('input[type=file]').first();
+  const png = async (width:number) => Buffer.from(await page.evaluate(w=>{
+    const c=document.createElement('canvas');
+    c.width=w; c.height=360;
+    return c.toDataURL().split(',')[1];
+  },width),'base64');
+  await file.setInputFiles({name:'large.png',mimeType:'image/png',buffer:await png(1000)});
+  await expect(page.getByText(/图片超出模型限制/)).toBeVisible();
+  await expect(submit).toBeDisabled();
+  await file.setInputFiles({name:'photo.png',mimeType:'image/png',buffer:await png(640)});
+  await expect(submit).toBeDisabled();
+  const editor=page.locator('.editor');
+  await expect(editor).toBeVisible();
+  await page.setViewportSize({width:390,height:844});
+  for(const [x,y] of [[10,10],[120,10],[120,80],[10,80]]) await editor.click({position:{x,y}});
+  await page.getByRole('button',{name:'完成车位'}).click();
+  await page.getByRole('textbox',{name:'车位编号'}).fill('A');
+  await page.setViewportSize({width:1440,height:900});
+  await submit.click();
+  await expect(page.getByText('车辆检测 · 0 辆')).toBeVisible();
+  await expect(page.getByText('空余 1 位 · 占用率 0.0%')).toBeVisible();
+  await expect(page.locator('.overlay polygon')).toHaveCount(1);
+  await page.getByText('刷新结果').click();
+  await expect(page.getByText('A:空闲')).toBeVisible();
+  expect(submits).toBe(1);
 });

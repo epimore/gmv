@@ -1,9 +1,12 @@
+use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
 use base::futures::Stream;
-use base::tokio::sync::mpsc;
+use base::tokio::sync::{mpsc, oneshot};
 use base::tokio_util::sync::CancellationToken;
 use gmv_protocol::common::v1::{
     Endpoint as ProtoEndpoint, EndpointMode as ProtoEndpointMode, NodeIdentity as ProtoIdentity,
@@ -14,11 +17,13 @@ use gmv_protocol::guard::v1::guard_node_control_server::{
     GuardNodeControl, GuardNodeControlServer,
 };
 use gmv_protocol::guard::v1::{
-    EventPriority, GuardToNodeMessage, HostMetrics, NodeHealth, NodeHeartbeat,
-    NodeResourceSnapshot, NodeToGuardMessage, RegisterDecision as ProtoRegisterDecision,
-    RegisterNodeRequest, RegisterNodeResponse, ResourceState, StreamAck, guard_to_node_message,
-    node_to_guard_message,
+    CommandResult, EventPriority, GmvCenterAgentStatusQuery, GmvCenterAgentStatusSnapshot,
+    GuardCommand, GuardToNodeMessage, HostMetrics, NodeHealth, NodeHeartbeat, NodeResourceSnapshot,
+    NodeToGuardMessage, RegisterDecision as ProtoRegisterDecision, RegisterNodeRequest,
+    RegisterNodeResponse, ResourceState, StreamAck, guard_to_node_message, node_to_guard_message,
 };
+use parking_lot::Mutex;
+use prost::Message;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::auth::AuthState;
@@ -43,6 +48,15 @@ pub struct NodeRpcTlsConfig {
     pub private_key_path: PathBuf,
 }
 
+#[derive(Clone)]
+pub struct NodeRpcState {
+    pub registry: RegistryService,
+    pub store: InMemoryGuardStore,
+    pub auth: AuthState,
+    pub forwarder: Option<EventForwarder>,
+    pub control_hub: NodeControlHub,
+}
+
 #[derive(Debug, Clone)]
 pub struct GuardNodeRpc {
     registry: RegistryService,
@@ -51,6 +65,209 @@ pub struct GuardNodeRpc {
     forwarder: Option<EventForwarder>,
     heartbeat_interval_ms: u64,
     heartbeat_timeout_ms: u64,
+    control_hub: NodeControlHub,
+}
+
+#[derive(Debug, Clone)]
+struct ControlConnection {
+    instance_id: String,
+    generation: u64,
+    sender: mpsc::Sender<Result<GuardToNodeMessage, Status>>,
+}
+
+#[derive(Debug)]
+struct PendingCommand {
+    node_id: String,
+    sender: oneshot::Sender<CommandResult>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NodeControlHub {
+    connections: Arc<Mutex<HashMap<String, ControlConnection>>>,
+    pending: Arc<Mutex<HashMap<String, PendingCommand>>>,
+}
+
+impl NodeControlHub {
+    pub async fn query_gmv_center_agent_status(
+        &self,
+        node_id: &str,
+        expected_instance_id: &str,
+        installation_id: &str,
+        host_id: &str,
+        timeout: Duration,
+    ) -> Result<GmvCenterAgentStatusSnapshot, String> {
+        let result = self
+            .agent_request(
+                node_id,
+                expected_instance_id,
+                "gmv-center-agent.health.snapshot.v1",
+                GmvCenterAgentStatusQuery {
+                    installation_id: installation_id.to_owned(),
+                    host_id: host_id.to_owned(),
+                }
+                .encode_to_vec(),
+                timeout,
+            )
+            .await?;
+        let snapshot = GmvCenterAgentStatusSnapshot::decode(result.payload.as_slice())
+            .map_err(|error| format!("invalid gmv-center-agent status response: {error}"))?;
+        if snapshot.installation_id != installation_id {
+            return Err("gmv-center-agent status installation mismatch".to_string());
+        }
+        if snapshot.host_id != host_id {
+            return Err("gmv-center-agent status host mismatch".to_string());
+        }
+        if snapshot.gmv_center_agent_instance_id != expected_instance_id {
+            return Err("gmv-center-agent status instance mismatch".to_string());
+        }
+        Ok(snapshot)
+    }
+
+    pub(crate) async fn capability_request(
+        &self,
+        node_id: &str,
+        instance: &str,
+        request: &gmv_protocol::gmv_center_agent::v1::CapabilityRequest,
+    ) -> Result<gmv_protocol::gmv_center_agent::v1::CapabilityDecision, String> {
+        let result = self
+            .agent_request(
+                node_id,
+                instance,
+                "gmv-center-agent.capability.request.v1",
+                request.encode_to_vec(),
+                Duration::from_secs(3),
+            )
+            .await?;
+        let decision = gmv_protocol::gmv_center_agent::v1::CapabilityDecision::decode(
+            result.payload.as_slice(),
+        )
+        .map_err(|_| "invalid capability decision")?;
+        if decision.request_id != request.request_id
+            || decision.confirm_digest != request.confirm_digest
+            || decision.expires_at_epoch_ms != request.expires_at_epoch_ms
+        {
+            return Err("decision mismatch".into());
+        }
+        Ok(decision)
+    }
+
+    async fn agent_request(
+        &self,
+        node_id: &str,
+        expected_instance_id: &str,
+        kind: &str,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<CommandResult, String> {
+        let connection = self
+            .connections
+            .lock()
+            .get(node_id)
+            .cloned()
+            .ok_or_else(|| "gmv-center-agent control stream is unavailable".to_string())?;
+        if connection.instance_id != expected_instance_id {
+            return Err("gmv-center-agent instance changed".to_string());
+        }
+
+        let command_id = uuid::Uuid::now_v7().to_string();
+        let (sender, receiver) = oneshot::channel();
+        self.pending.lock().insert(
+            command_id.clone(),
+            PendingCommand {
+                node_id: node_id.to_string(),
+                sender,
+            },
+        );
+        let message = GuardToNodeMessage {
+            message_id: command_id.clone(),
+            sent_at_epoch_ms: now_ms(),
+            payload: Some(guard_to_node_message::Payload::Command(GuardCommand {
+                command_id: command_id.clone(),
+                expected_instance_id: expected_instance_id.to_string(),
+                command_type: kind.to_owned(),
+                deadline_ms: u64::try_from(now_ms())
+                    .unwrap_or(0)
+                    .saturating_add(timeout.as_millis().min(u64::MAX as u128) as u64),
+                payload,
+            })),
+        };
+        if !matches!(
+            base::tokio::time::timeout(timeout, connection.sender.send(Ok(message))).await,
+            Ok(Ok(()))
+        ) {
+            self.pending.lock().remove(&command_id);
+            return Err("gmv-center-agent control stream closed".to_string());
+        }
+        let result = match base::tokio::time::timeout(timeout, receiver).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => return Err("gmv-center-agent control response was cancelled".to_string()),
+            Err(_) => {
+                self.pending.lock().remove(&command_id);
+                return Err("gmv-center-agent control response timed out".to_string());
+            }
+        };
+        if result.status != gmv_protocol::guard::v1::CommandStatus::Succeeded as i32 {
+            return Err(result
+                .error
+                .map(|error| error.message)
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| "gmv-center-agent rejected status query".to_string()));
+        }
+        Ok(result)
+    }
+
+    fn attach(
+        &self,
+        owner: &ControlStreamOwner,
+        sender: mpsc::Sender<Result<GuardToNodeMessage, Status>>,
+    ) {
+        let previous = self.connections.lock().insert(
+            owner.identity.node_id.clone(),
+            ControlConnection {
+                instance_id: owner.identity.instance_id.clone(),
+                generation: owner.generation,
+                sender,
+            },
+        );
+        if previous.is_some_and(|connection| {
+            connection.instance_id != owner.identity.instance_id
+                || connection.generation != owner.generation
+        }) {
+            self.pending
+                .lock()
+                .retain(|_, pending| pending.node_id != owner.identity.node_id);
+        }
+    }
+
+    fn resolve(&self, node_id: &str, result: CommandResult) {
+        let mut pending_commands = self.pending.lock();
+        if pending_commands
+            .get(&result.command_id)
+            .is_none_or(|pending| pending.node_id != node_id)
+        {
+            return;
+        }
+        if let Some(pending) = pending_commands.remove(&result.command_id) {
+            let _ = pending.sender.send(result);
+        }
+    }
+
+    fn detach(&self, owner: &ControlStreamOwner) {
+        let should_remove = self
+            .connections
+            .lock()
+            .get(&owner.identity.node_id)
+            .is_some_and(|connection| {
+                connection.instance_id == owner.identity.instance_id
+                    && connection.generation == owner.generation
+            });
+        if should_remove {
+            self.connections.lock().remove(&owner.identity.node_id);
+            self.pending
+                .lock()
+                .retain(|_, pending| pending.node_id != owner.identity.node_id);
+        }
+    }
 }
 
 impl GuardNodeRpc {
@@ -61,6 +278,24 @@ impl GuardNodeRpc {
         heartbeat_timeout_ms: u64,
         forwarder: Option<EventForwarder>,
     ) -> Self {
+        Self::with_control_hub(
+            registry,
+            store,
+            heartbeat_interval_ms,
+            heartbeat_timeout_ms,
+            forwarder,
+            NodeControlHub::default(),
+        )
+    }
+
+    pub fn with_control_hub(
+        registry: RegistryService,
+        store: InMemoryGuardStore,
+        heartbeat_interval_ms: u64,
+        heartbeat_timeout_ms: u64,
+        forwarder: Option<EventForwarder>,
+        control_hub: NodeControlHub,
+    ) -> Self {
         Self {
             registry,
             routes: RouteService::new(store.clone()),
@@ -68,6 +303,7 @@ impl GuardNodeRpc {
             forwarder,
             heartbeat_interval_ms,
             heartbeat_timeout_ms,
+            control_hub,
         }
     }
 }
@@ -110,6 +346,13 @@ impl GuardNodeControl for GuardNodeRpc {
             request.host_metrics.is_some()
         );
         let identity = identity(request.identity)?;
+        let mut node_config = request.config;
+        if !request.installation_id.trim().is_empty() {
+            node_config.insert("installation_id".to_string(), request.installation_id);
+        }
+        if !request.host_id.trim().is_empty() {
+            node_config.insert("host_id".to_string(), request.host_id);
+        }
         let startup_snapshot = request.startup_snapshot.clone();
         let decision = self
             .registry
@@ -121,7 +364,7 @@ impl GuardNodeControl for GuardNodeRpc {
                 zone: (!request.zone.is_empty()).then_some(request.zone),
                 now_ms: now_ms(),
                 takeover: request.takeover,
-                config: request.config,
+                config: node_config,
             })
             .map_err(status)?;
         if let Some(snapshot) = startup_snapshot {
@@ -129,8 +372,15 @@ impl GuardNodeControl for GuardNodeRpc {
                 .store
                 .get_node(&identity.node_id)
                 .map_or(1, |node| node.generation);
-            apply_snapshot(&self.routes, identity.clone(), generation, 1, snapshot)
-                .map_err(status)?;
+            apply_snapshot(
+                &self.store,
+                &self.routes,
+                identity.clone(),
+                generation,
+                1,
+                snapshot,
+            )
+            .map_err(status)?;
         }
         Ok(Response::new(RegisterNodeResponse {
             decision: match decision {
@@ -159,6 +409,7 @@ impl GuardNodeControl for GuardNodeRpc {
         let routes = self.routes.clone();
         let store = self.store.clone();
         let forwarder = self.forwarder.clone();
+        let control_hub = self.control_hub.clone();
         let (tx, rx) = mpsc::channel(32);
         base::tokio::spawn(async move {
             let mut stream_owner: Option<ControlStreamOwner> = None;
@@ -192,7 +443,10 @@ impl GuardNodeControl for GuardNodeRpc {
                     }
                     break ControlStreamEnd::ApplicationError(error_message);
                 }
-                stream_owner.get_or_insert(message_owner.clone());
+                if stream_owner.is_none() {
+                    control_hub.attach(&message_owner, tx.clone());
+                    stream_owner = Some(message_owner.clone());
+                }
                 let sequence = message.sequence;
                 match &message.payload {
                     Some(node_to_guard_message::Payload::Heartbeat(_)) => {
@@ -238,14 +492,11 @@ impl GuardNodeControl for GuardNodeRpc {
                     ),
                 }
                 let result = match message.payload {
-                    Some(node_to_guard_message::Payload::Heartbeat(heartbeat)) => apply_heartbeat(
-                        &registry,
-                        message.identity,
-                        sequence,
-                        message.sent_at_epoch_ms,
-                        heartbeat,
-                    ),
+                    Some(node_to_guard_message::Payload::Heartbeat(heartbeat)) => {
+                        apply_heartbeat(&registry, message_owner, sequence, heartbeat)
+                    }
                     Some(node_to_guard_message::Payload::Snapshot(snapshot)) => apply_snapshot(
+                        &store,
                         &routes,
                         message_owner.identity,
                         message_owner.generation,
@@ -253,7 +504,40 @@ impl GuardNodeControl for GuardNodeRpc {
                         snapshot,
                     ),
                     Some(node_to_guard_message::Payload::Event(event)) => {
+                        if event.topic == "avai.task.terminal" {
+                            #[derive(base::serde::Deserialize)]
+                            #[serde(crate = "base::serde")]
+                            struct Terminal {
+                                task_id: String,
+                                route_id: String,
+                                avai_node_id: String,
+                                avai_instance_id: String,
+                                capability: String,
+                                state: String,
+                            }
+                            if let Ok(t) = base::serde_json::from_slice::<Terminal>(&event.payload)
+                                && message_owner.identity.kind == NodeKind::Avai
+                                && t.avai_node_id == message_owner.identity.node_id
+                                && t.avai_instance_id == message_owner.identity.instance_id
+                                && matches!(t.state.as_str(), "succeeded" | "failed" | "cancelled")
+                                && store
+                                    .get_node(&t.avai_node_id)
+                                    .is_some_and(|n| n.generation == message_owner.generation)
+                            {
+                                store.observe_ai(
+                                    &message_owner.identity,
+                                    &t.route_id,
+                                    &t.task_id,
+                                    ai_state(&t.state),
+                                    &t.capability,
+                                );
+                            }
+                        }
                         apply_event(&store, forwarder.as_ref(), event).await
+                    }
+                    Some(node_to_guard_message::Payload::CommandResult(result)) => {
+                        control_hub.resolve(&message_owner.identity.node_id, result);
+                        Ok(())
                     }
                     _ => Ok(()),
                 };
@@ -275,6 +559,9 @@ impl GuardNodeControl for GuardNodeRpc {
                     break ControlStreamEnd::OutputReceiverDropped;
                 }
             };
+            if let Some(owner) = stream_owner.as_ref() {
+                control_hub.detach(owner);
+            }
             finish_control_stream(&registry, &store, stream_owner.as_ref(), end);
         });
         Ok(Response::new(Box::pin(
@@ -286,10 +573,7 @@ impl GuardNodeControl for GuardNodeRpc {
 pub async fn serve(
     config: NodeRpcConfig,
     listener: StdTcpListener,
-    registry: RegistryService,
-    store: InMemoryGuardStore,
-    auth: AuthState,
-    forwarder: Option<EventForwarder>,
+    state: NodeRpcState,
     cancel: CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     base::log::debug!(
@@ -297,14 +581,16 @@ pub async fn serve(
         config.bind_addr,
         config.tls.is_some()
     );
-    let node_service = GuardNodeRpc::new(
-        registry,
-        store.clone(),
+    let node_service = GuardNodeRpc::with_control_hub(
+        state.registry,
+        state.store.clone(),
         config.heartbeat_interval_ms,
         config.heartbeat_timeout_ms,
-        forwarder,
+        state.forwarder,
+        state.control_hub,
     );
-    let control_service = crate::runtime::control_rpc::GuardControlRpc::with_auth(store, auth);
+    let control_service =
+        crate::runtime::control_rpc::GuardControlRpc::with_auth(state.store, state.auth);
     let mut server_config = base_rpc::RpcServerConfig::default();
     if let Some(tls) = config.tls {
         server_config.tls = Some(base_rpc::load_server_tls_from_files(
@@ -348,14 +634,14 @@ fn endpoint_records(endpoints: Vec<ProtoEndpoint>) -> Vec<EndpointRecord> {
 
 fn apply_heartbeat(
     registry: &RegistryService,
-    identity_value: Option<ProtoIdentity>,
+    owner: ControlStreamOwner,
     sequence: u64,
-    _sent_at_epoch_ms: i64,
     heartbeat: NodeHeartbeat,
 ) -> Result<(), GuardError> {
     registry.heartbeat(HeartbeatReport {
-        identity: identity(identity_value)
-            .map_err(|error| GuardError::InvalidIdentity(error.message().to_string()))?,
+        identity: owner.identity,
+        generation: owner.generation,
+        capabilities: heartbeat.capabilities,
         health: health(heartbeat.health),
         sequence,
         now_ms: now_ms(),
@@ -464,7 +750,20 @@ fn finish_control_stream(
     }
 }
 
+fn ai_state(name: &str) -> gmv_protocol::avai::v1::AiTaskState {
+    use gmv_protocol::avai::v1::AiTaskState::*;
+    match name {
+        "succeeded" => Succeeded,
+        "failed" => Failed,
+        "cancelled" => Cancelled,
+        "pending" => Pending,
+        "running" => Running,
+        _ => Unspecified,
+    }
+}
+
 fn apply_snapshot(
+    store: &InMemoryGuardStore,
     routes: &RouteService,
     owner: NodeIdentity,
     generation: u64,
@@ -472,6 +771,23 @@ fn apply_snapshot(
     snapshot: NodeResourceSnapshot,
 ) -> Result<(), GuardError> {
     let full = snapshot.full;
+    let observations = snapshot
+        .resources
+        .iter()
+        .filter_map(|r| {
+            let id = r.resource.as_ref()?;
+            if owner.kind != NodeKind::Avai || id.resource_type != "ai_task" {
+                return None;
+            }
+            Some((
+                id.resource_id.clone(),
+                r.labels.get("route_id")?.clone(),
+                ai_state(r.labels.get("task_state")?),
+                r.labels.get("capability").cloned().unwrap_or_default(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    let source = owner.clone();
     routes.apply_snapshot(ResourceSnapshot {
         owner,
         generation,
@@ -502,6 +818,9 @@ fn apply_snapshot(
             })
             .collect(),
     })?;
+    for (task, route, state, capability) in observations {
+        store.observe_ai(&source, &route, &task, state, &capability);
+    }
     Ok(())
 }
 
@@ -626,6 +945,7 @@ fn identity(value: Option<ProtoIdentity>) -> Result<NodeIdentity, Status> {
         Some(ProtoNodeKind::Session) => NodeKind::Session,
         Some(ProtoNodeKind::Stream) => NodeKind::Stream,
         Some(ProtoNodeKind::Avai) => NodeKind::Avai,
+        Some(ProtoNodeKind::GmvCenterAgent) => NodeKind::GmvCenterAgent,
         _ => return Err(Status::invalid_argument("node kind is required")),
     };
     Ok(NodeIdentity::new(value.node_id, value.instance_id, kind))
@@ -675,4 +995,209 @@ fn now_ms() -> i64 {
         .map_or(0, |duration| {
             duration.as_millis().min(i64::MAX as u128) as i64
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gmv_protocol::guard::v1::{CenterConnectionState, CommandStatus};
+
+    #[test]
+    fn avai_terminal_snapshot_recovers_without_a_lease_and_rejects_late_running() {
+        use gmv_protocol::{
+            avai::v1::AiTaskState, common::v1::ResourceRef, guard::v1::ResourceReport,
+        };
+        let store = InMemoryGuardStore::default();
+        let routes = RouteService::new(store.clone());
+        let identity = NodeIdentity::new("avai-1", "current", NodeKind::Avai);
+        RegistryService::new(store.clone())
+            .register(RegisterRequest {
+                identity: identity.clone(),
+                capabilities: vec![],
+                endpoints: vec![],
+                host_metrics: Default::default(),
+                zone: None,
+                now_ms: 1,
+                takeover: false,
+                config: Default::default(),
+            })
+            .unwrap();
+        let snapshot = NodeResourceSnapshot {
+            full: true,
+            resources: vec![ResourceReport {
+                resource: Some(ResourceRef {
+                    resource_id: "ai-task".into(),
+                    resource_type: "ai_task".into(),
+                }),
+                state: ResourceState::Failed as i32,
+                labels: HashMap::from([
+                    ("route_id".into(), "route".into()),
+                    ("task_state".into(), "failed".into()),
+                    ("capability".into(), "tensor.test".into()),
+                ]),
+            }],
+        };
+        apply_snapshot(&store, &routes, identity.clone(), 1, 1, snapshot.clone()).unwrap();
+        apply_snapshot(&store, &routes, identity.clone(), 1, 2, snapshot).unwrap();
+        assert!(!store.observe_ai(&identity, "route", "ai-task", AiTaskState::Running, ""));
+        let stale = NodeIdentity::new("avai-1", "old", NodeKind::Avai);
+        assert!(!store.observe_ai(&stale, "route", "ai-task", AiTaskState::Succeeded, ""));
+        assert_eq!(
+            store.ai_observation("route"),
+            Some((AiTaskState::Failed, "tensor.test".into()))
+        );
+        assert_eq!(store.get_route("route").unwrap().state, RouteState::Closed);
+        assert!(store.leases().is_empty());
+    }
+
+    fn owner() -> ControlStreamOwner {
+        ControlStreamOwner {
+            identity: NodeIdentity::new(
+                "gmv-center-agent-1",
+                "instance-1",
+                NodeKind::GmvCenterAgent,
+            ),
+            generation: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn gmv_center_agent_query_is_correlated_and_decoded() {
+        let hub = NodeControlHub::default();
+        let (sender, mut receiver) = mpsc::channel(2);
+        hub.attach(&owner(), sender);
+        let query_hub = hub.clone();
+        let query = base::tokio::spawn(async move {
+            query_hub
+                .query_gmv_center_agent_status(
+                    "gmv-center-agent-1",
+                    "instance-1",
+                    "installation-1",
+                    "host-1",
+                    Duration::from_secs(1),
+                )
+                .await
+        });
+
+        let outbound = receiver.recv().await.unwrap().unwrap();
+        let guard_to_node_message::Payload::Command(command) = outbound.payload.unwrap() else {
+            panic!("expected gmv_center_agent status command");
+        };
+        let request = GmvCenterAgentStatusQuery::decode(command.payload.as_slice()).unwrap();
+        assert_eq!(request.installation_id, "installation-1");
+        assert_eq!(request.host_id, "host-1");
+        hub.resolve(
+            "gmv-center-agent-2",
+            CommandResult {
+                command_id: command.command_id.clone(),
+                status: CommandStatus::Succeeded as i32,
+                ..CommandResult::default()
+            },
+        );
+        base::tokio::task::yield_now().await;
+        assert!(!query.is_finished());
+        hub.resolve(
+            "gmv-center-agent-1",
+            CommandResult {
+                command_id: command.command_id,
+                status: CommandStatus::Succeeded as i32,
+                payload: GmvCenterAgentStatusSnapshot {
+                    installation_id: "installation-1".to_string(),
+                    host_id: "host-1".to_string(),
+                    gmv_center_agent_instance_id: "instance-1".to_string(),
+                    center_connection: CenterConnectionState::Connected as i32,
+                    ..GmvCenterAgentStatusSnapshot::default()
+                }
+                .encode_to_vec(),
+                ..CommandResult::default()
+            },
+        );
+
+        let snapshot = query.await.unwrap().unwrap();
+        assert_eq!(snapshot.installation_id, "installation-1");
+        assert_eq!(
+            snapshot.center_connection,
+            CenterConnectionState::Connected as i32
+        );
+        assert!(hub.pending.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gmv_center_agent_query_timeout_removes_pending_waiter() {
+        let hub = NodeControlHub::default();
+        let (sender, mut receiver) = mpsc::channel(1);
+        hub.attach(&owner(), sender);
+        let query_hub = hub.clone();
+        let query = base::tokio::spawn(async move {
+            query_hub
+                .query_gmv_center_agent_status(
+                    "gmv-center-agent-1",
+                    "instance-1",
+                    "installation-1",
+                    "host-1",
+                    Duration::from_millis(10),
+                )
+                .await
+        });
+        receiver.recv().await.unwrap().unwrap();
+        assert!(query.await.unwrap().unwrap_err().contains("timed out"));
+        assert!(hub.pending.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gmv_center_agent_query_rejects_a_snapshot_with_a_mismatched_identity() {
+        for (installation, host, instance, reason) in [
+            (
+                "installation-2",
+                "host-1",
+                "instance-1",
+                "installation mismatch",
+            ),
+            ("installation-1", "host-2", "instance-1", "host mismatch"),
+            (
+                "installation-1",
+                "host-1",
+                "instance-2",
+                "instance mismatch",
+            ),
+        ] {
+            let hub = NodeControlHub::default();
+            let (sender, mut receiver) = mpsc::channel(1);
+            hub.attach(&owner(), sender);
+            let query_hub = hub.clone();
+            let query = base::tokio::spawn(async move {
+                query_hub
+                    .query_gmv_center_agent_status(
+                        "gmv-center-agent-1",
+                        "instance-1",
+                        "installation-1",
+                        "host-1",
+                        Duration::from_secs(1),
+                    )
+                    .await
+            });
+            let outbound = receiver.recv().await.unwrap().unwrap();
+            let guard_to_node_message::Payload::Command(command) = outbound.payload.unwrap() else {
+                panic!("expected gmv_center_agent status command");
+            };
+            hub.resolve(
+                "gmv-center-agent-1",
+                CommandResult {
+                    command_id: command.command_id,
+                    status: CommandStatus::Succeeded as i32,
+                    payload: GmvCenterAgentStatusSnapshot {
+                        installation_id: installation.to_string(),
+                        host_id: host.to_string(),
+                        gmv_center_agent_instance_id: instance.to_string(),
+                        ..GmvCenterAgentStatusSnapshot::default()
+                    }
+                    .encode_to_vec(),
+                    ..CommandResult::default()
+                },
+            );
+
+            assert!(query.await.unwrap().unwrap_err().contains(reason));
+            assert!(hub.pending.lock().is_empty());
+        }
+    }
 }

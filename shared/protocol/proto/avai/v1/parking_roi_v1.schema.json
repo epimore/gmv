@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "parking_roi_v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "version", "slots"],
+  "properties": {
+    "schema": { "const": "parking_roi_v1" },
+    "version": { "const": 1 },
+    "slots": {
+      "type": "array",
+      "maxItems": 1024,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["slot_id", "polygon"],
+        "properties": {
+          "slot_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "polygon": {
+            "type": "array", "minItems": 3, "maxItems": 64,
+            "items": {
+              "type": "array", "minItems": 2, "maxItems": 2,
+              "items": { "type": "number", "minimum": 0, "maximum": 1 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

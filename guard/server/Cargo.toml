@@ -15,18 +15,19 @@ path = "src/main.rs"
 [dependencies]
 gmv-protocol = { path = "../../shared/protocol" }
 gmv-nodec = { path = "../../shared/nodec" }
+base_mqtt.workspace = true
 parking_lot.workspace = true
 thiserror = "2"
 uuid = { version = "1.23", features = ["v4", "v7"] }
-base = { git = "https://github.com/epimore/pigs.git", rev = "6ef154f" }
-base_db = { git = "https://github.com/epimore/pigs.git", rev = "6ef154f", default-features = false }
+base.workspace = true
+base_db.workspace = true
 sqlx = { version = "0.9", default-features = false, features = ["derive"] }
-base_rpc = { git = "https://github.com/epimore/pigs.git", rev = "6ef154f" }
+base_rpc.workspace = true
 tonic = "0.14"
+prost = "0.14"
 tokio-stream = "0.1"
 reqwest = { workspace = true, features = ["stream"] }
 url.workspace = true
-rumqttc.workspace = true
 axum = { workspace = true, features = ["multipart"] }
 axum-server = { workspace = true, features = ["tls-rustls"] }
 tower-http = { workspace = true, features = ["cors", "fs", "set-header"] }
@@ -40,6 +41,7 @@ sha2 = "0.10"
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }
+tokio = { version = "1.52", features = ["macros", "rt-multi-thread"] }
 
 [features]
 default = ["db-all"]

@@ -76,7 +76,41 @@ export interface MediaOperationSummary<T = unknown> {
   error: MediaOperationError | null;
 }
 export interface MediaTransportCapability { scheme: 'http' | 'https'; http_version: 'http/1.1' | 'h2'; multi_view_limit: number }
-export interface AiTaskSummary { task_id: string; model: string; stream_id: string; node_id: string; state: 'running' | 'cancelled' | 'failed' }
+export interface AiTaskSummary { task_id: string; capability: string; model: string; stream_id: string; node_id: string; state: 'unknown' | 'pending' | 'running' | 'succeeded' | 'cancelled' | 'failed' }
+export interface AiTaskDetail extends AiTaskSummary {
+  result_schema: string;
+  result_schema_version: number;
+  actual_model_id: string;
+  actual_model_version: string;
+  actual_model_revision: string;
+  actual_model_runtime: string;
+  result: unknown;
+  semantic_result?: unknown;
+  error_code: string;
+  error_message: string;
+  elapsed_ms?: number;
+}
+interface AiUploadTicket {
+  upload_id: string;
+  node_id: string;
+  upload_url: string;
+  proof: string;
+  expires_at_epoch_ms: number;
+  content_type: string;
+  max_bytes: number;
+}
+export interface AvaiInstallationNode { node_id: string; instance_id: string; connection: string; health: string; last_seen_at_ms: number }
+export interface AvaiModelDelivery {
+  component_id: string;
+  model_id: string;
+  desired_version: string;
+  desired_revision: string;
+  phase: string;
+  current_version: string;
+  current_revision: string;
+  actual_observed_at_epoch_ms: number;
+}
+export interface AvaiInstallationInfo { model_deliveries?: AvaiModelDelivery[]; installation_id: string; host_id: string; avai_nodes: AvaiInstallationNode[]; gmv_center_agent_nodes: AvaiInstallationNode[]; status_available: boolean; status_error: string | null; center_connection: string | null; current_revision: string | null; desired_revision: string | null; staged_revision: string | null; delivery_state: string | null; observed_at_epoch_ms: number | null; stale: boolean }
 export interface CreateUserPayload { username: string; role: Role; nickname: string; password: string; enabled: boolean; expires_at_ms: number | null }
 export interface UpdateUserPayload { role: Role; nickname?: string; password?: string | null; enabled: boolean; expires_at_ms: number | null }
 export interface UpdateProfilePayload { nickname?: string; password?: string }
@@ -195,6 +229,54 @@ export const listStreamOutputs = (streamId: string, subscriptionId?: string) => 
   return request<StreamOutputSummary[]>('/streams/' + encodeURIComponent(streamId) + '/outputs' + suffix, {}, true, 2_000);
 };
 export const listAiTasks = () => request<AiTaskSummary[]>('/ai/tasks');
+export const getAiTask = (taskId: string, signal: AbortSignal) =>
+  request<AiTaskDetail>('/ai/tasks/' + encodeURIComponent(taskId), { signal });
+
+export interface ImageContract {
+  capability: string; model_id: string; version: string; revision: string;
+  media_types: string[]; max_bytes: number; max_width: number; max_height: number;
+}
+export interface VehiclePlan {
+  node_id: string; request_id: string; outputs: string[]; expires_at_epoch_ms: number; confirm_digest?: string;
+}
+export interface VehicleDecision {
+  error_code: string; assignment_id: string; expires_at_epoch_ms: number;
+  offer: (ImageContract & { digest: string; component_id: string; architecture: string; runtime: string; accelerator: string; content_size: number; memory_mb: number; vram_mb: number }) | null;
+}
+export interface SlotRegion { slot_id: string; polygon: [number, number][] }
+export const imageInputs = (node: string) => request<ImageContract[]>('/avai/image-inputs/' + encodeURIComponent(node), {}, true, 4000);
+export const requestVehiclePlan = (plan: VehiclePlan, signal: AbortSignal) =>
+  request<VehicleDecision>('/avai/vehicle-plans', { method: 'POST', signal, body: JSON.stringify(plan) });
+export async function startImageTask(file: File, capability: string, requestId: string, signal: AbortSignal, node?: string, slots?: SlotRegion[]) {
+  const ticket = await request<AiUploadTicket>('/ai/uploads', {
+    method: 'POST', signal,
+    body: JSON.stringify({ request_id: requestId + '-upload', capability, avai_node_id: node, content_type: file.type, max_bytes: file.size }),
+  });
+  if (file.size > ticket.max_bytes || file.type !== ticket.content_type || ticket.expires_at_epoch_ms <= Date.now()) {
+    throw new ApiError(0, { user_message: '图片超出授权范围或授权已过期，请检查文件后重试' });
+  }
+  const upload = new URL(ticket.upload_url);
+  const allowed = (import.meta.env.VITE_GMV_AVAI_UPLOAD_ORIGINS ?? '').split(',').map((origin: string) => origin.trim());
+  if (import.meta.env.DEV) allowed.push('http://127.0.0.1:19083');
+  if ((upload.origin !== location.origin && !allowed.includes(upload.origin)) ||
+      upload.username || upload.password || upload.search || upload.hash ||
+      !upload.pathname.endsWith('/internal/uploads/' + encodeURIComponent(ticket.upload_id))) {
+    throw new ApiError(0, { user_message: '上传地址未获许可，请检查 AVAI 上传来源配置' });
+  }
+  const response = await fetch(upload, {
+    method: 'POST', signal, body: file, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+    headers: { 'Content-Type': file.type, 'x-gmv-upload-proof': ticket.proof },
+  }).catch(() => { throw new ApiError(0, { user_message: '无法直传图片，请检查 AVAI 连通性及跨域配置' }); });
+  if (response.status !== 204) {
+    throw new ApiError(response.status, { user_message: `AVAI 未接受图片（HTTP ${response.status}），请检查格式与上传授权` });
+  }
+  return request<AiTaskSummary>('/ai/tasks', {
+    method: 'POST', signal,
+    body: JSON.stringify({ request_id: requestId + '-infer', capability, upload_id: ticket.upload_id, avai_node_id: ticket.node_id,
+      domain_config: slots ? { schema: 'parking_roi_v1', version: 1, slots } : undefined }),
+  });
+}
+export const listAvaiInstallations = () => request<AvaiInstallationInfo[]>('/avai/installations');
 export const startAiTask = (streamId: string, model: string, requestId: string) => request<AiTaskSummary>('/ai/tasks', { method: 'POST', body: JSON.stringify({ stream_id: streamId, model, request_id: requestId }) });
 export const cancelAiTask = (taskId: string) => request<AiTaskSummary>('/ai/tasks/' + taskId + '/cancel', { method: 'POST', body: '{}' });
 export const getMediaTransport = () => request<MediaTransportCapability>('/media/transport');
@@ -314,7 +396,7 @@ export interface GbChannelImageListParams { session_node_id: string; start_time_
 export interface GbResourceConfirmationInfo { status: number; resource_kind: string; owner_scope: string; owner_id: string; suggested_enum_id: string; source_parent_id: string; confirmed_by: string; confirmed_at_ms: number; remark: string }
 export interface GbResourceInfo { device_id: string; resource_id: string; name: string; status: string; parent_id: string; type_code: string; enum_id: string; enum_name: string; suggested_kind: string; classification_mode: 'default' | 'manual' | 'manual_stale' | 'unknown' | 'conflict' | 'orphan'; effective_kind: string; effective_owner_scope: string; effective_owner_id: string; warning: string; biz_enable: number; owner_biz_enable: number; supported: boolean; available: boolean; unavailable_reason: string; confirmation: GbResourceConfirmationInfo | null }
 export interface GbResourceConfirmationPayload { request_id: string; resource_kind: 'video' | 'audio_input' | 'audio_output' | 'other'; owner_scope: 'device' | 'resource'; owner_id: string; remark?: string }
-export interface GbSnapshotInfo { session_id: string }
+export interface GbSnapshotInfo { operation_id: string; device_id: string; channel_id: string; session_id: string; session_node_id: string; image_ids: string[] }
 export type GbRecordQueryStatus = 'QUERYING' | 'READY' | 'EMPTY' | 'FAILED';
 export interface GbRecordQueryBatchInfo { batch_id: string; status: GbRecordQueryStatus; start_time_sec: number; end_time_sec: number; created_at_ms: number }
 export interface GbRecordSegmentInfo { segment_id: number; batch_id: string; device_id: string; channel_id: string; remote_device_id: string; name: string; file_path: string; address: string; start_time_sec: number; end_time_sec: number; secrecy: number; record_type: string; recorder_id: string; file_size: number }
@@ -416,4 +498,18 @@ export const stopGbBroadcast = (broadcastId: string, requestId = `ui-broadcast-s
 export const stopGbBroadcastTarget = (broadcastId: string, legId: string, requestId = `ui-broadcast-leg-stop-${Date.now()}`) => request<GbBroadcastOperationSummary>('/gb28181/broadcasts/' + gbPath(broadcastId) + '/targets/' + gbPath(legId) + '/stop', { method: 'POST', body: JSON.stringify({ request_id: requestId }) });
 export interface GbPtzPayload { leftRight: number; upDown: number; inOut: number; horizonSpeed: number; verticalSpeed: number; zoomSpeed: number }
 export const sendGbPtz = (deviceId: string, channelId: string, payload: GbPtzPayload) => request<{ accepted: boolean; count: number }>('/gb28181/devices/' + gbPath(deviceId) + '/channels/' + gbPath(channelId) + '/ptz', { method: 'POST', body: JSON.stringify({ deviceId, channelId, ...payload }) });
+export interface CaptureSchedule {
+  device_id: string; channel_id: string; revision: number; enabled: boolean;
+  interval_sec: number; next_ms: number; last_ms: number; last_state: string;
+}
+const schedulePath = (device: string, channel: string) =>
+  '/gb28181/devices/' + gbPath(device) + '/channels/' + gbPath(channel) + '/capture-schedule';
+export const getCaptureSchedule = (device: string, channel: string) =>
+  request<CaptureSchedule>(schedulePath(device, channel));
+export const saveCaptureSchedule = (schedule: CaptureSchedule) =>
+  request<CaptureSchedule>(schedulePath(schedule.device_id, schedule.channel_id), {
+    method: 'POST',
+    body: JSON.stringify({ request_id: 'schedule-' + crypto.randomUUID(), revision: schedule.revision,
+      enabled: schedule.enabled, interval_sec: schedule.interval_sec }),
+  });
 export const takeGbSnapshot = (deviceId: string, channelId: string) => request<GbSnapshotInfo>('/gb28181/devices/' + gbPath(deviceId) + '/channels/' + gbPath(channelId) + '/images', { method: 'POST', body: JSON.stringify({ request_id: 'ui-snapshot-' + Date.now() }) });

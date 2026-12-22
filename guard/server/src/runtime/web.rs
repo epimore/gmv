@@ -6,8 +6,10 @@ use crate::api::v2::http::HttpState;
 use crate::app_config::GuardAppConfig;
 use crate::auth::AuthState;
 use crate::core::{GuardError, GuardResult};
+use crate::mqttc::MqttPublisher;
 use crate::runtime::application_router;
 use crate::runtime::event_forwarder::EventForwarder;
+use crate::runtime::node_rpc::NodeControlHub;
 use base::tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
@@ -48,8 +50,8 @@ impl WebServerConfig {
             session_ttl: Duration::from_secs(http.session_ttl_sec),
             login_window: Duration::from_secs(http.login_window_sec),
             max_failed_attempts: http.max_failed_attempts,
-            local_admin_username: config.bootstrap.admin.username.clone(),
-            local_admin_login_only: config.bootstrap.admin.local_login_only,
+            local_admin_username: config.bootstrap.admin.credentials.username.clone(),
+            local_admin_login_only: config.bootstrap.admin.credentials.local_login_only,
         };
         result.validate()?;
         Ok(result)
@@ -84,6 +86,8 @@ pub async fn serve(
     command_repository: crate::store::persistent::CommandRepository,
     integration_secrets: Option<crate::integration::secret::IntegrationSecretManager>,
     event_forwarder: Option<EventForwarder>,
+    node_control: NodeControlHub,
+    mqtt_publisher: MqttPublisher,
     cancel: CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     config.validate()?;
@@ -103,10 +107,12 @@ pub async fn serve(
             integration_secrets,
             integration_nonces: crate::integration::hmac::HmacNonceCache::new(300_000, 10_000)?,
             event_forwarder,
+            node_control,
             media_https_http2_verified: config.media_https_http2_verified,
         },
         config.ui_dist_dir.clone(),
-    );
+    )
+    .layer(axum::Extension(mqtt_publisher));
     listener.set_nonblocking(true)?;
     let handle = axum_server::Handle::new();
     let shutdown = handle.clone();
@@ -122,12 +128,12 @@ pub async fn serve(
         .await?;
         axum_server::from_tcp_rustls(listener, rustls)?
             .handle(handle)
-            .serve(app.into_make_service())
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
             .await?;
     } else {
         axum_server::from_tcp(listener)?
             .handle(handle)
-            .serve(app.into_make_service())
+            .serve(app.into_make_service_with_connect_info::<SocketAddr>())
             .await?;
     }
     base::log::debug!(

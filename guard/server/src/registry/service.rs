@@ -39,6 +39,8 @@ pub enum RegisterDecision {
 
 #[derive(Debug, Clone)]
 pub struct HeartbeatReport {
+    pub generation: u64,
+    pub capabilities: Vec<String>,
     pub identity: NodeIdentity,
     pub health: HealthState,
     pub sequence: u64,
@@ -185,15 +187,19 @@ impl RegistryService {
     }
 
     pub fn heartbeat(&self, report: HeartbeatReport) -> GuardResult<()> {
+        let _guard = self.register_lock.lock();
         report.identity.validate()?;
         let mut node = self
             .store
             .get_node(&report.identity.node_id)
             .ok_or_else(|| GuardError::NotFound(format!("node {}", report.identity.node_id)))?;
-        if node.identity.instance_id != report.identity.instance_id {
+        if node.identity != report.identity
+            || node.generation != report.generation
+            || node.connection != ConnectionState::Connected
+        {
             return Err(GuardError::StaleInstance(format!(
-                "node {} stale instance {} current {}",
-                report.identity.node_id, report.identity.instance_id, node.identity.instance_id
+                "node {} heartbeat does not match active registration",
+                report.identity.node_id
             )));
         }
         if report.sequence <= node.sequence {
@@ -201,6 +207,9 @@ impl RegistryService {
                 "node {} stale sequence {} <= {}",
                 report.identity.node_id, report.sequence, node.sequence
             )));
+        }
+        if node.identity.kind == NodeKind::Avai {
+            node.capabilities = report.capabilities;
         }
         node.health = report.health;
         node.scheduling = scheduling_for_health(report.health);
@@ -213,6 +222,7 @@ impl RegistryService {
     }
 
     pub fn expire_stale(&self, now_ms: i64, timeout_ms: u64) -> Vec<String> {
+        let _guard = self.register_lock.lock();
         let mut expired = Vec::new();
         for mut node in self.store.nodes() {
             if node.connection == ConnectionState::Connected
@@ -229,6 +239,7 @@ impl RegistryService {
     }
 
     pub fn disconnect_if_current(&self, identity: &NodeIdentity, generation: u64) -> bool {
+        let _guard = self.register_lock.lock();
         let Some(mut node) = self.store.get_node(&identity.node_id) else {
             return false;
         };
@@ -288,6 +299,39 @@ mod tests {
             registry
                 .register(request("instance-b", NodeKind::Session, true))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn agent_registration_requires_matching_allowlist_entry() {
+        let registry = RegistryService::with_policy(
+            InMemoryGuardStore::default(),
+            RegistryPolicy {
+                node_check_enabled: true,
+                allowed_nodes: std::collections::HashMap::from([(
+                    "domain-1".to_string(),
+                    AllowedNode {
+                        kind: NodeKind::GmvCenterAgent,
+                        service: "gmv-center-agent".to_string(),
+                    },
+                )]),
+            },
+        );
+        let mut unlisted = request("instance-a", NodeKind::GmvCenterAgent, false);
+        unlisted.identity.node_id = "agent-unlisted".to_string();
+        assert!(matches!(
+            registry.register(unlisted),
+            Err(GuardError::InvalidIdentity(_))
+        ));
+        assert!(matches!(
+            registry.register(request("instance-a", NodeKind::Stream, false)),
+            Err(GuardError::InvalidIdentity(_))
+        ));
+        assert_eq!(
+            registry
+                .register(request("instance-a", NodeKind::GmvCenterAgent, false))
+                .unwrap(),
+            RegisterDecision::Accepted
         );
     }
 }

@@ -16,6 +16,7 @@ use crate::guard_integration::{
     init_guard_event_sender,
 };
 use crate::register::core::Register;
+use gmv_nodec::component_management::{UnsupportedDrainOwner, serve_local};
 use gmv_nodec::{NodeReporter, NodeReporterConfig, generate_instance_id};
 use gmv_protocol::common::v1::{Endpoint, EndpointMode};
 use gmv_protocol::guard::v1::NodeResourceSnapshot;
@@ -51,8 +52,12 @@ impl
         Self: Sized,
     {
         let app_info = AppInfo {
-            session_conf: SessionConf::get_session_by_conf(),
-            http: Http::get_http_by_conf(),
+            session_conf: SessionConf::try_conf().map_err(|error| {
+                base::exception::GlobalError::from_external_error(error, |_| {})
+            })?,
+            http: Http::try_conf().map_err(|error| {
+                base::exception::GlobalError::from_external_error(error, |_| {})
+            })?,
         };
         logger::Logger::init()?;
         match db::backend() {
@@ -75,7 +80,8 @@ impl
         }
         let http_listener = app_info.http.listen_http_server()?;
         let tu = app_info.session_conf.listen_gb_server()?;
-        let grpc = crate::state::SessionGrpcConf::get();
+        let grpc = crate::state::SessionGrpcConf::try_conf()
+            .map_err(|error| base::exception::GlobalError::from_external_error(error, |_| {}))?;
         let grpc_listener = TcpListener::bind(grpc.listen_addr).map_err(|error| {
             base::exception::GlobalError::new_sys_error(
                 &format!("bind session grpc {} failed: {error}", grpc.listen_addr),
@@ -109,10 +115,13 @@ impl
     ) -> GlobalResult<()> {
         let http = self.http;
         let node_id = self.session_conf.domain_id.clone();
+        let installation_id = self.session_conf.installation_id.clone();
         let http_endpoint = http
             .public_endpoint()
             .expect("validated session HTTP public URL");
         let grpc = crate::state::SessionGrpcConf::get();
+        let management_socket = grpc.management_socket.clone();
+        let management_component_id = grpc.management_component_id.clone();
         let (grpc_advertised_tls, grpc_advertised_host, grpc_advertised_port) = grpc
             .advertised_endpoint()
             .expect("validated session gRPC advertised URL");
@@ -121,12 +130,37 @@ impl
         let network_rt = GlobalRuntime::register_default(RuntimeType::CommonNetwork)?;
         let service_rt = network_rt.clone();
         network_rt.spawn("session-service", async move {
+            if let Some(socket) = management_socket {
+                let owner = Arc::new(UnsupportedDrainOwner::new(management_component_id));
+                let management_cancel = service_rt.cancel.clone();
+                if let Err(err) = service_rt.spawn("session-component-management", async move {
+                    if let Err(error) = serve_local(&socket, owner, management_cancel).await {
+                        error!("session component management failed: {error}");
+                        GlobalRuntime::request_shutdown_with_error();
+                    }
+                }) {
+                    error!("spawn session component management task failed: {err}");
+                    GlobalRuntime::request_shutdown_with_error();
+                    return;
+                }
+            }
             if let Err(err) = SessionConf::run(tu, &service_rt).await {
                 error!("GB28181 session initialization failed: {err}");
                 GlobalRuntime::request_shutdown_with_error();
                 return;
             }
+            if let Err(err) = crate::http::image::start_source_local_service(
+                &service_rt,
+                &http.image_source_local,
+            )
+            .await
+            {
+                error!("session image source UDS initialization failed: {err}");
+                GlobalRuntime::request_shutdown_with_error();
+                return;
+            }
             let mut node = SessionGuardNode::new(node_id, generate_instance_id(), http_endpoint);
+            node.installation_id = installation_id;
             node.started_at_epoch_ms = started_at_epoch_ms;
             node.endpoints.push(Endpoint {
                 name: "grpc".to_string(),

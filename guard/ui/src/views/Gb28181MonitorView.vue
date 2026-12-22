@@ -471,6 +471,7 @@
                       :title="channelBroadcastReason(channel)">
                       {{ broadcastStarting && broadcastScopeId === channel.channel_id ? '广播启动中' : '广播' }}
                     </el-dropdown-item>
+                    <el-dropdown-item command="schedule" :disabled="!canOperate || scheduleSaving">定频抓拍</el-dropdown-item>
                     <el-dropdown-item command="config" :disabled="!canOperate">配置</el-dropdown-item>
                   </el-dropdown-menu>
                 </template>
@@ -672,6 +673,29 @@
       </div>
     </el-drawer>
 
+    <el-drawer v-model="scheduleDrawer" title="定频抓拍" size="min(420px, 100vw)" destroy-on-close
+      :close-on-click-modal="false" @close="scheduleLoad++">
+      <el-form v-if="schedule" :model="schedule" label-width="110px" class="config-form" :disabled="scheduleSaving">
+        <el-form-item label="设备 ID">{{ schedule.device_id }}</el-form-item>
+        <el-form-item label="通道 ID">{{ schedule.channel_id }}</el-form-item>
+        <el-form-item label="本地定频抓拍"><el-switch v-model="schedule.enabled" aria-label="本地定频抓拍" /></el-form-item>
+        <el-form-item label="间隔（秒）">
+          <el-input-number v-model="schedule.interval_sec" :min="5" :max="86400" :precision="0" :disabled="!schedule.enabled" />
+        </el-form-item>
+        <el-form-item label="最近执行">{{ schedule.last_ms ? formatTime(schedule.last_ms) : '暂无' }}</el-form-item>
+        <el-form-item label="执行结果">{{ scheduleStates[schedule.last_state] || '待确认' }}</el-form-item>
+        <el-form-item label="下次执行">{{ schedule.enabled && schedule.next_ms ? formatTime(schedule.next_ms) : '—' }}</el-form-item>
+        <el-alert title="每次抓拍一张。业务请求优先，通道忙时跳过本轮。关闭后仍可按需抓拍。"
+          type="info" :closable="false" />
+      </el-form>
+      <template #footer>
+        <div class="drawer-footer">
+          <el-button :disabled="scheduleSaving" @click="scheduleDrawer = false">取消</el-button>
+          <el-button type="primary" :loading="scheduleSaving" :disabled="!canOperate || !schedule?.interval_sec" @click="saveSchedule">保存计划</el-button>
+        </div>
+      </template>
+    </el-drawer>
+
     <el-drawer v-model="configDrawer" title="相机业务配置" size="420px" class="camera-config-drawer" destroy-on-close>
       <el-form :model="configForm" label-width="110px" class="config-form">
         <el-form-item label="设备ID"><el-input v-model="configForm.device_id" disabled /></el-form-item>
@@ -799,6 +823,9 @@ import {
   stopCloudRecording,
   stopGbBroadcastTarget,
   takeGbSnapshot,
+  getCaptureSchedule,
+  saveCaptureSchedule,
+  type CaptureSchedule,
   updateGbChannel,
   type GbChannelImageInfo,
   type GbChannelInfo,
@@ -3587,8 +3614,43 @@ async function startLive(channel: GbChannelInfo, outputType: LiveOutputType) {
   await startPlay('preview', channel);
 }
 
+const scheduleDrawer = ref(false);
+const scheduleSaving = ref(false);
+const schedule = ref<CaptureSchedule>();
+const scheduleStates: Record<string, string> = {
+  idle: '暂无', running: '抓拍中', succeeded: '已保存', skipped: '通道忙，已跳过', failed: '抓拍失败', unknown: '结果待确认',
+};
+let scheduleLoad = 0;
+
+async function openSchedule(channel: GbChannelInfo) {
+  const current = ++scheduleLoad;
+  try {
+    const plan = await getCaptureSchedule(channel.device_id, channel.channel_id);
+    if (current !== scheduleLoad) return;
+    schedule.value = plan;
+    scheduleDrawer.value = true;
+  } catch (error) {
+    if (current === scheduleLoad) ElMessage.error(errorMessage(error, '读取抓拍计划失败'));
+  }
+}
+
+async function saveSchedule() {
+  if (!schedule.value || scheduleSaving.value || !canOperate.value) return;
+  scheduleSaving.value = true;
+  try {
+    await saveCaptureSchedule(schedule.value);
+    scheduleDrawer.value = false;
+    ElMessage.success('抓拍计划已保存');
+  } catch (error) {
+    ElMessage.error(errorMessage(error, '保存抓拍计划失败'));
+  } finally {
+    scheduleSaving.value = false;
+  }
+}
+
 function handleChannelMoreCommand(channel: GbChannelInfo, command: string) {
   if (command === 'broadcast') void startBroadcast(channel.channel_id);
+  else if (command === 'schedule') void openSchedule(channel);
   else if (command === 'config') openConfig(channel);
 }
 
@@ -4055,7 +4117,7 @@ async function requestDeviceSnapshot(channel: GbChannelInfo) {
     await takeGbSnapshot(channel.device_id, channel.channel_id);
     selectedChannel.value = channel;
     await loadImages(channel);
-    ElMessage.success('抓拍已提交');
+    ElMessage.success('抓拍图片已保存');
   } catch (error) {
     ElMessage.error(errorMessage(error, '抓拍失败'));
   } finally {

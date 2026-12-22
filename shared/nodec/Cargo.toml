@@ -5,13 +5,17 @@ edition.workspace = true
 authors.workspace = true
 
 [dependencies]
-base = { git = "https://github.com/epimore/pigs.git", rev = "6ef154f", features = [
-    "net",
-] }
-# base = { path = "../../../pigs/base" }
-base_rpc = { git = "https://github.com/epimore/pigs.git", rev = "6ef154f" }
+base = { workspace = true, features = ["net"] }
+base_rpc.workspace = true
 gmv-protocol = { path = "../protocol" }
-sys_metrics = { git = "https://github.com/epimore/pigs.git", rev = "6ef154f" }
+sys_metrics.workspace = true
 tonic = "0.14"
 tokio-stream = "0.1"
 uuid = { version = "1.23", features = ["v7"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading"] }

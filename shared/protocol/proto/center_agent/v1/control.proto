@@ -1,0 +1,482 @@
+syntax = "proto3";
+
+package gmv.center_agent.v1;
+
+import "common/v1/types.proto";
+import "avai/feedback/v1/feedback.proto";
+
+message GmvCenterAgentToCenterMessage {
+  string message_id = 1;
+  uint64 sequence = 2;
+  int64 sent_at_epoch_ms = 3;
+  string installation_id = 4;
+  string gmv_center_agent_instance_id = 5;
+  uint32 protocol_version = 6;
+  string host_id = 7;
+  oneof payload {
+    GmvCenterAgentHello hello = 10;
+    GmvCenterAgentHeartbeat heartbeat = 11;
+    InventorySnapshot inventory = 12;
+    DeliveryReceipt delivery_receipt = 13;
+    CommandReceipt command_receipt = 14;
+    UpgradeRequest upgrade_request = 15;
+    GmvCenterAgentPresence presence = 16;
+    ModelActualObservation model_actual_observation = 17;
+    FeedbackIntake feedback_intake = 18;
+    CapabilityRequest capability_request = 19;
+  }
+}
+
+message CenterToGmvCenterAgentMessage {
+  string message_id = 1;
+  uint64 sequence = 2;
+  int64 sent_at_epoch_ms = 3;
+  string installation_id = 4;
+  string expected_gmv_center_agent_instance_id = 5;
+  uint32 protocol_version = 6;
+  string host_id = 7;
+  oneof payload {
+    DesiredState desired_state = 10;
+    TypedCommand command = 11;
+    ReceiptAck receipt_ack = 12;
+    UpgradeDecision upgrade_decision = 13;
+    ModelActualObservationPolicy model_actual_policy = 14;
+    FeedbackIntakeAck feedback_intake_ack = 15;
+    CapabilityDecision capability_decision = 16;
+  }
+}
+
+// Preview is read-only. Confirmation binds the exact target, selection and expiry.
+message CapabilityRequest {
+  string request_id = 1;
+  string installation_id = 2;
+  string host_id = 3;
+  string component_id = 4;
+  repeated string outputs = 5;
+  int64 expires_at_epoch_ms = 6;
+  string confirm_digest = 7;
+}
+
+message CapabilityDecision {
+  string request_id = 1;
+  string confirm_digest = 2;
+  string error_code = 3;
+  string assignment_id = 4;
+  CapabilityOffer offer = 5;
+  int64 expires_at_epoch_ms = 6;
+}
+
+message CapabilityOffer {
+  string digest = 1;
+  string model_id = 2;
+  string version = 3;
+  string revision = 4;
+  string runtime = 5;
+  string architecture = 6;
+  string accelerator = 7;
+  uint64 content_size = 8;
+  uint64 memory_mb = 9;
+  uint64 vram_mb = 10;
+  repeated string media_types = 11;
+  uint64 max_bytes = 12;
+  uint32 max_width = 13;
+  uint32 max_height = 14;
+  string component_id = 15;
+  string capability = 16;
+}
+
+message FeedbackIntake {
+  string component_id = 1;
+  gmv.avai.feedback.v1.FeedbackPackage package = 2;
+}
+
+enum FeedbackIntakeStatus {
+  FEEDBACK_INTAKE_STATUS_UNSPECIFIED = 0;
+  FEEDBACK_INTAKE_STATUS_ACCEPTED = 1;
+  FEEDBACK_INTAKE_STATUS_REPLAYED = 2;
+  FEEDBACK_INTAKE_STATUS_UPLOAD_REQUIRED = 3;
+  FEEDBACK_INTAKE_STATUS_REJECTED_POLICY = 4;
+  FEEDBACK_INTAKE_STATUS_CONFLICT = 5;
+}
+
+message FeedbackUploadGrant {
+  string upload_id = 1;
+  // The upload token is sent separately; it must not appear in the URL or its query.
+  string upload_url = 2;
+  string upload_token = 3;
+  int64 expires_at_epoch_ms = 4;
+  string feedback_id = 5;
+  string content_hash = 6;
+  string evidence_sha256 = 7;
+  uint64 evidence_size_bytes = 8;
+  string evidence_media_type = 9;
+  string installation_id = 10;
+  string host_id = 11;
+  string component_id = 12;
+  string expected_gmv_center_agent_instance_id = 13;
+}
+
+message FeedbackIntakeAck {
+  string feedback_id = 1;
+  string content_hash = 2;
+  // UPLOAD_REQUIRED is non-terminal and requires a grant; terminal outcomes do not.
+  FeedbackIntakeStatus status = 3;
+  string stable_error_code = 4;
+  FeedbackUploadGrant upload_grant = 5;
+}
+
+message ReceiptAck {
+  string receipt_message_id = 1;
+}
+
+message GmvCenterAgentHello {
+  gmv.common.v1.NodeIdentity identity = 1;
+  string software_version = 2;
+  string manifest_revision = 3;
+  string platform = 4;
+  string architecture = 5;
+}
+
+message GmvCenterAgentHeartbeat {
+  int64 observed_at_epoch_ms = 1;
+  string current_revision = 2;
+  string desired_revision = 3;
+  string staged_revision = 4;
+  uint32 model_actual_observation_contract_version = 5;
+}
+
+message GmvCenterAgentPresence {
+  bool online = 1;
+  int64 observed_at_epoch_ms = 2;
+}
+
+message ModelActualObservationPolicy {
+  uint32 contract_version = 1;
+  bool enabled = 2;
+  int64 expires_at_epoch_ms = 3;
+}
+
+enum ModelActualProbeState {
+  MODEL_ACTUAL_PROBE_STATE_UNSPECIFIED = 0;
+  MODEL_ACTUAL_PROBE_STATE_SUCCESS = 1;
+  MODEL_ACTUAL_PROBE_STATE_FAILED = 2;
+}
+
+message ModelActualCapabilityBinding {
+  string capability = 1;
+  uint64 generation = 2;
+}
+
+enum ModelActualLifecycleState {
+  MODEL_ACTUAL_LIFECYCLE_STATE_UNSPECIFIED = 0;
+  MODEL_ACTUAL_LIFECYCLE_STATE_INSTALLED = 1;
+  MODEL_ACTUAL_LIFECYCLE_STATE_READY = 2;
+  MODEL_ACTUAL_LIFECYCLE_STATE_ACTIVE = 3;
+  MODEL_ACTUAL_LIFECYCLE_STATE_RETIRED = 4;
+  MODEL_ACTUAL_LIFECYCLE_STATE_FAILED = 5;
+}
+
+enum ModelActualHealth {
+  MODEL_ACTUAL_HEALTH_UNSPECIFIED = 0;
+  MODEL_ACTUAL_HEALTH_UNKNOWN = 1;
+  MODEL_ACTUAL_HEALTH_HEALTHY = 2;
+  MODEL_ACTUAL_HEALTH_UNHEALTHY = 3;
+  MODEL_ACTUAL_HEALTH_UNAVAILABLE = 4;
+}
+
+message ModelActualRow {
+  string model_id = 1;
+  string version = 2;
+  string revision = 3;
+  gmv.common.v1.ModelVariantSelector selector = 4;
+  ModelActualLifecycleState lifecycle_state = 5;
+  bool runtime_available = 6;
+  bool loaded = 7;
+  ModelActualHealth health = 8;
+  string stable_error_code = 9;
+  repeated string capabilities = 10;
+  repeated ModelActualCapabilityBinding active_bindings = 11;
+  repeated ModelActualCapabilityBinding previous_bindings = 12;
+  uint64 in_flight_tasks = 13;
+  string manifest_sha256 = 14;
+  int64 source_observed_at_epoch_ms = 15;
+}
+
+message ModelActualObservation {
+  string component_id = 1;
+  uint32 contract_version = 2;
+  ModelActualProbeState probe_state = 3;
+  int64 collection_started_at_epoch_ms = 4;
+  int64 collection_completed_at_epoch_ms = 5;
+  int64 list_observed_at_epoch_ms = 6;
+  string stable_error_code = 7;
+  repeated ModelActualRow models = 8;
+  string completed_model_assignment_id = 9;
+}
+
+message InventorySnapshot {
+  string manifest_revision = 1;
+  int64 observed_at_epoch_ms = 2;
+  repeated ComponentObservation components = 3;
+}
+
+message ComponentObservation {
+  string component_id = 1;
+  string service_type = 2;
+  string declared_version = 3;
+  string observed_version = 4;
+  ComponentState state = 5;
+  string stable_reason = 6;
+  string actual_revision = 7;
+  ComponentActualRevisionState actual_revision_state = 8;
+  string actual_revision_reason = 9;
+  uint32 avai_model_import_contract_version = 10;
+  uint32 ai_model_delivery_contract_version = 11;
+}
+
+message AiModelDesired {
+  gmv.common.v1.ModelDeliveryCorrelation correlation = 1;
+  gmv.common.v1.ModelVariantSelector selector = 2;
+}
+
+enum ComponentActualRevisionState {
+  COMPONENT_ACTUAL_REVISION_STATE_UNSPECIFIED = 0;
+  COMPONENT_ACTUAL_REVISION_STATE_UNKNOWN = 1;
+  COMPONENT_ACTUAL_REVISION_STATE_RUNNING_VERIFIED = 2;
+  COMPONENT_ACTUAL_REVISION_STATE_STOPPED_POINTER_VERIFIED = 3;
+  COMPONENT_ACTUAL_REVISION_STATE_CONFLICT = 4;
+}
+
+enum ComponentState {
+  COMPONENT_STATE_UNSPECIFIED = 0;
+  COMPONENT_STATE_UNKNOWN = 1;
+  COMPONENT_STATE_RUNNING = 2;
+  COMPONENT_STATE_STOPPED = 3;
+  COMPONENT_STATE_MISSING = 4;
+  COMPONENT_STATE_VERSION_MISMATCH = 5;
+  COMPONENT_STATE_UNMANAGED = 6;
+}
+
+message ArtifactManifest {
+  string artifact_id = 1;
+  string version = 2;
+  string revision = 3;
+  ArtifactKind kind = 4;
+  string platform = 5;
+  string architecture = 6;
+  string required_gmv_center_agent_version = 7;
+  string gmv_compatibility = 8;
+  uint64 content_size = 9;
+  string sha256 = 10;
+  bytes signature = 11;
+  string signing_key_id = 12;
+  string package_layout_version = 13;
+  string license_id = 14;
+  string source_framework = 15;
+  string base_model = 16;
+  string redistribution_policy = 17;
+  string training_lineage = 18;
+  string download_url = 19;
+  int64 download_expires_at_epoch_ms = 20;
+  ArtifactPlatform target_platform = 21;
+  ArtifactArchitecture target_architecture = 22;
+  repeated string compatible_component_ids = 23;
+  repeated string compatible_service_types = 24;
+  uint64 unpacked_size = 25;
+  string min_gmv_center_agent_version = 26;
+  string max_gmv_center_agent_version = 27;
+  string min_component_version = 28;
+  string max_component_version = 29;
+  ArtifactPackageLayout package_layout = 30;
+  uint32 readiness_contract_version = 31;
+  ArtifactConfigCompatibility config_compatibility = 32;
+}
+
+enum ArtifactKind {
+  ARTIFACT_KIND_UNSPECIFIED = 0;
+  ARTIFACT_KIND_GMV_BUNDLE = 1;
+  ARTIFACT_KIND_AI_MODEL = 2;
+  ARTIFACT_KIND_COMPONENT_SOFTWARE = 3;
+}
+
+enum ArtifactPlatform {
+  ARTIFACT_PLATFORM_UNSPECIFIED = 0;
+  ARTIFACT_PLATFORM_LINUX = 1;
+  ARTIFACT_PLATFORM_WINDOWS = 2;
+}
+
+enum ArtifactArchitecture {
+  ARTIFACT_ARCHITECTURE_UNSPECIFIED = 0;
+  ARTIFACT_ARCHITECTURE_X86_64 = 1;
+  ARTIFACT_ARCHITECTURE_AARCH64 = 2;
+  ARTIFACT_ARCHITECTURE_ARMV7 = 3;
+}
+
+enum ArtifactPackageLayout {
+  ARTIFACT_PACKAGE_LAYOUT_UNSPECIFIED = 0;
+  ARTIFACT_PACKAGE_LAYOUT_VERSION_1 = 1;
+}
+
+enum ArtifactConfigCompatibility {
+  ARTIFACT_CONFIG_COMPATIBILITY_UNSPECIFIED = 0;
+  ARTIFACT_CONFIG_COMPATIBILITY_UNCHANGED = 1;
+  ARTIFACT_CONFIG_COMPATIBILITY_DECLARATIVE_MIGRATION_REQUIRED = 2;
+}
+
+message DesiredState {
+  string assignment_id = 1;
+  string channel = 2;
+  ArtifactManifest artifact = 3;
+  int64 deadline_epoch_ms = 4;
+  string target_component_id = 5;
+  AiModelDesired ai_model = 6;
+}
+
+message UpgradeRequest {
+  string request_id = 1;
+  ArtifactKind artifact_kind = 2;
+  string channel = 3;
+  string current_revision = 4;
+  string target_revision = 5;
+}
+
+message UpgradeDecision {
+  string request_id = 1;
+  bool accepted = 2;
+  string stable_reason = 3;
+  DesiredState desired_state = 4;
+}
+
+message DeliveryReceipt {
+  string assignment_id = 1;
+  string artifact_id = 2;
+  string revision = 3;
+  DeliveryState state = 4;
+  string stable_error_code = 5;
+  string detail_digest = 6;
+  int64 observed_at_epoch_ms = 7;
+  string actual_revision = 8;
+}
+
+enum DeliveryState {
+  DELIVERY_STATE_UNSPECIFIED = 0;
+  DELIVERY_STATE_NOTICED = 1;
+  DELIVERY_STATE_DOWNLOADING = 2;
+  DELIVERY_STATE_DOWNLOADED = 3;
+  DELIVERY_STATE_VERIFIED = 4;
+  DELIVERY_STATE_STAGED = 5;
+  DELIVERY_STATE_FAILED = 6;
+  DELIVERY_STATE_ACTIVE = 7;
+  DELIVERY_STATE_ROLLED_BACK = 8;
+}
+
+message TypedCommand {
+  string command_id = 1;
+  GmvCenterAgentCommandType command_type = 2;
+  int64 deadline_epoch_ms = 3;
+  string expected_manifest_revision = 4;
+  string operation_id = 5;
+  string installation_id = 6;
+  string host_id = 7;
+  string component_id = 8;
+  oneof request {
+    InventoryRefreshRequest inventory_refresh = 10;
+    HealthSnapshotRequest health_snapshot = 11;
+    ServiceStartRequest service_start = 12;
+    ServiceStopRequest service_stop = 13;
+    ServiceRestartRequest service_restart = 14;
+    LogQueryRequest log_query = 15;
+    DiagnosticCollectRequest diagnostic_collect = 16;
+  }
+}
+
+enum GmvCenterAgentCommandType {
+  GMV_CENTER_AGENT_COMMAND_TYPE_UNSPECIFIED = 0;
+  GMV_CENTER_AGENT_COMMAND_TYPE_INVENTORY_REFRESH = 1;
+  GMV_CENTER_AGENT_COMMAND_TYPE_HEALTH_SNAPSHOT = 2;
+  GMV_CENTER_AGENT_COMMAND_TYPE_SERVICE_START = 3;
+  GMV_CENTER_AGENT_COMMAND_TYPE_SERVICE_STOP = 4;
+  GMV_CENTER_AGENT_COMMAND_TYPE_SERVICE_RESTART = 5;
+  GMV_CENTER_AGENT_COMMAND_TYPE_LOG_QUERY = 6;
+  GMV_CENTER_AGENT_COMMAND_TYPE_DIAGNOSTIC_COLLECT = 7;
+}
+
+message InventoryRefreshRequest {}
+
+message HealthSnapshotRequest {}
+
+message ServiceStartRequest {}
+
+message ServiceStopRequest {}
+
+message ServiceRestartRequest {}
+
+message LogQueryRequest {
+  int64 since_epoch_ms = 1;
+  int64 until_epoch_ms = 2;
+  uint32 tail_lines = 3;
+  string level = 4;
+  string keyword = 5;
+  uint32 max_lines = 6;
+  uint64 max_bytes = 7;
+}
+
+message DiagnosticCollectRequest {}
+
+enum CommandFailureReason {
+  COMMAND_FAILURE_REASON_UNSPECIFIED = 0;
+  COMMAND_FAILURE_REASON_DEADLINE_EXPIRED = 1;
+  COMMAND_FAILURE_REASON_UNKNOWN_COMPONENT = 2;
+  COMMAND_FAILURE_REASON_UNSUPPORTED_CAPABILITY = 3;
+  COMMAND_FAILURE_REASON_MANIFEST_MISMATCH = 4;
+  COMMAND_FAILURE_REASON_ALREADY_TERMINAL = 5;
+  COMMAND_FAILURE_REASON_BUSY_CONFLICT = 6;
+}
+
+enum CommandStepState {
+  COMMAND_STEP_STATE_UNSPECIFIED = 0;
+  COMMAND_STEP_STATE_RUNNING = 1;
+  COMMAND_STEP_STATE_SUCCEEDED = 2;
+  COMMAND_STEP_STATE_FAILED = 3;
+  COMMAND_STEP_STATE_SKIPPED = 4;
+}
+
+message CommandStepResult {
+  string step_name = 1;
+  CommandStepState state = 2;
+  int64 started_at_epoch_ms = 3;
+  int64 completed_at_epoch_ms = 4;
+  CommandFailureReason failure_reason = 5;
+  string stable_error_code = 6;
+  string result_summary = 7;
+}
+
+message CommandResultArtifactRef {
+  string artifact_id = 1;
+  string media_type = 2;
+  uint64 content_size = 3;
+  string sha256 = 4;
+}
+
+message CommandReceipt {
+  string command_id = 1;
+  CommandState state = 2;
+  string stable_error_code = 3;
+  reserved 4;
+  reserved "result";
+  int64 completed_at_epoch_ms = 5;
+  string operation_id = 6;
+  string component_id = 7;
+  int64 started_at_epoch_ms = 8;
+  repeated CommandStepResult steps = 9;
+  string result_summary = 10;
+  CommandResultArtifactRef result_artifact = 11;
+  CommandFailureReason failure_reason = 12;
+}
+
+enum CommandState {
+  COMMAND_STATE_UNSPECIFIED = 0;
+  COMMAND_STATE_SUCCEEDED = 1;
+  COMMAND_STATE_FAILED = 2;
+  COMMAND_STATE_REJECTED = 3;
+}

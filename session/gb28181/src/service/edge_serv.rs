@@ -16,7 +16,7 @@ use axum::body::Bytes;
 use base::chrono::Local;
 use base::err::BaseErrorCode;
 use base::exception::{GlobalError, GlobalResult, GlobalResultExt};
-use base::log::{debug, error, info};
+use base::log::{debug, error, info, warn};
 use base::tokio::fs;
 use base::tokio::sync::mpsc;
 use base::tokio::time::Instant;
@@ -118,7 +118,11 @@ pub async fn snapshot_image(info: SnapshotImage) -> GlobalResult<String> {
     Err(GlobalError::new_biz_error(
         BaseErrorCode::Timeout.code(),
         "快照失败:设备不支持或响应超时",
-        |msg| error!("{msg}"),
+        |_| {
+            warn!(
+                "action=snapshot, stage=wait, outcome=failed, reason=wait_channel_closed_without_result, session_id={session_id}, sn={sn}"
+            )
+        },
     ))
 }
 

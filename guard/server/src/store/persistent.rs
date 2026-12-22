@@ -336,7 +336,7 @@ impl IntegrationRepository {
         last_error_code: Option<&str>,
         last_error_summary: Option<&str>,
         now_ms: i64,
-    ) -> GuardResult<()> {
+    ) -> GuardResult<bool> {
         dispatch_integration!(
             self,
             update_mqtt_runtime_state(
@@ -476,19 +476,23 @@ impl PersistentStore {
         }
         if self.load_users().await?.is_empty() {
             let hash = config.bootstrap.admin.password_hash()?;
-            UserAccount::new(&config.bootstrap.admin.username, Role::Admin, &hash)
-                .validate_password_hash()?;
+            UserAccount::new(
+                &config.bootstrap.admin.credentials.username,
+                Role::Admin,
+                &hash,
+            )
+            .validate_password_hash()?;
             match self {
                 #[cfg(feature = "db-mysql")]
                 Self::Mysql(store) => {
                     store
-                        .bootstrap_admin(&config.bootstrap.admin.username, &hash)
+                        .bootstrap_admin(&config.bootstrap.admin.credentials.username, &hash)
                         .await?;
                 }
                 #[cfg(feature = "db-sqlite")]
                 Self::Sqlite(store) => {
                     store
-                        .bootstrap_admin(&config.bootstrap.admin.username, &hash)
+                        .bootstrap_admin(&config.bootstrap.admin.credentials.username, &hash)
                         .await?;
                 }
             }
@@ -587,7 +591,9 @@ fn apply_mysql_attributes(
     attrs: &MysqlAttrsConfig,
 ) -> MySqlConnectOptions {
     if let Some(level) = &attrs.log_global_sql_level {
-        options = options.log_statements(base::logger::level_filter(level));
+        options = options.log_statements(
+            base::logger::level_filter(level).expect("database log level was validated"),
+        );
     }
     if let Some(timeout_sec) = attrs.log_slow_sql_timeout_sec {
         options = options.log_slow_statements(

@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 
 test('录像查询仅按用户操作发起，并通过票据展示抓拍图集', async ({ page }) => {
   test.setTimeout(60_000);
+  let localEnabled = false;
   let recordQueries = 0;
   const recordLists: URLSearchParams[] = [];
   let cloudRecordingLists = 0;
@@ -121,6 +122,14 @@ test('录像查询仅按用户操作发起，并通过票据展示抓拍图集',
     else if (path === '/api/v2/media/transport') body = { scheme: 'http', http_version: 'http/1.1', multi_view_limit: 6 };
     else if (path === '/api/v2/gb28181/session-nodes/session-1/config') body = { domain: '3402000000', domain_id: device.domain_id, wan_ip: '127.0.0.1', wan_port: 5060 };
     else if (path === '/api/v2/gb28181/devices') body = { items: [device], total: 1, page: 1, page_size: 20 };
+    else if (path.endsWith('/capture-schedule')) {
+      if (request.method() === 'POST') {
+        expect(request.postDataJSON()).toMatchObject({ enabled: true, interval_sec: 30, revision: 0 });
+        localEnabled = true;
+      }
+      body = { device_id: device.device_id, channel_id: channel.channel_id, revision: Number(localEnabled),
+        enabled: localEnabled, interval_sec: 30, last_ms: 0, next_ms: 0, last_state: 'idle' };
+    }
     else if (path.endsWith('/channels')) body = [channel];
     else if (path.endsWith('/resources')) body = [resource, audioOutputResource];
     else if (path.endsWith('/broadcasts/start') && request.method() === 'POST') {
@@ -371,6 +380,14 @@ test('录像查询仅按用户操作发起，并通过票据展示抓拍图集',
   await page.getByRole('menuitem', { name: '配置', exact: true }).click();
   await expect(page.getByRole('heading', { name: '相机业务配置' })).toBeVisible();
   await page.locator('.camera-config-drawer .el-drawer__close-btn').click();
+  await channelCard.getByRole('button', { name: '更多', exact: true }).click();
+  await page.getByRole('menuitem', { name: '定频抓拍' }).click();
+  const timer = page.getByRole('switch', { name: '本地定频抓拍' });
+  await expect(timer).not.toBeChecked();
+  await page.locator('.el-switch').filter({ has: timer }).click();
+  await expect(timer).toBeChecked();
+  await page.getByRole('button', { name: '保存计划' }).click();
+  await expect.poll(() => localEnabled).toBeTruthy();
   await channelCard.getByRole('button', { name: '图集', exact: true }).click();
   await expect(page.getByRole('heading', { name: '抓拍图集', exact: true })).toBeVisible();
   await expect.poll(() => imageAccesses).toBe(2);

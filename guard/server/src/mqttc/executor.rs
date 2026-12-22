@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use base::serde_json::Value;
+use gmv_protocol::avai::v1::VersionedPayload;
 use sha2::{Digest, Sha256};
 
 use crate::api::v2::control::{
@@ -172,6 +173,34 @@ impl MqttCommandExecutor {
                         "count": sequence
                     }))
                 }
+                CommandAction::AiStart if command.payload.get("image_id").is_some() => {
+                    if command.payload.get("stream_id").is_some() {
+                        return Err(GuardError::InvalidConfig(
+                            "select exactly one AI source".into(),
+                        ));
+                    }
+                    let capability = required_payload_string(&command.payload, "capability")?;
+                    let source = crate::api::v2::control::AiTaskSourceInput::SessionImage {
+                        image_id: required_payload_string(&command.payload, "image_id")?,
+                        device_id: required_payload_string(&command.payload, "device_id")?,
+                        channel_id: required_payload_string(&command.payload, "channel_id")?,
+                        session_node_id: required_payload_string(
+                            &command.payload,
+                            "session_node_id",
+                        )?,
+                    };
+                    let domain_config = mqtt_domain_config(&command.payload)?;
+                    self.control
+                        .start_ai_source_with_config(
+                            &command.command_id,
+                            &capability,
+                            "",
+                            source,
+                            domain_config,
+                        )
+                        .await
+                        .and_then(command_result_value)
+                }
                 CommandAction::AiStart => {
                     let stream_id = payload_string(&command.payload, "stream_id")
                         .unwrap_or_else(|| command.target.clone());
@@ -314,6 +343,13 @@ impl MqttCommandExecutor {
                 Ok(Value::Array(result))
             }
             "stream.list" => command_result_value(stream_summaries(&self.store)),
+            "ai.get" => {
+                let id = command_target_or_payload(command, "task_id")?;
+                let mut detail = self.control.query_ai(&id).await?;
+                // Keep raw model tensors off the command result bus.
+                detail.result = None;
+                command_result_value(detail)
+            }
             "ai.list" => command_result_value(ai_task_summaries(&self.store)),
             "runtime.status.get" => {
                 let streams = stream_summaries(&self.store);
@@ -597,20 +633,35 @@ impl MqttCommandExecutor {
             "gb.resource.confirm" => self.confirm_gb_resource(command, false).await,
             "gb.resource.reset" => self.confirm_gb_resource(command, true).await,
             "gb.image.list" => self.list_gb_images(command).await,
+            "gb.image.status" => {
+                let id = command_target_or_payload(command, "operation_id")?;
+                let device = required_payload_string(&command.payload, "device_id")?;
+                let channel = required_payload_string(&command.payload, "channel_id")?;
+                let repo =
+                    self.store.captures.repository.as_ref().ok_or_else(|| {
+                        GuardError::Conflict("capture repository unavailable".into())
+                    })?;
+                repo.capture_status("mqtt", &command.integration_id, &id, &device, &channel)
+                    .await
+            }
             "gb.image.snapshot" => {
                 let device_id = required_payload_string(&command.payload, "device_id")?;
                 let channel_id = command_target_or_payload(command, "channel_id")?;
-                let session_id = self
+                let snapshot = self
                     .control
-                    .snapshot_image(
-                        &command.command_id,
-                        &device_id,
-                        &channel_id,
-                        payload_u32(&command.payload, "count"),
-                        payload_u32(&command.payload, "interval"),
-                    )
+                    .capture(crate::store::capture::Capture {
+                        id: &command.command_id,
+                        device: &device_id,
+                        channel: &channel_id,
+                        count: optional_payload_u32(&command.payload, "count")?.unwrap_or_default(),
+                        interval: optional_payload_u32(&command.payload, "interval")?
+                            .unwrap_or_default(),
+                        source: "mqtt",
+                        caller: &command.integration_id,
+                        expires_ms: command.expires_at_ms,
+                    })
                     .await?;
-                Ok(base::serde_json::json!({"session_id": session_id}))
+                command_result_value(snapshot)
             }
             "gb.image.access" => self.issue_gb_image_access(command).await,
             "gb.image.cover" => self.set_gb_image_cover(command).await,
@@ -1266,6 +1317,35 @@ impl MqttCommandExecutor {
         );
         Ok(())
     }
+}
+
+fn mqtt_domain_config(payload: &Value) -> GuardResult<Option<VersionedPayload>> {
+    let Some(value) = payload.get("domain_config") else {
+        return Ok(None);
+    };
+    let schema = value
+        .get("schema")
+        .and_then(Value::as_str)
+        .ok_or_else(|| GuardError::InvalidConfig("domain_config.schema is required".into()))?;
+    let version = value
+        .get("version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| GuardError::InvalidConfig("domain_config.version is required".into()))?;
+    if schema != "parking_roi_v1" || version != 1 {
+        return Err(GuardError::InvalidConfig(
+            "unsupported domain_config schema".into(),
+        ));
+    }
+    let json = base::serde_json::to_vec(value)
+        .map_err(|_| GuardError::InvalidConfig("domain_config is not valid JSON".into()))?;
+    if json.len() > 64 * 1024 {
+        return Err(GuardError::Capacity("domain_config is too large".into()));
+    }
+    Ok(Some(VersionedPayload {
+        schema: schema.to_string(),
+        version: 1,
+        json,
+    }))
 }
 
 fn command_result_value<T: base::serde::Serialize>(value: T) -> GuardResult<Value> {

@@ -7,6 +7,7 @@ pub enum NodeKind {
     Session,
     Stream,
     Avai,
+    GmvCenterAgent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -2,7 +2,9 @@ use std::io;
 use std::path::PathBuf;
 
 fn main() -> io::Result<()> {
-    let proto_root = PathBuf::from("proto");
+    let manifest_dir =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set"));
+    let proto_root = manifest_dir.join("proto");
     let protos = [
         proto_root.join("common/v1/types.proto"),
         proto_root.join("guard/v1/node_control.proto"),
@@ -10,6 +12,11 @@ fn main() -> io::Result<()> {
         proto_root.join("session/v1/control.proto"),
         proto_root.join("stream/v1/control.proto"),
         proto_root.join("avai/v1/control.proto"),
+        proto_root.join("avai/model_management/v1/management.proto"),
+        proto_root.join("avai/feedback/v1/feedback.proto"),
+        proto_root.join("avai/external_provider/v1/provider.proto"),
+        proto_root.join("center_agent/v1/control.proto"),
+        proto_root.join("component_management/v1/management.proto"),
     ];
 
     println!("cargo:rerun-if-changed=build.rs");

@@ -9,6 +9,7 @@ use base::log::{debug, error, info, warn};
 use base::logger;
 use base::logger::episode::{EpisodeDecision, FailureEpisode};
 use base::utils::rt::{GlobalRuntime, RuntimeType};
+use gmv_nodec::component_management::{UnsupportedDrainOwner, serve_local};
 use sha2::{Digest, Sha256};
 
 use crate::api::v2::ApiV2;
@@ -44,7 +45,8 @@ impl Daemon<GuardListeners> for AppInfo {
         Self: Sized,
     {
         logger::Logger::init()?;
-        let config = GuardAppConfig::current();
+        let config = GuardAppConfig::current()
+            .map_err(|error| GlobalError::from_external_error(error, |_| {}))?;
         config
             .validate()
             .map_err(|error| global_error(format!("guard config invalid: {error}")))?;
@@ -98,6 +100,18 @@ pub async fn start_guard(
     listeners: GuardListeners,
     runtime: GlobalRuntime,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(socket) = config.management_socket.clone() {
+        let owner = Arc::new(UnsupportedDrainOwner::new(
+            config.management_component_id.clone(),
+        ));
+        let management_cancel = runtime.cancel.clone();
+        runtime.spawn("guard-component-management", async move {
+            if let Err(error) = serve_local(&socket, owner, management_cancel).await {
+                base::log::error!("Guard component management failed: {error}");
+                GlobalRuntime::request_shutdown_with_error();
+            }
+        })?;
+    }
     let web_config = WebServerConfig::from_app(&config)?;
     let persistent = PersistentStore::connect(&config).await?;
     persistent.initialize(&config).await?;
@@ -113,7 +127,8 @@ pub async fn start_guard(
             &integration_master_key.key_material,
         )?,
     ));
-    let store = InMemoryGuardStore::default();
+    let mut store = InMemoryGuardStore::default();
+    store.captures.repository = Some(persistent.command_repository());
     let auth = AuthState::new(
         users,
         SessionPolicy {
@@ -142,8 +157,20 @@ pub async fn start_guard(
     };
     let mut background_tasks = vec![
         (
+            "capture-schedule",
+            crate::store::capture::spawn_scheduler(
+                &runtime,
+                api_store.clone(),
+                persistent.command_repository(),
+            )?,
+        ),
+        (
             "node-expirer",
             node_expirer::spawn(&runtime, registry.clone(), config.grpc.heartbeat_timeout_ms)?,
+        ),
+        (
+            "ai-reconcile",
+            lease_expirer::spawn_ai_reconciler(&runtime, api_store.clone())?,
         ),
         (
             "lease-expirer",
@@ -171,19 +198,9 @@ pub async fn start_guard(
     );
     let mqtt_publisher = mqtt_manager.publisher();
     let mqtt_cancel = runtime.cancel.clone();
-    let mqtt_shutdown = mqtt_cancel.clone();
     background_tasks.push((
         "mqtt-runtime-manager",
-        runtime.spawn("guard-mqtt-runtime-manager", async move {
-            if let Err(error) = mqtt_manager.run(mqtt_cancel).await {
-                error!(
-                    "MQTT runtime manager failed: action=mqtt_runtime, stage=manager, outcome=failed, reason={error}"
-                );
-                if !mqtt_shutdown.is_cancelled() {
-                    GlobalRuntime::request_shutdown_with_error();
-                }
-            }
-        })?,
+        runtime.spawn("guard-mqtt-runtime-manager", mqtt_manager.run(mqtt_cancel))?,
     ));
     let event_forwarder = Some(
         EventForwarder::new(persistent.outbox_repository(), Vec::new())
@@ -198,7 +215,7 @@ pub async fn start_guard(
     let mut delivery = DeliveryRouter::default();
     delivery = delivery.with(
         crate::store::model::OutboxDestinationKind::Mqtt,
-        Arc::new(mqtt_publisher),
+        Arc::new(mqtt_publisher.clone()),
     );
     if let Some(cipher) = integration_secrets.clone() {
         delivery = delivery.with(
@@ -213,6 +230,7 @@ pub async fn start_guard(
         "outbox-worker",
         spawn_outbox_worker(&runtime, persistent.outbox_repository(), delivery)?,
     ));
+    let node_control = node_rpc::NodeControlHub::default();
     let web = web::serve(
         web_config,
         listeners.web,
@@ -224,15 +242,20 @@ pub async fn start_guard(
         persistent.command_repository(),
         integration_secrets,
         event_forwarder.clone(),
+        node_control.clone(),
+        mqtt_publisher,
         runtime.cancel.clone(),
     );
     let rpc = node_rpc::serve(
         rpc_config,
         listeners.rpc,
-        registry,
-        api_store.clone(),
-        auth,
-        event_forwarder,
+        node_rpc::NodeRpcState {
+            registry,
+            store: api_store.clone(),
+            auth,
+            forwarder: event_forwarder,
+            control_hub: node_control,
+        },
         runtime.cancel.clone(),
     );
     let web_cancel = runtime.cancel.clone();

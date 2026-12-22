@@ -22,7 +22,7 @@ const MIN_OUT_IDLE_TIMEOUT: u8 = 12;
 const MAX_OUT_IDLE_TIMEOUT: u8 = 120;
 impl StreamConf {
     pub fn init_by_conf() -> Self {
-        StreamConf::conf()
+        StreamConf::try_conf().expect("stream configuration was validated during startup")
     }
 
     pub fn resolve_media_timeouts(
@@ -61,11 +61,16 @@ fn validate_media_timeouts(in_wait_timeout: u8, out_idle_timeout: u8) -> Result<
 #[serde(crate = "base::serde")]
 #[conf(prefix = "server", check)]
 pub struct ServerConf {
+    pub installation_id: String,
     #[serde(default = "default_name")]
     pub name: String,
     pub http: HttpServerConf,
     pub grpc: GrpcServerConf,
     pub media: MediaServerConf,
+    #[serde(default)]
+    pub management_socket: Option<PathBuf>,
+    #[serde(default = "default_management_component_id")]
+    pub management_component_id: String,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -284,15 +289,15 @@ fn validate_advertised_host(host: &str) -> Result<(), String> {
 }
 
 impl ServerConf {
-    pub fn init_by_conf() -> Self {
-        let mut server_conf = ServerConf::conf();
+    pub fn try_init_by_conf() -> Result<Self, base::cfg_lib::conf::ConfigError> {
+        let mut server_conf = ServerConf::try_conf()?;
         server_conf.http.public_url = server_conf
             .http
             .public_url
             .trim_end_matches('/')
             .to_string();
         server_conf.media.normalize();
-        server_conf
+        Ok(server_conf)
     }
 
     pub fn media_listener_conf(&self) -> Result<MediaListenerConf, String> {
@@ -300,8 +305,19 @@ impl ServerConf {
     }
 
     fn validate(&self) -> Result<(), String> {
+        if self.installation_id.trim().is_empty() {
+            return Err("server.installation_id must not be empty".to_string());
+        }
         if self.name.trim().is_empty() {
             return Err("server.name must not be empty".to_string());
+        }
+        if self.management_component_id.trim().is_empty() {
+            return Err("server.management_component_id must not be empty".to_string());
+        }
+        if let Some(socket) = &self.management_socket
+            && !gmv_nodec::component_management::local_transport::valid_management_endpoint(socket)
+        {
+            return Err("server.management_socket must be an absolute normalized path".to_string());
         }
         if self.http.listen_addr.port() == 0 {
             return Err("server.http.listen_addr port must not be zero".to_string());
@@ -330,6 +346,10 @@ impl ServerConf {
             self.grpc.listen_addr.port(),
         )
     }
+}
+
+fn default_management_component_id() -> String {
+    "stream".to_string()
 }
 
 fn validate_tls_files(
@@ -383,6 +403,8 @@ impl CheckFromConf for ServerConf {
 pub struct GuardConf {
     #[serde(default = "default_guard_endpoint")]
     pub endpoint: String,
+    #[serde(default)]
+    pub takeover: bool,
 }
 serde_default!(
     default_guard_endpoint,
@@ -390,8 +412,8 @@ serde_default!(
     env_string("GMV_GUARD_ENDPOINT", "http://127.0.0.1:18080")
 );
 impl GuardConf {
-    pub fn init_by_conf() -> Self {
-        GuardConf::conf()
+    pub fn try_init_by_conf() -> Result<Self, base::cfg_lib::conf::ConfigError> {
+        GuardConf::try_conf()
     }
 }
 impl CheckFromConf for GuardConf {
@@ -412,9 +434,10 @@ fn env_string(name: &str, default: &str) -> String {
 #[cfg(test)]
 mod tests {
     use crate::general::cfg::{MediaListenerMode, MediaPortRange, ServerConf, StreamConf};
-    use base::cfg_lib::conf::init_cfg;
+    use base::cfg_lib::conf::try_init_cfg;
 
     const SINGLE_SERVER_YAML: &str = r#"
+installation_id: test-installation
 name: stream-test
 http:
   listen_addr: 0.0.0.0:28570
@@ -430,6 +453,7 @@ media:
 "#;
 
     const MULTI_SERVER_YAML: &str = r#"
+installation_id: test-installation
 name: stream-test
 http:
   listen_addr: 0.0.0.0:28570
@@ -454,8 +478,8 @@ media:
     //   hls 与 flv: 都为false时，触发panic
     #[test]
     fn test_check_init_conf() {
-        init_cfg("config.yml".to_string());
-        let cf: ServerConf = ServerConf::init_by_conf();
+        try_init_cfg("config.yml").unwrap();
+        let cf: ServerConf = ServerConf::try_init_by_conf().unwrap();
         println!("{:?}", cf);
     }
 

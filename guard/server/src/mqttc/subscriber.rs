@@ -14,6 +14,18 @@ use crate::store::persistent::IntegrationRepository;
 #[cfg(feature = "db-sqlite")]
 use crate::store::sqlite::SqliteStore;
 
+pub(super) fn log_command_id(value: &str) -> &str {
+    if (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
+    {
+        value
+    } else {
+        "<redacted>"
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(crate = "base::serde", deny_unknown_fields)]
 pub struct MqttCommand {
@@ -158,17 +170,7 @@ impl MqttCommandPolicy {
         repository: &CommandIdRepository,
     ) -> GuardResult<Option<RoutedCommand>> {
         let (command, routed) = self.validate(payload, now_ms)?;
-        if !repository.claim_mqtt(&command, now_ms).await? {
-            base::log::debug!(
-                "MQTT command reused: action=mqtt_command, stage=claim, outcome=duplicate, command_id={}, integration_id={}, command_action={}, target={}",
-                command.command_id,
-                command.integration_id,
-                command.action,
-                command.target
-            );
-            return Ok(None);
-        }
-        Ok(Some(routed))
+        Self::claim_command(repository, &command, routed, now_ms).await
     }
 
     pub async fn decode_authorized_topic_with_repository(
@@ -179,18 +181,48 @@ impl MqttCommandPolicy {
         repository: &CommandIdRepository,
         integrations: &IntegrationRepository,
     ) -> GuardResult<Option<RoutedCommand>> {
-        let (command, routed) = self.validate_command(payload, now_ms)?;
-        integrations
+        let (command, routed) = match self.validate_command(payload, now_ms) {
+            Ok(value) => value,
+            Err(error) => {
+                base::log::warn!(
+                    "action=mqtt_command, stage=validation, outcome=rejected, reason=invalid_command"
+                );
+                return Err(error);
+            }
+        };
+        if let Err(error) = integrations
             .authorize_mqtt_command(topic, &command.integration_id, &command.action, now_ms)
-            .await?;
-        if !repository.claim_mqtt(&command, now_ms).await? {
+            .await
+        {
+            let command_id = log_command_id(&command.command_id);
+            if matches!(&error, GuardError::InvalidIdentity(_)) {
+                base::log::warn!(
+                    "action=mqtt_command, stage=authorization, outcome=rejected, reason=not_authorized, command_id={command_id}"
+                );
+            } else {
+                base::log::error!(
+                    "action=mqtt_command, stage=authorization, outcome=failed, reason=lookup_failed, command_id={command_id}"
+                );
+            }
+            return Err(error);
+        }
+        Self::claim_command(repository, &command, routed, now_ms).await
+    }
+
+    async fn claim_command(
+        repository: &CommandIdRepository,
+        command: &MqttCommand,
+        routed: RoutedCommand,
+        now_ms: i64,
+    ) -> GuardResult<Option<RoutedCommand>> {
+        let command_id = log_command_id(&command.command_id);
+        let claimed = repository.claim_mqtt(command, now_ms).await.inspect_err(|_| {
+            base::log::error!("action=mqtt_command, stage=claim, outcome=failed, reason=claim_store_error, command_id={command_id}");
+        })?;
+        if !claimed {
             base::log::debug!(
-                "MQTT command reused: action=mqtt_command, stage=claim, outcome=duplicate, command_id={}, integration_id={}, command_action={}, target={}, topic={}",
-                command.command_id,
-                command.integration_id,
-                command.action,
-                command.target,
-                topic
+                "action=mqtt_command, stage=claim, outcome=duplicate, command_id={command_id}, command_action={}",
+                routed.action.as_str()
             );
             return Ok(None);
         }

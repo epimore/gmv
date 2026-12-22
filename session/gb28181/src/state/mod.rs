@@ -21,6 +21,10 @@ pub struct SessionGrpcConf {
     pub advertised_url: String,
     #[serde(default)]
     pub tls: GrpcTlsConf,
+    #[serde(default)]
+    pub management_socket: Option<PathBuf>,
+    #[serde(default = "default_management_component_id")]
+    pub management_component_id: String,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -66,13 +70,29 @@ impl CheckFromConf for SessionGrpcConf {
                 "server.grpc.tls启用时certificate_path和private_key_path不能为空".to_string(),
             ));
         }
+        if self.management_component_id.trim().is_empty() {
+            return Err(FieldCheckError::BizError(
+                "server.grpc.management_component_id不能为空".to_string(),
+            ));
+        }
+        if let Some(socket) = &self.management_socket
+            && !gmv_nodec::component_management::local_transport::valid_management_endpoint(socket)
+        {
+            return Err(FieldCheckError::BizError(
+                "server.grpc.management_socket必须是规范化绝对路径".to_string(),
+            ));
+        }
         Ok(())
     }
 }
 
+fn default_management_component_id() -> String {
+    "session".to_string()
+}
+
 impl SessionGrpcConf {
     pub fn get() -> Self {
-        Self::conf()
+        Self::try_conf().expect("session gRPC configuration was validated during startup")
     }
 
     pub fn endpoint(&self) -> String {
@@ -157,11 +177,11 @@ impl Default for GuardConf {
 
 impl GuardConf {
     pub fn get() -> Self {
-        Self::conf()
+        Self::try_conf().expect("session Guard configuration was validated during startup")
     }
 
     pub fn get_or_default() -> Self {
-        std::panic::catch_unwind(Self::conf).unwrap_or_default()
+        Self::try_conf().unwrap_or_default()
     }
 }
 
@@ -178,7 +198,9 @@ static ALARM_CONF: OnceLock<AlarmConf> = OnceLock::new();
 
 impl AlarmConf {
     pub fn get_alarm_conf() -> &'static Self {
-        ALARM_CONF.get_or_init(|| AlarmConf::conf())
+        ALARM_CONF.get_or_init(|| {
+            AlarmConf::try_conf().expect("session alarm configuration was validated during startup")
+        })
     }
 }
 
@@ -261,18 +283,17 @@ serde_default!(default_access_ticket_idle_ttl_secs, u64, 300);
 serde_default!(default_access_ticket_max_ttl_secs, u64, 21_600);
 impl CheckFromConf for DownloadConf {
     fn _field_check(&self) -> Result<(), FieldCheckError> {
-        let dc = DownloadConf::conf();
-        fs::create_dir_all(&dc.storage_path).map_err(|e| {
+        fs::create_dir_all(&self.storage_path).map_err(|e| {
             FieldCheckError::BizError(format!("create download dir failed: {}", e.to_string()))
         })?;
-        if dc.access_ticket_idle_ttl_secs == 0
-            || dc.access_ticket_max_ttl_secs < dc.access_ticket_idle_ttl_secs
+        if self.access_ticket_idle_ttl_secs == 0
+            || self.access_ticket_max_ttl_secs < self.access_ticket_idle_ttl_secs
         {
             return Err(FieldCheckError::BizError(
                 "server.download access ticket TTL 配置无效".to_string(),
             ));
         }
-        let public_base_url = dc.public_base_url.trim();
+        let public_base_url = self.public_base_url.trim();
         if !public_base_url.is_empty()
             && !(public_base_url.starts_with("http://") || public_base_url.starts_with("https://"))
         {
@@ -286,7 +307,8 @@ impl CheckFromConf for DownloadConf {
 
 impl DownloadConf {
     pub fn get_download_conf() -> Self {
-        DownloadConf::conf()
+        DownloadConf::try_conf()
+            .expect("session download configuration was validated during startup")
     }
 }
 
@@ -319,6 +341,8 @@ mod tests {
             listen_addr: "127.0.0.1:19081".parse().unwrap(),
             advertised_url: "https://session-rpc.example.com:443".to_string(),
             tls: GrpcTlsConf::default(),
+            management_socket: None,
+            management_component_id: "session".to_string(),
         };
 
         assert_eq!(

@@ -26,6 +26,27 @@
       :hint="item.hint"
     />
 
+    <GlassPanel class="span-12" title="注册服务状态" subtitle="按 Guard 节点类型汇总 · 点击查看节点和最近心跳">
+      <el-empty v-if="!nodesAvailable" description="节点状态暂不可用" />
+      <el-empty v-else-if="!serviceGroups.length" description="暂无已知节点" />
+      <div v-else class="capability-grid">
+        <button
+          v-for="group in serviceGroups"
+          :key="group.kind"
+          class="capability-card"
+          type="button"
+          @click="router.push({ path: '/system/health', query: { kind: group.kind } })"
+        >
+          <b>{{ nodeKindLabel(group.kind) }}</b>
+          <div class="capability-foot">
+            <StatusPill :label="`就绪 ${group.ready}`" tone="ready" />
+            <StatusPill :label="`异常 ${group.warning}`" :tone="group.warning ? 'warning' : 'info'" />
+            <StatusPill :label="`离线 ${group.offline}`" :tone="group.offline ? 'offline' : 'info'" />
+          </div>
+        </button>
+      </div>
+    </GlassPanel>
+
     <GlassPanel
       class="span-7"
       title="边端能力矩阵"
@@ -153,6 +174,7 @@ import GlassPanel from "@/components/GlassPanel.vue";
 import MetricCard from "@/components/MetricCard.vue";
 import StatusPill from "@/components/StatusPill.vue";
 import { useExperimentalFeaturesStore } from "@/stores/experimentalFeatures";
+import { nodeHealthLevel, nodeKindLabel, type NodeHealthLevel } from "@/utils/nodeHealth";
 import { formatDateTime } from "@/utils/dateTime";
 
 type Tone = "ready" | "warning" | "danger" | "info";
@@ -192,17 +214,27 @@ const outbox = ref<OutboxInfo[]>([]);
 const events = ref<EventItem[]>([]);
 const nodesAvailable = ref(true);
 const leasesAvailable = ref(true);
-const aiAvailable = ref(true);
+const aiAvailable = ref(false);
 const outboxAvailable = ref(true);
 const eventsAvailable = ref(true);
 
 const readyNodes = computed(() => nodes.value.filter(isNodeReady));
 const offlineNodes = computed(() =>
-  nodes.value.filter((node) => node.connection !== "CONNECTED" || node.health === "OFFLINE"),
+  nodes.value.filter((node) => nodeHealthLevel(node) === "offline"),
 );
 const degradedNodes = computed(() =>
-  nodes.value.filter((node) => !isNodeReady(node) && !offlineNodes.value.includes(node)),
+  nodes.value.filter((node) => nodeHealthLevel(node) === "warning"),
 );
+const serviceGroups = computed(() => {
+  const groups = new Map<string, Record<NodeHealthLevel, number>>();
+  for (const node of nodes.value) {
+    const counts = groups.get(node.kind) ?? { ready: 0, warning: 0, offline: 0 };
+    counts[nodeHealthLevel(node)] += 1;
+    groups.set(node.kind, counts);
+  }
+  return [...groups].map(([kind, counts]) => ({ kind, ...counts }))
+    .sort((left, right) => nodeKindLabel(left.kind).localeCompare(nodeKindLabel(right.kind)));
+});
 const runningAiTasks = computed(() => aiTasks.value.filter((item) => item.state === "running"));
 const activeLeases = computed(() =>
   leases.value.filter((item) => item.state === "allocated" || item.state === "confirmed"),
@@ -454,6 +486,8 @@ const capabilities = computed<CapabilityItem[]>(() => {
     ),
   ];
   if (!experimental.enabled) return items;
+  const avaiNodes = nodes.value.filter((node) => node.kind === "avai");
+  const avaiConnected = avaiNodes.some((node) => nodeHealthLevel(node) !== "offline");
   items.push(
     {
       ...capabilityFromNodes("05", "ONVIF", "设备发现与通道控制入口", "/onvif", (node) =>
@@ -462,14 +496,17 @@ const capabilities = computed<CapabilityItem[]>(() => {
       experimental: true,
     },
     {
-      ...capabilityFromNodes(
-        "06",
-        "智能分析",
-        "AI 任务调度与结果摘要",
-        "/ai",
-        (node) => nodeMatches(node, ["avai"]),
-        aiAvailable.value ? `运行 ${runningAiTasks.value.length} 个任务` : "任务数据不可用",
-      ),
+      index: "06",
+      name: "AVAI · 智能分析",
+      description: "AI 任务调度与结果摘要",
+      route: "/ai",
+      status: !nodesAvailable.value
+        ? "节点状态未知"
+        : !avaiNodes.length
+          ? "未发现节点"
+          : avaiConnected ? "节点已接入" : "节点离线",
+      tone: nodesAvailable.value && avaiNodes.length && !avaiConnected ? "warning" : "info",
+      summary: aiAvailable.value ? `运行 ${runningAiTasks.value.length} 个任务` : "任务数据不可用",
       experimental: true,
     },
   );
@@ -493,9 +530,7 @@ const recentAlertsSubtitle = computed(() =>
 );
 
 function isNodeReady(node: NodeInfo): boolean {
-  return (
-    node.connection === "CONNECTED" && node.health === "READY" && node.scheduling === "ENABLED"
-  );
+  return nodeHealthLevel(node) === "ready";
 }
 function nodeMatches(node: NodeInfo, terms: string[]): boolean {
   const source = [node.kind, node.service, node.protocol, ...node.capabilities]
@@ -509,7 +544,6 @@ function capabilityFromNodes(
   description: string,
   route: string,
   matcher: (node: NodeInfo) => boolean,
-  detail?: string,
 ): CapabilityItem {
   if (!nodesAvailable.value)
     return {
@@ -529,7 +563,7 @@ function capabilityFromNodes(
       description,
       status: "未部署",
       tone: "info",
-      summary: detail ?? "未发现对应节点",
+      summary: "未发现对应节点",
       route,
     };
   const ready = matched.filter(isNodeReady).length;
@@ -540,7 +574,7 @@ function capabilityFromNodes(
       description,
       status: "可用",
       tone: "ready",
-      summary: detail ?? `${ready} 个节点就绪`,
+      summary: `${ready} 个节点就绪`,
       route,
     };
   return {
@@ -549,7 +583,7 @@ function capabilityFromNodes(
     description,
     status: ready ? "部分可用" : "降级",
     tone: "warning",
-    summary: detail ?? `${ready} / ${matched.length} 个节点就绪`,
+    summary: `${ready} / ${matched.length} 个节点就绪`,
     route,
   };
 }
@@ -686,7 +720,7 @@ async function load() {
   } else {
     aiTasks.value = [];
     events.value = [];
-    aiAvailable.value = true;
+    aiAvailable.value = false;
     eventsAvailable.value = true;
   }
   lastRefreshAt.value = Date.now();

@@ -250,24 +250,38 @@ impl RtpChannel {
         {
             let accepted_at = Instant::now();
             *self.first_packet_at.lock() = Some(accepted_at);
-            if let Err(error) = Register::get()
-                .inner
-                .event_tx
-                .try_send((
-                    Event::Inner(InnerEvent::StreamRegister(
-                        rtp_type,
-                        self.stream_id.clone(),
-                        origin_trans,
-                    )),
-                    None,
-                ))
-                .hand_log(|msg| {
-                    error!("System busy;InnerEvent: {ssrc} Stream registration send failed: {msg}")
-                })
-            {
+            let registration = Register::get().inner.event_tx.try_send((
+                Event::Inner(InnerEvent::StreamRegister(
+                    rtp_type,
+                    self.stream_id.clone(),
+                    origin_trans,
+                )),
+                None,
+            ));
+            if let Err(error) = registration {
+                let (level, reason) = match &error {
+                    mpsc::error::TrySendError::Full(_) => (log::Level::Warn, "queue_full"),
+                    mpsc::error::TrySendError::Closed(_) => (log::Level::Error, "queue_closed"),
+                };
+                let global_error = GlobalError::from_external_error(error, |_| {
+                    let stream_id = if (1..=128).contains(&self.stream_id.len())
+                        && self
+                            .stream_id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte))
+                    {
+                        self.stream_id.as_ref()
+                    } else {
+                        "<redacted>"
+                    };
+                    log::log!(
+                        level,
+                        "action=stream_registration, stage=event_delivery, outcome=failed, reason={reason}, stream_id={stream_id}, ssrc={ssrc}"
+                    );
+                });
                 self.wait_sign_in.store(true, Ordering::Release);
                 *self.first_packet_at.lock() = None;
-                return Err(error);
+                return Err(global_error);
             }
             let lifecycle_generation = Register::get()
                 .inner
@@ -1481,7 +1495,10 @@ impl Register {
     }
 
     pub fn close_stream_by_id(stream_id: &str) -> bool {
-        let arc = Self::get().inner.clone();
+        let Some(register) = REGISTER.get() else {
+            return false;
+        };
+        let arc = register.inner.clone();
         let stream_id: Arc<str> = Arc::from(stream_id);
         let Some((_, meta)) = arc.stream_metadata_map.remove(&stream_id) else {
             return false;
@@ -1545,7 +1562,9 @@ impl Register {
     }
 
     pub fn active_stream_count() -> usize {
-        Self::get().inner.stream_metadata_map.len()
+        REGISTER
+            .get()
+            .map_or(0, |register| register.inner.stream_metadata_map.len())
     }
 
     pub fn stream_id_by_ssrc(ssrc: u32) -> Option<Arc<str>> {

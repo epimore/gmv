@@ -9,10 +9,11 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use base::err;
 use base::exception::GlobalError;
 use base::log::debug;
+use gmv_protocol::avai::v1::VersionedPayload;
 use gmv_protocol::session::v1::{
     ActiveStreamManagementState, CloudRecordingFileState, CloudRecordingStatus,
     CloudRecordingSummary as RpcCloudRecordingSummary, CreateCloudRecordingRequest,
@@ -32,8 +33,8 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use uuid::Uuid;
 
 use crate::api::v2::control::{
-    BroadcastOperationOptions, BroadcastTargetOptions, BusinessControl, DeviceStreamOptions,
-    GbDevicePage, GbSessionConfigSummary,
+    AiTaskSourceInput, BroadcastOperationOptions, BroadcastTargetOptions, BusinessControl,
+    DeviceStreamOptions, GbDevicePage, GbSessionConfigSummary, GbSnapshotOptions,
 };
 use crate::api::v2::model::{
     ActiveStreamDialogItem, ActiveStreamDialogPage, ActiveStreamManagementInfo,
@@ -66,6 +67,7 @@ use crate::operation::OperationRequest;
 use crate::operation::{OperationRecord, OperationStatus};
 use crate::outbox::OutboxRepository;
 use crate::runtime::event_forwarder::EventForwarder;
+use crate::runtime::node_rpc::NodeControlHub;
 use crate::store::InMemoryGuardStore;
 use crate::store::command::{HttpCommandClaim, http_command_id, validate_request_id};
 use crate::store::model::{
@@ -101,6 +103,7 @@ pub struct HttpState {
     pub integration_secrets: Option<IntegrationSecretManager>,
     pub integration_nonces: HmacNonceCache,
     pub event_forwarder: Option<EventForwarder>,
+    pub node_control: NodeControlHub,
     pub media_https_http2_verified: bool,
 }
 
@@ -136,6 +139,9 @@ pub fn router(state: HttpState) -> Router {
             post(cancel_media_operation),
         )
         .route("/nodes", get(nodes))
+        .route("/avai/installations", get(avai_installations))
+        .route("/avai/image-inputs/{node_id}", get(avai_image_inputs))
+        .route("/avai/vehicle-plans", post(avai_vehicle_plan))
         .route("/leases", get(leases))
         .route("/events", get(events))
         .route("/users", get(list_users).post(create_user))
@@ -228,6 +234,14 @@ pub fn router(state: HttpState) -> Router {
             post(gb_ptz),
         )
         .route(
+            "/gb28181/devices/{device_id}/channels/{channel_id}/capture-schedule",
+            get(get_capture_schedule).post(set_capture_schedule),
+        )
+        .route(
+            "/gb28181/devices/{device_id}/channels/{channel_id}/images/operations/{operation_id}",
+            get(get_capture_status),
+        )
+        .route(
             "/gb28181/devices/{device_id}/channels/{channel_id}/images",
             get(gb_channel_images).post(gb_snapshot_image),
         )
@@ -318,6 +332,8 @@ pub fn router(state: HttpState) -> Router {
             post(close_stream_output),
         )
         .route("/ai/tasks", get(ai_tasks).post(start_ai_task))
+        .route("/ai/uploads", post(prepare_ai_upload))
+        .route("/ai/tasks/{task_id}", get(ai_task))
         .route("/ai/tasks/{task_id}/cancel", post(cancel_ai_task))
         .route("/runtime/status", get(runtime_status))
         .with_state(state)
@@ -410,6 +426,10 @@ const OPEN_BUSINESS_OPERATIONS: &[(&str, &[&str])] = &[
         &["post"],
     ),
     (
+        "/gb28181/devices/{device_id}/channels/{channel_id}/images/operations/{operation_id}",
+        &["get"],
+    ),
+    (
         "/gb28181/devices/{device_id}/channels/{channel_id}/images",
         &["get", "post"],
     ),
@@ -465,6 +485,8 @@ const OPEN_BUSINESS_OPERATIONS: &[(&str, &[&str])] = &[
     ("/streams/{stream_id}/outputs", &["get", "post"]),
     ("/streams/{stream_id}/outputs/{output_id}/close", &["post"]),
     ("/ai/tasks", &["get", "post"]),
+    ("/ai/uploads", &["post"]),
+    ("/ai/tasks/{task_id}", &["get"]),
     ("/ai/tasks/{task_id}/cancel", &["post"]),
     ("/runtime/status", &["get"]),
 ];
@@ -726,6 +748,16 @@ fn integration_callback_payload_schema(
                 }
             })
         }
+        IntegrationCallbackPayloadKind::AvaiTaskTerminal => base::serde_json::json!({
+            "type":"object", "title":"智能分析任务终态 Payload",
+            "required":["task_id","capability","route_id","state","result_available","error_code","avai_node_id","avai_instance_id"],
+            "properties":{
+                "task_id":{"type":"string"}, "capability":{"type":"string"}, "route_id":{"type":"string"},
+                "state":{"type":"string"}, "result_available":{"type":"boolean"}, "error_code":{"type":["string","null"]},
+                "avai_node_id":{"type":"string"}, "avai_instance_id":{"type":"string"},
+                "occurred_at_ms":{"type":["integer","null"],"description":"AVAI 记录的任务终态时间，单位毫秒。"}
+            }
+        }),
         IntegrationCallbackPayloadKind::AvaiTaskResult => base::serde_json::json!({
             "type": "object",
             "title": "智能分析任务结果 Payload",
@@ -736,6 +768,8 @@ fn integration_callback_payload_schema(
                 "task_type": {"type": "string", "description": "分析能力类型，例如 ai.vehicle。"},
                 "route_id": {"type": "string", "description": "任务执行时绑定的 Guard 路由标识。"},
                 "state": {"type": "string", "const": "succeeded", "description": "当前公开结果事件只在任务成功时发布。"},
+                "result_schema": {"type": "string", "description": "语义结果契约，例如 vehicle_detection_v1。"},
+                "result_schema_version": {"type": "integer", "minimum": 1},
                 "result": {"description": "分析执行器返回的 JSON 结果；业务字段由 task_type 对应能力定义。"}
             }
         }),
@@ -781,11 +815,17 @@ fn integration_callback_payload_example(
                 "reason": "heartbeat_timeout"
             })
         }
+        IntegrationCallbackPayloadKind::AvaiTaskTerminal => base::serde_json::json!({
+            "task_id":"task-001","capability":"vehicle.detect","route_id":"route-001","state":"succeeded",
+            "result_available":true,"error_code":null,"avai_node_id":"avai-001","avai_instance_id":"instance-001"
+        }),
         IntegrationCallbackPayloadKind::AvaiTaskResult => base::serde_json::json!({
             "task_id": "task-001",
             "task_type": "ai.vehicle",
             "route_id": "route-001",
             "state": "succeeded",
+            "result_schema": "vehicle_detection_v1",
+            "result_schema_version": 1,
             "result": {"detections": [{"label": "car", "score": 0.98}]}
         }),
         IntegrationCallbackPayloadKind::PlaybackTicketRenewRequested => base::serde_json::json!({
@@ -1109,6 +1149,10 @@ fn openapi_operation_summary(method: &str, path: &str) -> &'static str {
             "创建通道录像回放"
         }
         ("post", "/gb28181/devices/{device_id}/channels/{channel_id}/ptz") => "控制通道云台",
+        (
+            "get",
+            "/gb28181/devices/{device_id}/channels/{channel_id}/images/operations/{operation_id}",
+        ) => "查询本调用方的抓拍状态和图片标识",
         ("get", "/gb28181/devices/{device_id}/channels/{channel_id}/images") => "查询通道截图",
         ("post", "/gb28181/devices/{device_id}/channels/{channel_id}/images") => "触发通道截图",
         ("post", "/gb28181/devices/{device_id}/channels/{channel_id}/images/{image_id}/access") => {
@@ -1154,6 +1198,8 @@ fn openapi_operation_summary(method: &str, path: &str) -> &'static str {
         ("post", "/streams/{stream_id}/outputs/{output_id}/close") => "关闭媒体流输出",
         ("get", "/ai/tasks") => "查询智能分析任务",
         ("post", "/ai/tasks") => "启动智能分析任务",
+        ("post", "/ai/uploads") => "创建智能分析图片上传授权",
+        ("get", "/ai/tasks/{task_id}") => "查询智能分析任务详情",
         ("post", "/ai/tasks/{task_id}/cancel") => "取消智能分析任务",
         ("get", "/runtime/status") => "查询 Guard 运行状态",
         ("get", _) => "查询 Guard 业务数据",
@@ -1401,7 +1447,31 @@ fn openapi_request_fields(method: &str, path: &str) -> &'static [(&'static str, 
             ("audio_codec", false),
             ("startup_timeout_ms", false),
         ],
-        "/ai/tasks" => &[("request_id", true), ("stream_id", true), ("model", true)],
+        "/ai/tasks" => &[
+            ("request_id", true),
+            ("capability", true),
+            ("model", false),
+            ("image_url", false),
+            ("image_max_bytes", false),
+            ("session_node_id", false),
+            ("image_id", false),
+            ("device_id", false),
+            ("channel_id", false),
+            ("upload_id", false),
+            ("avai_node_id", false),
+            ("domain_config", false),
+            ("snapshot", false),
+            ("snapshot_count", false),
+            ("snapshot_interval", false),
+            ("stream_id", false),
+        ],
+        "/ai/uploads" => &[
+            ("request_id", true),
+            ("capability", true),
+            ("content_type", true),
+            ("max_bytes", false),
+            ("avai_node_id", false),
+        ],
         _ => &[],
     }
 }
@@ -1440,6 +1510,25 @@ fn openapi_request_body(method: &str, path: &str) -> Option<base::serde_json::Va
 }
 
 fn openapi_field_schema(name: &str) -> base::serde_json::Value {
+    if name == "domain_config" {
+        return base::serde_json::json!({
+            "type":"object","description":"单图车位标定。最多 64 KiB，坐标相对原图归一化，按绘制顺序处理共边。",
+            "required":["schema","version","slots"],
+            "properties":{
+                "schema":{"const":"parking_roi_v1"},"version":{"const":1},
+                "slots":{"type":"array","minItems":1,"maxItems":1024,"items":{
+                    "type":"object","required":["slot_id","polygon"],
+                    "properties":{
+                        "slot_id":{"type":"string","minLength":1,"maxLength":64},
+                        "polygon":{"type":"array","minItems":3,"maxItems":64,"items":{
+                            "type":"array","minItems":2,"maxItems":2,
+                            "items":{"type":"number","minimum":0,"maximum":1}
+                        }}
+                    }
+                }}
+            }
+        });
+    }
     if name == "targets" {
         return base::serde_json::json!({
             "type": "array",
@@ -1709,7 +1798,11 @@ fn openapi_field_type(name: &str) -> &'static str {
         | "count"
         | "interval"
         | "position_sec"
-        | "expected_generation" => "integer",
+        | "expected_generation"
+        | "max_bytes"
+        | "image_max_bytes"
+        | "snapshot_count"
+        | "snapshot_interval" => "integer",
         _ => "string",
     }
 }
@@ -1827,6 +1920,14 @@ fn openapi_field_description(name: &str) -> &'static str {
         }
         "renew" => "是否同意续期播放票据；仅 true 才执行续期。",
         "model" => "智能分析模型标识。",
+        "capability" => "AVAI 节点已注册的智能分析能力标识。",
+        "content_type" => "待上传图片的媒体类型，仅支持 image/jpeg、image/png 或 image/webp。",
+        "max_bytes" | "image_max_bytes" => "允许读取或上传的图片最大字节数，0 表示使用服务端上限。",
+        "image_url" => "由 AVAI 按安全策略受控拉取的 HTTP 或 HTTPS 图片地址。",
+        "upload_id" => "通过图片上传授权获得的上传资源标识。",
+        "avai_node_id" => "签发上传授权并持有上传图片的 AVAI 节点标识。",
+        "snapshot_count" => "抓拍后分析仅支持一张。多图请先抓拍再按图片标识分别分析。",
+        "snapshot_interval" => "触发连续抓拍时的图片间隔，单位为秒。",
         "ids" => "以英文逗号分隔的操作标识列表，最多 100 项。",
         "after_id" => "从该事件标识之后继续查询。",
         "limit" => "本次最多返回的记录数。",
@@ -1900,7 +2001,12 @@ fn openapi_success_response_kind(method: &str, path: &str) -> (&'static str, &'s
     if method == "post" && path == "/gb28181/devices/{device_id}/delete" {
         return ("204", "设备删除成功，无响应正文。", false);
     }
-    if method == "post" && matches!(path, "/gb28181/devices" | "/gb28181/broadcasts/start") {
+    if method == "post"
+        && matches!(
+            path,
+            "/gb28181/devices" | "/gb28181/broadcasts/start" | "/ai/uploads"
+        )
+    {
         return ("201", "资源创建成功，返回新建资源 JSON。", true);
     }
     if method == "post"
@@ -1982,10 +2088,26 @@ fn openapi_success_schema(method: &str, path: &str, summary: &str) -> base::serd
         "/gb28181/devices/{device_id}/channels/{channel_id}/ptz" | "/devices/{device_id}/ptz" => {
             &["accepted", "count"]
         }
+        "/gb28181/devices/{device_id}/channels/{channel_id}/images/operations/{operation_id}" => &[
+            "operation_id",
+            "device_id",
+            "channel_id",
+            "state",
+            "session_id",
+            "session_node_id",
+            "image_ids",
+        ],
         "/gb28181/devices/{device_id}/channels/{channel_id}/images" if method == "get" => {
             &["items", "total", "page", "page_size"]
         }
-        "/gb28181/devices/{device_id}/channels/{channel_id}/images" => &["session_id"],
+        "/gb28181/devices/{device_id}/channels/{channel_id}/images" => &[
+            "operation_id",
+            "device_id",
+            "channel_id",
+            "session_id",
+            "session_node_id",
+            "image_ids",
+        ],
         "/gb28181/devices/{device_id}/channels/{channel_id}/images/{image_id}/access" => &[
             "url",
             "expires_at_ms",
@@ -2115,7 +2237,32 @@ fn openapi_success_schema(method: &str, path: &str, summary: &str) -> base::serd
         | "/playbacks/{playback_id}/state" => &["accepted", "generation"],
         "/playbacks/presence/heartbeat" => &["server_time_ms", "items"],
         "/playback-tickets/{token}/renew" => &["renewed", "revoked", "expires_at_ms"],
+        "/ai/tasks/{task_id}" => &[
+            "task_id",
+            "capability",
+            "model",
+            "source_type",
+            "stream_id",
+            "node_id",
+            "instance_id",
+            "lease_id",
+            "route_id",
+            "state",
+            "result_schema",
+            "result_schema_version",
+            "actual_model_id",
+            "actual_model_version",
+            "actual_model_revision",
+            "actual_model_runtime",
+            "elapsed_ms",
+            "result",
+            "semantic_result",
+            "error_code",
+            "error_message",
+        ],
         "/ai/tasks" | "/ai/tasks/{task_id}/cancel" => &[
+            "capability",
+            "source_type",
             "task_id",
             "model",
             "stream_id",
@@ -2124,6 +2271,16 @@ fn openapi_success_schema(method: &str, path: &str, summary: &str) -> base::serd
             "lease_id",
             "route_id",
             "state",
+        ],
+        "/ai/uploads" => &[
+            "upload_id",
+            "node_id",
+            "instance_id",
+            "upload_url",
+            "proof",
+            "expires_at_epoch_ms",
+            "max_bytes",
+            "content_type",
         ],
         "/runtime/status" => &[
             "guard_available",
@@ -2272,9 +2429,18 @@ fn openapi_response_object_schema(
 
 fn openapi_response_field_schema(path: &str, field: &str) -> base::serde_json::Value {
     let description = openapi_response_field_description(field);
+    if path == "/ai/tasks/{task_id}" && field == "elapsed_ms" {
+        return base::serde_json::json!({"type":["integer","null"],"minimum":0,"description":"从 AVAI 受理到终态的毫秒数，未完成时为空。"});
+    }
+    if path == "/ai/tasks/{task_id}" && matches!(field, "semantic_result" | "result") {
+        return base::serde_json::json!({"description":if field=="result"{"原始输出。MQTT 查询固定返回 null。"}else{"分类或车辆检测结构化结果，无可用映射时为 null。"}});
+    }
+    if field == "result_schema_version" {
+        return base::serde_json::json!({"type":"integer","description":"模型结果版本"});
+    }
     if matches!(
         field,
-        "channels" | "endpoints" | "capabilities" | "supported_formats"
+        "image_ids" | "channels" | "endpoints" | "capabilities" | "supported_formats"
     ) {
         return base::serde_json::json!({
             "type": "array",
@@ -2494,6 +2660,7 @@ fn openapi_response_field_description(field: &str) -> &'static str {
         "route_id" => "资源路由唯一标识。",
         "stream_type" | "session_type" => "媒体会话类型。",
         "expires_at_ms" => "资源、票据或签名地址的 Unix 毫秒过期时间；null 表示无该值。",
+        "image_ids" => "本次抓拍已落库的图片标识，按会话记录顺序返回。",
         "operation_id" => "异步媒体或业务操作唯一标识，可用于继续查询。",
         "stage" => "操作当前执行阶段。",
         "elapsed_ms" => "操作从创建到当前的累计耗时，单位毫秒。",
@@ -2924,8 +3091,14 @@ fn mqtt_action_payload_schemas() -> base::serde_json::Value {
         },
         "AiStartPayload": {
             "type": "object",
-            "required": ["model"],
+            "oneOf":[{"required":["model"],"not":{"required":["image_id"]}},{"required":["image_id","device_id","channel_id","session_node_id","capability"],"not":{"required":["stream_id"]}}],
             "properties": {
+                "capability":{"type":"string","minLength":1,"description":"图片任务能力，例如 vehicle.detect。"},
+                "image_id":{"type":"string","minLength":1,"description":"抓拍返回的单张图片标识。"},
+                "device_id":{"type":"string","minLength":1},
+                "channel_id":{"type":"string","minLength":1},
+                "session_node_id":{"type":"string","minLength":1},
+                "domain_config":{"type":"object","description":"可选领域配置。parking_roi_v1 使用 slots 多边形计算车位占用。"},
                 "stream_id": {"type": "string", "description": "可选媒体流 ID；省略时使用 command.target。流必须处于可分析状态。"},
                 "model": {"type": "string", "minLength": 1, "description": "部署环境已注册且目标 AI 节点声明支持的模型标识。"}
             }
@@ -2975,7 +3148,7 @@ fn mqtt_action_payload_schemas() -> base::serde_json::Value {
                 "task_id": {"type": "string", "description": "后续 ai.cancel 的 command.target。"},
                 "model": {"type": "string"},
                 "stream_id": {"type": "string"},
-                "state": {"type": "string", "enum": ["running", "cancelled", "failed"]}
+                "state": {"type": "string", "enum": ["pending","running","succeeded","cancelled","failed"]}
             }
         },
         "PlaybackTicketRenewResult": {
@@ -3231,9 +3404,11 @@ fn mqtt_target_field(action: &str) -> &'static str {
         | "cloud_recording.stop"
         | "cloud_recording.delete"
         | "cloud_recording.access"
+        | "ai.get"
         | "ai.cancel" => "task_id",
         "broadcast.get" | "broadcast.stop_all" => "broadcast_id",
         "broadcast.stop_target" => "leg_id",
+        "gb.image.status" => "operation_id",
         "gb.image.access" | "gb.image.cover" => "image_id",
         "gb.channel.get"
         | "gb.channel.update"
@@ -3589,6 +3764,10 @@ fn open_business_router(state: HttpState) -> Router<HttpState> {
             post(gb_ptz),
         )
         .route(
+            "/gb28181/devices/{device_id}/channels/{channel_id}/images/operations/{operation_id}",
+            get(get_capture_status),
+        )
+        .route(
             "/gb28181/devices/{device_id}/channels/{channel_id}/images",
             get(gb_channel_images).post(gb_snapshot_image),
         )
@@ -3683,6 +3862,8 @@ fn open_business_router(state: HttpState) -> Router<HttpState> {
             post(close_stream_output),
         )
         .route("/ai/tasks", get(ai_tasks).post(start_ai_task))
+        .route("/ai/uploads", post(prepare_ai_upload))
+        .route("/ai/tasks/{task_id}", get(ai_task))
         .route("/ai/tasks/{task_id}/cancel", post(cancel_ai_task))
         .route("/runtime/status", get(runtime_status))
         .layer(middleware::from_fn_with_state(
@@ -4410,6 +4591,320 @@ async fn nodes(
     Ok(Json(
         state.api.list_nodes().into_iter().map(Into::into).collect(),
     ))
+}
+
+#[derive(Debug, base::serde::Serialize)]
+#[serde(crate = "base::serde")]
+struct AvaiModelDelivery {
+    component_id: String,
+    model_id: String,
+    desired_version: String,
+    desired_revision: String,
+    phase: String,
+    current_version: String,
+    current_revision: String,
+    actual_observed_at_epoch_ms: i64,
+}
+
+impl From<gmv_protocol::guard::v1::AgentModelDelivery> for AvaiModelDelivery {
+    fn from(value: gmv_protocol::guard::v1::AgentModelDelivery) -> Self {
+        Self {
+            component_id: value.component_id,
+            model_id: value.model_id,
+            desired_version: value.desired_version,
+            desired_revision: value.desired_revision,
+            phase: value.phase,
+            current_version: value.current_version,
+            current_revision: value.current_revision,
+            actual_observed_at_epoch_ms: value.actual_observed_at_epoch_ms,
+        }
+    }
+}
+
+#[derive(Debug, base::serde::Serialize)]
+#[serde(crate = "base::serde")]
+struct AvaiInstallationResponse {
+    model_deliveries: Vec<AvaiModelDelivery>,
+    installation_id: String,
+    host_id: String,
+    avai_nodes: Vec<AvaiInstallationNode>,
+    gmv_center_agent_nodes: Vec<AvaiInstallationNode>,
+    status_available: bool,
+    status_error: Option<String>,
+    center_connection: Option<String>,
+    current_revision: Option<String>,
+    desired_revision: Option<String>,
+    staged_revision: Option<String>,
+    delivery_state: Option<String>,
+    observed_at_epoch_ms: Option<i64>,
+    stale: bool,
+}
+
+#[derive(Debug, base::serde::Serialize)]
+#[serde(crate = "base::serde")]
+struct AvaiInstallationNode {
+    node_id: String,
+    instance_id: String,
+    connection: String,
+    health: String,
+    last_seen_at_ms: i64,
+}
+
+impl From<&NodeRecord> for AvaiInstallationNode {
+    fn from(node: &NodeRecord) -> Self {
+        Self {
+            node_id: node.identity.node_id.clone(),
+            instance_id: node.identity.instance_id.clone(),
+            connection: format!("{:?}", node.connection).to_uppercase(),
+            health: format!("{:?}", node.health).to_uppercase(),
+            last_seen_at_ms: node.last_seen_at_ms,
+        }
+    }
+}
+
+#[derive(Default)]
+struct AvaiInstallationGroup {
+    installation_id: String,
+    host_id: String,
+    avai_nodes: Vec<NodeRecord>,
+    gmv_center_agent_nodes: Vec<NodeRecord>,
+}
+
+fn group_avai_installations(nodes: Vec<NodeRecord>) -> Vec<AvaiInstallationGroup> {
+    let mut groups = BTreeMap::<String, AvaiInstallationGroup>::new();
+    for node in nodes {
+        if !matches!(
+            node.identity.kind,
+            crate::core::NodeKind::Avai | crate::core::NodeKind::GmvCenterAgent
+        ) {
+            continue;
+        }
+        let installation_id = node
+            .config
+            .get("installation_id")
+            .map(|value| value.trim())
+            .unwrap_or_default()
+            .to_string();
+        let host_id = node
+            .config
+            .get("host_id")
+            .map(|value| value.trim())
+            .unwrap_or_default()
+            .to_string();
+        let key = if installation_id.is_empty() || host_id.is_empty() {
+            format!(
+                "unassigned/{:?}/{}/{}",
+                node.identity.kind, node.identity.node_id, node.identity.instance_id
+            )
+        } else {
+            format!("{installation_id}/{host_id}")
+        };
+        let group = groups.entry(key).or_default();
+        group.installation_id = installation_id;
+        group.host_id = host_id;
+        match node.identity.kind {
+            crate::core::NodeKind::Avai => group.avai_nodes.push(node),
+            crate::core::NodeKind::GmvCenterAgent => group.gmv_center_agent_nodes.push(node),
+            crate::core::NodeKind::Session | crate::core::NodeKind::Stream => unreachable!(),
+        }
+    }
+    for group in groups.values_mut() {
+        group
+            .avai_nodes
+            .sort_by(|left, right| left.identity.node_id.cmp(&right.identity.node_id));
+        group
+            .gmv_center_agent_nodes
+            .sort_by(|left, right| left.identity.node_id.cmp(&right.identity.node_id));
+    }
+    groups.into_values().collect()
+}
+
+async fn avai_image_inputs(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<base::serde_json::Value>, HttpError> {
+    require_role(&state.auth, &headers, Role::Viewer)?;
+    let inputs = BusinessControl::new(state.api.store())
+        .image_inputs(&id)
+        .await?;
+    let contracts = inputs
+        .into_iter()
+        .filter_map(|v| {
+            let model = v.active_model?;
+            Some(base::serde_json::json!({
+                "capability": v.capability, "model_id": model.model_id,
+                "version": model.version, "revision": model.revision,
+                "media_types": v.media_types, "max_bytes": v.max_bytes,
+                "max_width": v.max_width, "max_height": v.max_height
+            }))
+        })
+        .collect();
+    Ok(Json(base::serde_json::Value::Array(contracts)))
+}
+
+#[derive(base::serde::Deserialize)]
+#[serde(crate = "base::serde", deny_unknown_fields)]
+struct VehiclePlanRequest {
+    node_id: String,
+    request_id: String,
+    outputs: Vec<String>,
+    expires_at_epoch_ms: i64,
+    #[serde(default)]
+    confirm_digest: String,
+}
+
+async fn avai_vehicle_plan(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(input): Json<VehiclePlanRequest>,
+) -> Result<Json<base::serde_json::Value>, HttpError> {
+    use base::serde_json::json;
+    require_write(
+        &state.auth,
+        &headers,
+        if input.confirm_digest.is_empty() {
+            Role::Operator
+        } else {
+            Role::Admin
+        },
+    )?;
+    validate_request_id(&input.request_id)?;
+    let now = http_now_ms()?;
+    if input.expires_at_epoch_ms <= now
+        || input.expires_at_epoch_ms > now + 300_000
+        || input.outputs.len() > 4
+        || input.outputs.iter().any(|v| v.len() > 40)
+        || !(input.confirm_digest.is_empty()
+            || input.confirm_digest.len() == 64
+                && input.confirm_digest.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(HttpError::bad_request("invalid vehicle plan"));
+    }
+    let group = group_avai_installations(state.api.list_nodes())
+        .into_iter()
+        .find(|g| {
+            !g.installation_id.is_empty()
+                && !g.host_id.is_empty()
+                && g.avai_nodes.len() == 1
+                && g.avai_nodes[0].identity.node_id == input.node_id
+        })
+        .ok_or_else(|| HttpError::bad_request("unassigned or ambiguous AVAI host"))?;
+    let [agent] = group.gmv_center_agent_nodes.as_slice() else {
+        return Err(HttpError::bad_request("unique Agent required"));
+    };
+    let req = gmv_protocol::gmv_center_agent::v1::CapabilityRequest {
+        request_id: input.request_id,
+        installation_id: group.installation_id,
+        host_id: group.host_id,
+        component_id: String::new(),
+        outputs: input.outputs,
+        expires_at_epoch_ms: input.expires_at_epoch_ms,
+        confirm_digest: input.confirm_digest,
+    };
+    let decision = state
+        .node_control
+        .capability_request(&agent.identity.node_id, &agent.identity.instance_id, &req)
+        .await
+        .map_err(|_| HttpError::bad_request("agent request unavailable"))?;
+    let offer = decision.offer.map(|o| {
+        json!({
+            "digest": o.digest, "capability": o.capability, "model_id": o.model_id,
+            "version": o.version, "revision": o.revision, "runtime": o.runtime,
+            "architecture": o.architecture, "accelerator": o.accelerator,
+            "content_size": o.content_size, "memory_mb": o.memory_mb, "vram_mb": o.vram_mb,
+            "media_types": o.media_types, "max_bytes": o.max_bytes,
+            "max_width": o.max_width, "max_height": o.max_height, "component_id": o.component_id
+        })
+    });
+    Ok(Json(json!({
+        "request_id": decision.request_id, "expires_at_epoch_ms": decision.expires_at_epoch_ms,
+        "offer": offer, "assignment_id": decision.assignment_id, "error_code": decision.error_code
+    })))
+}
+
+async fn avai_installations(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<AvaiInstallationResponse>>, HttpError> {
+    debug!("/api/v2/avai/installations, req:<empty>");
+    require_role(&state.auth, &headers, Role::Viewer)?;
+
+    let now = http_now_ms()?;
+    let futures = group_avai_installations(state.api.list_nodes())
+        .into_iter()
+        .map(|group| {
+            let hub = state.node_control.clone();
+            async move {
+                let query = if group.installation_id.is_empty() {
+                    Err("installation_id is not configured".to_string())
+                } else if group.host_id.is_empty() {
+                    Err("host_id is not configured".to_string())
+                } else if group.gmv_center_agent_nodes.len() > 1 {
+                    Err("multiple gmv-center-agent nodes are registered for this host".to_string())
+                } else if let Some(gmv_center_agent) = group.gmv_center_agent_nodes.first() {
+                    hub.query_gmv_center_agent_status(
+                        &gmv_center_agent.identity.node_id,
+                        &gmv_center_agent.identity.instance_id,
+                        &group.installation_id,
+                        &group.host_id,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                } else {
+                    Err("no gmv-center-agent is registered for this host".to_string())
+                };
+                let (status_available, status_error, snapshot) = match query {
+                    Ok(snapshot) => (true, None, Some(snapshot)),
+                    Err(error) => (false, Some(error), None),
+                };
+                AvaiInstallationResponse {
+                    model_deliveries: snapshot
+                        .iter()
+                        .flat_map(|value| value.model_deliveries.iter().cloned())
+                        .map(AvaiModelDelivery::from)
+                        .collect(),
+                    installation_id: group.installation_id,
+                    host_id: group.host_id,
+                    avai_nodes: group
+                        .avai_nodes
+                        .iter()
+                        .map(AvaiInstallationNode::from)
+                        .collect(),
+                    gmv_center_agent_nodes: group
+                        .gmv_center_agent_nodes
+                        .iter()
+                        .map(AvaiInstallationNode::from)
+                        .collect(),
+                    status_available,
+                    status_error,
+                    center_connection: snapshot.as_ref().map(|value| {
+                        format!(
+                            "{:?}",
+                            gmv_protocol::guard::v1::CenterConnectionState::try_from(
+                                value.center_connection
+                            )
+                            .unwrap_or(gmv_protocol::guard::v1::CenterConnectionState::Unspecified)
+                        )
+                        .to_uppercase()
+                    }),
+                    current_revision: snapshot
+                        .as_ref()
+                        .map(|value| value.current_revision.clone()),
+                    desired_revision: snapshot
+                        .as_ref()
+                        .map(|value| value.desired_revision.clone()),
+                    staged_revision: snapshot.as_ref().map(|value| value.staged_revision.clone()),
+                    delivery_state: snapshot.as_ref().map(|value| value.delivery_state.clone()),
+                    observed_at_epoch_ms: snapshot.as_ref().map(|value| value.observed_at_epoch_ms),
+                    stale: snapshot.as_ref().is_none_or(|value| {
+                        value.observed_at_epoch_ms <= 0
+                            || now.saturating_sub(value.observed_at_epoch_ms) > 30_000
+                    }),
+                }
+            }
+        });
+    Ok(Json(base::futures::future::join_all(futures).await))
 }
 
 #[derive(Debug, base::serde::Serialize)]
@@ -5552,13 +6047,15 @@ async fn get_integration_mqtt(
 
 async fn integration_mqtt_runtime(
     State(state): State<HttpState>,
+    publisher: Option<Extension<crate::mqttc::MqttPublisher>>,
     headers: HeaderMap,
 ) -> Result<Json<MqttRuntimeResponse>, HttpError> {
     require_role(&state.auth, &headers, Role::Viewer)?;
     let config = require_integration_repository(&state)?
         .mqtt_runtime_config()
         .await?;
-    let broker_connected = mqtt_broker_connected(config.as_ref());
+    let broker_connected = publisher.is_some_and(|publisher| publisher.is_available())
+        && mqtt_broker_connected(config.as_ref());
     Ok(Json(MqttRuntimeResponse {
         configured: config.is_some(),
         broker_connected,
@@ -6451,8 +6948,142 @@ struct GbPtzRequest {
 #[serde(crate = "base::serde")]
 struct StartAiRequest {
     request_id: String,
+    #[serde(default)]
+    capability: String,
+    #[serde(default)]
     stream_id: String,
+    #[serde(default)]
     model: String,
+    #[serde(default)]
+    image_url: String,
+    #[serde(default)]
+    image_max_bytes: u64,
+    #[serde(default)]
+    session_node_id: String,
+    #[serde(default)]
+    image_id: String,
+    #[serde(default)]
+    device_id: String,
+    #[serde(default)]
+    channel_id: String,
+    #[serde(default)]
+    upload_id: String,
+    #[serde(default)]
+    avai_node_id: String,
+    #[serde(default)]
+    snapshot: bool,
+    #[serde(default)]
+    snapshot_count: u32,
+    #[serde(default)]
+    snapshot_interval: u32,
+    #[serde(default)]
+    domain_config: Option<base::serde_json::Value>,
+}
+
+#[derive(Debug, base::serde::Deserialize)]
+#[serde(crate = "base::serde")]
+struct PrepareAiUploadRequest {
+    #[serde(default)]
+    avai_node_id: String,
+    request_id: String,
+    capability: String,
+    content_type: String,
+    #[serde(default)]
+    max_bytes: u64,
+}
+
+impl StartAiRequest {
+    fn capability(&self) -> Result<String, HttpError> {
+        if !self.capability.trim().is_empty() {
+            return Ok(self.capability.trim().to_string());
+        }
+        if !self.model.trim().is_empty() {
+            return Ok(format!("ai.{}", self.model.trim()));
+        }
+        Err(HttpError::bad_request("AI capability is required"))
+    }
+
+    fn source(&self) -> Result<AiTaskSourceInput, HttpError> {
+        let mut source_count = 0;
+        source_count += usize::from(!self.image_url.trim().is_empty());
+        source_count += usize::from(!self.image_id.trim().is_empty());
+        source_count += usize::from(!self.stream_id.trim().is_empty());
+        source_count += usize::from(!self.upload_id.trim().is_empty());
+        source_count += usize::from(self.snapshot);
+        if source_count != 1 {
+            return Err(HttpError::bad_request(
+                "exactly one of image_url, image_id, upload_id, snapshot or stream_id is required",
+            ));
+        }
+        if !self.image_url.trim().is_empty() {
+            return Ok(AiTaskSourceInput::ImageUrl {
+                url: self.image_url.trim().to_string(),
+                max_bytes: self.image_max_bytes,
+            });
+        }
+        if !self.image_id.trim().is_empty() {
+            if self.device_id.trim().is_empty() || self.channel_id.trim().is_empty() {
+                return Err(HttpError::bad_request(
+                    "device_id and channel_id are required for a Session image",
+                ));
+            }
+            return Ok(AiTaskSourceInput::SessionImage {
+                session_node_id: self.session_node_id.trim().to_string(),
+                image_id: self.image_id.trim().to_string(),
+                device_id: self.device_id.trim().to_string(),
+                channel_id: self.channel_id.trim().to_string(),
+            });
+        }
+        if !self.upload_id.trim().is_empty() {
+            if self.avai_node_id.trim().is_empty() {
+                return Err(HttpError::bad_request(
+                    "avai_node_id is required for an uploaded image",
+                ));
+            }
+            return Ok(AiTaskSourceInput::AvaiUpload {
+                avai_node_id: self.avai_node_id.trim().to_string(),
+                upload_id: self.upload_id.trim().to_string(),
+            });
+        }
+        if self.snapshot {
+            return Err(HttpError::bad_request(
+                "snapshot source must be started through snapshot orchestration",
+            ));
+        }
+        Ok(AiTaskSourceInput::StreamFrame {
+            stream_id: self.stream_id.trim().to_string(),
+        })
+    }
+
+    fn domain_config(&self) -> Result<Option<VersionedPayload>, HttpError> {
+        let Some(value) = &self.domain_config else {
+            return Ok(None);
+        };
+        let object = value
+            .as_object()
+            .ok_or_else(|| HttpError::bad_request("domain_config must be an object"))?;
+        let schema = object
+            .get("schema")
+            .and_then(base::serde_json::Value::as_str)
+            .ok_or_else(|| HttpError::bad_request("domain_config.schema is required"))?;
+        let version = object
+            .get("version")
+            .and_then(base::serde_json::Value::as_u64)
+            .ok_or_else(|| HttpError::bad_request("domain_config.version is required"))?;
+        if schema != "parking_roi_v1" || version != 1 {
+            return Err(HttpError::bad_request("unsupported domain_config schema"));
+        }
+        let json = base::serde_json::to_vec(value)
+            .map_err(|_| HttpError::bad_request("domain_config is not valid JSON"))?;
+        if json.len() > 64 * 1024 {
+            return Err(HttpError::bad_request("domain_config is too large"));
+        }
+        Ok(Some(VersionedPayload {
+            schema: schema.to_string(),
+            version: version as u32,
+            json,
+        }))
+    }
 }
 
 #[derive(Debug, base::serde::Deserialize)]
@@ -7090,11 +7721,7 @@ struct GbSnapshotRequest {
     interval: Option<u8>,
 }
 
-#[derive(Debug, base::serde::Serialize)]
-#[serde(crate = "base::serde")]
-pub(crate) struct GbSnapshotResponse {
-    session_id: String,
-}
+type GbSnapshotResponse = super::control::GbSnapshotResult;
 
 #[derive(Debug, base::serde::Deserialize)]
 #[serde(crate = "base::serde")]
@@ -7981,6 +8608,57 @@ async fn query_gb_channel_records(
     ))
 }
 
+async fn get_capture_status(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((d, c, id)): Path<(String, String, String)>,
+) -> Result<Json<base::serde_json::Value>, HttpError> {
+    let caller = require_role(&state.auth, &headers, Role::Viewer)?;
+    let repo = state
+        .commands
+        .as_ref()
+        .ok_or_else(|| GuardError::Conflict("capture repository unavailable".into()))?;
+    Ok(Json(
+        repo.capture_status("http", &caller.username, &id, &d, &c)
+            .await?,
+    ))
+}
+
+async fn get_capture_schedule(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((d, c)): Path<(String, String)>,
+) -> Result<Json<crate::store::capture::Schedule>, HttpError> {
+    require_role(&state.auth, &headers, Role::Viewer)?;
+    let repo = state
+        .commands
+        .as_ref()
+        .ok_or_else(|| GuardError::Conflict("capture repository unavailable".into()))?;
+    Ok(Json(repo.schedule(&d, &c).await?))
+}
+
+async fn set_capture_schedule(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path((d, c)): Path<(String, String)>,
+    Json(update): Json<crate::store::capture::ScheduleUpdate>,
+) -> Result<Json<crate::store::capture::Schedule>, HttpError> {
+    require_write(&state.auth, &headers, Role::Operator)?;
+    let repo = state
+        .commands
+        .as_ref()
+        .ok_or_else(|| GuardError::Conflict("capture repository unavailable".into()))?;
+    if update.enabled
+        && BusinessControl::new(state.api.store())
+            .get_gb_channel(&d, &c)
+            .await?
+            .is_none()
+    {
+        return Err(GuardError::NotFound("GB28181 channel".into()).into());
+    }
+    Ok(Json(repo.set_schedule(&d, &c, &update).await?))
+}
+
 async fn gb_snapshot_image(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -7992,30 +8670,37 @@ async fn gb_snapshot_image(
     );
     let session = require_write(&state.auth, &headers, Role::Operator)?;
     let operation_id = request.request_id.clone();
-    state.api.start_operation(operation_request(
+    let (record, fresh) = state.api.start_operation_once(operation_request(
         operation_id.clone(),
         "snapshot.image",
         &session,
         Role::Operator,
     ))?;
+    if !fresh && (!record.status.is_terminal() || state.api.store().captures.repository.is_none()) {
+        return Err(GuardError::Conflict("capture already submitted".into()).into());
+    }
     let result = BusinessControl::new(state.api.store())
-        .snapshot_image(
-            &operation_id,
-            &device_id,
-            &channel_id,
-            request.count.map(u32::from).unwrap_or_default(),
-            request.interval.map(u32::from).unwrap_or_default(),
-        )
+        .capture(crate::store::capture::Capture {
+            id: &operation_id,
+            device: &device_id,
+            channel: &channel_id,
+            count: request.count.map(u32::from).unwrap_or_default(),
+            interval: request.interval.map(u32::from).unwrap_or_default(),
+            source: "http",
+            caller: &session.username,
+            expires_ms: i64::MAX,
+        })
         .await;
     match result {
-        Ok(session_id) => {
-            state
-                .api
-                .succeed_operation(&operation_id, "snapshot accepted")?;
-            Ok((
-                StatusCode::ACCEPTED,
-                Json(GbSnapshotResponse { session_id }),
-            ))
+        Ok(snapshot) => {
+            if fresh {
+                state.api.succeed_operation_with_result(
+                    &operation_id,
+                    "snapshot stored",
+                    base::serde_json::json!(&snapshot),
+                )?;
+            }
+            Ok((StatusCode::ACCEPTED, Json(snapshot)))
         }
         Err(error) => {
             let _ = state.api.fail_operation(&operation_id, error.clone());
@@ -9896,13 +10581,87 @@ async fn ai_tasks(
     Ok(Json(real_ai_tasks(&state)))
 }
 
+async fn prepare_ai_upload(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(request): Json<PrepareAiUploadRequest>,
+) -> Result<
+    (
+        StatusCode,
+        Json<crate::api::v2::model::AiUploadTicketSummary>,
+    ),
+    HttpError,
+> {
+    debug!(
+        "/api/v2/ai/uploads, req: request_id={}, capability={}, content_type={}, max_bytes={}",
+        request.request_id, request.capability, request.content_type, request.max_bytes
+    );
+    let session = require_write(&state.auth, &headers, Role::Operator)?;
+    let operation_id = request.request_id.clone();
+    state.api.start_operation(operation_request(
+        operation_id.clone(),
+        "ai.upload.prepare",
+        &session,
+        Role::Operator,
+    ))?;
+    let result = BusinessControl::new(state.api.store())
+        .prepare_ai_upload_on(
+            &request.request_id,
+            request.capability.trim(),
+            request.content_type.trim(),
+            request.max_bytes,
+            &request.avai_node_id,
+        )
+        .await;
+    match result {
+        Ok(ticket) => {
+            state
+                .api
+                .succeed_operation(&operation_id, "ai upload ticket created")?;
+            Ok((StatusCode::CREATED, Json(ticket)))
+        }
+        Err(error) => {
+            let _ = state.api.fail_operation(&operation_id, error.clone());
+            Err(HttpError::from_operation(error, &operation_id))
+        }
+    }
+}
+
 async fn start_ai_task(
     State(state): State<HttpState>,
     headers: HeaderMap,
     Json(request): Json<StartAiRequest>,
 ) -> Result<(StatusCode, Json<AiTaskSummary>), HttpError> {
-    debug!("/api/v2/ai/tasks, req:{request:?}");
+    let source_type = if request.snapshot {
+        "snapshot"
+    } else if !request.upload_id.trim().is_empty() {
+        "upload"
+    } else if !request.image_id.trim().is_empty() {
+        "session_image"
+    } else if !request.image_url.trim().is_empty() {
+        "image_url"
+    } else {
+        "stream"
+    };
+    debug!(
+        "/api/v2/ai/tasks, req: request_id={}, capability={}, source_type={}",
+        request.request_id, request.capability, source_type
+    );
     let session = require_write(&state.auth, &headers, Role::Operator)?;
+    let capability = request.capability()?;
+    let domain_config = request.domain_config()?;
+    let source = if request.snapshot {
+        None
+    } else {
+        Some(request.source()?)
+    };
+    if request.snapshot
+        && (request.device_id.trim().is_empty() || request.channel_id.trim().is_empty())
+    {
+        return Err(HttpError::bad_request(
+            "device_id and channel_id are required for snapshot analysis",
+        ));
+    }
     let operation_id = request.request_id.clone();
     state.api.start_operation(operation_request(
         operation_id.clone(),
@@ -9910,9 +10669,33 @@ async fn start_ai_task(
         &session,
         Role::Operator,
     ))?;
-    let start_result = BusinessControl::new(state.api.store())
-        .start_ai(&request.request_id, &request.stream_id, &request.model)
-        .await;
+    let control = BusinessControl::new(state.api.store());
+    let start_result = if request.snapshot {
+        control
+            .start_ai_after_snapshot_with_config(
+                &request.request_id,
+                &capability,
+                &request.model,
+                request.device_id.trim(),
+                request.channel_id.trim(),
+                GbSnapshotOptions {
+                    count: request.snapshot_count,
+                    interval: request.snapshot_interval,
+                },
+                domain_config,
+            )
+            .await
+    } else {
+        control
+            .start_ai_source_with_config(
+                &request.request_id,
+                &capability,
+                &request.model,
+                source.expect("validated non-snapshot source"),
+                domain_config,
+            )
+            .await
+    };
     match start_result {
         Ok(task) => {
             state
@@ -9927,6 +10710,19 @@ async fn start_ai_task(
     }
 }
 
+async fn ai_task(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(task_id): Path<String>,
+) -> Result<Json<crate::api::v2::model::AiTaskDetail>, HttpError> {
+    debug!("/api/v2/ai/tasks/{{task_id}}, req: task_id={task_id}");
+    require_role(&state.auth, &headers, Role::Viewer)?;
+    let detail = BusinessControl::new(state.api.store())
+        .query_ai(&task_id)
+        .await?;
+    Ok(Json(detail))
+}
+
 async fn cancel_ai_task(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -9935,20 +10731,33 @@ async fn cancel_ai_task(
     debug!("/api/v2/ai/tasks/{{task_id}}/cancel, req: task_id={task_id}");
     let session = require_write(&state.auth, &headers, Role::Operator)?;
     let operation_id = format!("cancel-{task_id}");
-    state.api.start_operation(operation_request(
+    let (operation, created) = state.api.start_operation_once(operation_request(
         operation_id.clone(),
         "ai.cancel",
         &session,
         Role::Operator,
     ))?;
+    if !created && operation.status.is_terminal() {
+        return Ok(Json(
+            BusinessControl::new(state.api.store())
+                .query_ai(&task_id)
+                .await?
+                .summary,
+        ));
+    }
     let cancel_result = BusinessControl::new(state.api.store())
         .cancel_ai(&operation_id, &task_id)
         .await;
     match cancel_result {
         Ok(task) => {
-            state
-                .api
-                .succeed_operation(&operation_id, "ai task cancelled")?;
+            state.api.succeed_operation(
+                &operation_id,
+                if task.state == AiTaskSummaryState::Cancelled {
+                    "ai task cancelled"
+                } else {
+                    "ai task already terminal"
+                },
+            )?;
             Ok(Json(task))
         }
         Err(error) => {
@@ -10042,9 +10851,24 @@ pub(crate) fn ai_task_summaries(store: &InMemoryGuardStore) -> Vec<AiTaskSummary
         .filter(|route| route.resource_id.starts_with("ai-"))
         .map(|route| {
             let lease = leases.iter().find(|lease| lease.route_id == route.route_id);
+            let (observed, capability) = store.ai_observation(&route.route_id).unwrap_or_default();
+            let mut state = AiTaskSummaryState::from(observed);
+            if matches!(
+                state,
+                AiTaskSummaryState::Pending | AiTaskSummaryState::Running
+            ) && store.get_node(&route.node_id).is_none_or(|node| {
+                node.identity.instance_id != route.instance_id
+                    || node.connection != crate::core::ConnectionState::Connected
+            }) {
+                state = AiTaskSummaryState::Unknown;
+            }
             AiTaskSummary {
                 task_id: route.resource_id,
+                capability: lease
+                    .map(|lease| lease.stream_type.clone())
+                    .unwrap_or(capability),
                 model: String::new(),
+                source_type: String::new(),
                 stream_id: String::new(),
                 node_id: route.node_id,
                 instance_id: route.instance_id,
@@ -10052,22 +10876,7 @@ pub(crate) fn ai_task_summaries(store: &InMemoryGuardStore) -> Vec<AiTaskSummary
                     .map(|lease| lease.lease_id.clone())
                     .unwrap_or_default(),
                 route_id: route.route_id,
-                state: if lease
-                    .map(|lease| {
-                        lease.state == LeaseState::Failed || lease.state == LeaseState::Expired
-                    })
-                    .unwrap_or(false)
-                {
-                    AiTaskSummaryState::Failed
-                } else if route.state == RouteState::Closed
-                    || lease.is_some_and(|lease| lease.state == LeaseState::Released)
-                {
-                    AiTaskSummaryState::Cancelled
-                } else if matches!(route.state, RouteState::Orphaned | RouteState::Conflict) {
-                    AiTaskSummaryState::Failed
-                } else {
-                    AiTaskSummaryState::Running
-                },
+                state,
             }
         })
         .collect()
@@ -10431,18 +11240,95 @@ mod tests {
     use super::{
         GbStreamRequest, GuardError, HttpError, OPEN_BUSINESS_OPERATIONS, api_docs_contract_page,
         asyncapi_contract, endpoint_with_playback_token, gb_preview_request,
-        mapping_source_matches_callback_contract, media_startup_timeout_ms,
-        mqtt_action_payload_schemas, mqtt_broker_connected, node_connection_label,
-        node_health_label, node_scheduling_label, open_business_scope, openapi_contract,
-        openapi_operation_parameters, openapi_operation_summary, openapi_request_body,
-        openapi_responses, openapi_success_schema, playback_control_owner_matches,
-        playback_token_from_endpoint, valid_event_mapping_source,
+        group_avai_installations, mapping_source_matches_callback_contract,
+        media_startup_timeout_ms, mqtt_action_payload_schemas, mqtt_broker_connected,
+        node_connection_label, node_health_label, node_scheduling_label, open_business_scope,
+        openapi_contract, openapi_operation_parameters, openapi_operation_summary,
+        openapi_request_body, openapi_responses, openapi_success_schema,
+        playback_control_owner_matches, playback_token_from_endpoint, valid_event_mapping_source,
     };
     use crate::auth::Role;
-    use crate::core::{ConnectionState, HealthState, SchedulingState};
+    use crate::core::{ConnectionState, HealthState, NodeIdentity, NodeKind, SchedulingState};
     use crate::integration::model::{MqttRuntimeApplyState, MqttRuntimeConfig};
-    use crate::store::model::PlaybackTicketRecord;
+    use crate::store::model::{NodeRecord, PlaybackTicketRecord};
     use axum::http::Method;
+
+    fn installation_node(
+        kind: NodeKind,
+        node_id: &str,
+        instance_id: &str,
+        installation_id: &str,
+    ) -> NodeRecord {
+        NodeRecord {
+            identity: NodeIdentity::new(node_id, instance_id, kind),
+            connection: ConnectionState::Connected,
+            health: HealthState::Ready,
+            scheduling: SchedulingState::Enabled,
+            endpoints: Vec::new(),
+            capabilities: Vec::new(),
+            pending_leases: 0,
+            host_metrics: Default::default(),
+            business_metrics: Default::default(),
+            config: if installation_id.is_empty() {
+                Default::default()
+            } else {
+                [
+                    ("installation_id".to_string(), installation_id.to_string()),
+                    ("host_id".to_string(), "host-1".to_string()),
+                ]
+                .into_iter()
+                .collect()
+            },
+            zone: None,
+            last_seen_at_ms: 1,
+            generation: 1,
+            sequence: 1,
+        }
+    }
+
+    #[test]
+    fn avai_installation_grouping_never_infers_unassigned_nodes() {
+        let groups = group_avai_installations(vec![
+            installation_node(NodeKind::Avai, "shared-id", "avai-instance", ""),
+            installation_node(
+                NodeKind::GmvCenterAgent,
+                "shared-id",
+                "gmv_center_agent-instance",
+                "",
+            ),
+            installation_node(
+                NodeKind::Avai,
+                "avai-1",
+                "avai-1-instance",
+                "installation-1",
+            ),
+            installation_node(
+                NodeKind::GmvCenterAgent,
+                "gmv_center_agent-1",
+                "gmv_center_agent-1-instance",
+                "installation-1",
+            ),
+            installation_node(
+                NodeKind::GmvCenterAgent,
+                "gmv_center_agent-2",
+                "gmv_center_agent-2-instance",
+                "installation-1",
+            ),
+        ]);
+        assert_eq!(groups.len(), 3);
+        let assigned = groups
+            .iter()
+            .find(|group| group.installation_id == "installation-1")
+            .unwrap();
+        assert_eq!(assigned.avai_nodes.len(), 1);
+        assert_eq!(assigned.gmv_center_agent_nodes.len(), 2);
+        assert!(
+            groups
+                .iter()
+                .filter(|group| group.installation_id.is_empty())
+                .all(|group| group.avai_nodes.len() + group.gmv_center_agent_nodes.len() == 1)
+        );
+    }
 
     #[test]
     fn output_list_documents_optional_subscription_filter() {
@@ -10690,7 +11576,7 @@ mod tests {
 
     #[test]
     fn public_contract_has_explicit_success_and_nested_request_schemas() {
-        assert_eq!(OPEN_BUSINESS_OPERATIONS.len(), 58);
+        assert_eq!(OPEN_BUSINESS_OPERATIONS.len(), 61);
         for (path, methods) in OPEN_BUSINESS_OPERATIONS {
             for method in *methods {
                 let schema =
@@ -10875,7 +11761,10 @@ mod tests {
                     );
                 } else {
                     special_count += 1;
-                    assert_eq!((*method, *path), ("get", "/events"));
+                    assert!(matches!(
+                        (*method, *path),
+                        ("get", "/events") | ("post", "/ai/uploads")
+                    ));
                 }
 
                 let operation = &openapi["paths"][format!("/openapi/v1{path}")][*method];
@@ -10899,8 +11788,10 @@ mod tests {
             }
         }
 
-        assert_eq!(operation_count, 65);
-        assert_eq!(special_count, 1);
+        assert_eq!(operation_count, 68);
+        assert!(action_usage.contains_key("gb.image.status"));
+        assert!(action_usage.contains_key("ai.get"));
+        assert_eq!(special_count, 2);
         assert_eq!(
             action_usage.len(),
             crate::integration::model::MQTT_COMMAND_ACTIONS.len()

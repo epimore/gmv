@@ -174,6 +174,8 @@ fn registry_fences_old_instances_and_sequences() {
     assert!(
         registry
             .heartbeat(HeartbeatReport {
+                generation: second_generation + 1,
+                capabilities: vec![],
                 identity: first,
                 health: HealthState::Ready,
                 sequence: 1,
@@ -185,6 +187,8 @@ fn registry_fences_old_instances_and_sequences() {
     );
     registry
         .heartbeat(HeartbeatReport {
+            generation: second_generation + 1,
+            capabilities: vec![],
             identity: second.clone(),
             health: HealthState::Ready,
             sequence: 1,
@@ -196,6 +200,8 @@ fn registry_fences_old_instances_and_sequences() {
     assert!(
         registry
             .heartbeat(HeartbeatReport {
+                generation: second_generation + 1,
+                capabilities: vec![],
                 identity: second,
                 health: HealthState::Ready,
                 sequence: 1,
@@ -205,6 +211,50 @@ fn registry_fences_old_instances_and_sequences() {
             })
             .is_err()
     );
+}
+
+#[test]
+fn avai_heartbeat_replaces_capabilities_only_for_current_registration() {
+    let store = InMemoryGuardStore::default();
+    let registry = RegistryService::new(store.clone());
+    let identity = NodeIdentity::new("avai-1", generate_instance_id(), NodeKind::Avai);
+    let register = || {
+        registry
+            .register(RegisterRequest {
+                identity: identity.clone(),
+                capabilities: vec!["image.metadata.inspect".into()],
+                endpoints: vec![],
+                host_metrics: Default::default(),
+                zone: None,
+                now_ms: 100,
+                takeover: false,
+                config: Default::default(),
+            })
+            .unwrap()
+    };
+    let heartbeat = |generation, sequence, capabilities| {
+        registry.heartbeat(HeartbeatReport {
+            identity: identity.clone(),
+            generation,
+            capabilities,
+            health: HealthState::Ready,
+            sequence,
+            now_ms: 200,
+            host_metrics: Default::default(),
+            business_metrics: Default::default(),
+        })
+    };
+    let node = || store.get_node("avai-1").unwrap();
+    register();
+    let first = node().generation;
+    heartbeat(first, 1, vec!["vehicle.detect".into()]).unwrap();
+    assert!(heartbeat(first, 1, vec![]).is_err());
+    assert_eq!(node().capabilities, ["vehicle.detect"]);
+    register();
+    assert!(heartbeat(first, 2, vec![]).is_err());
+    assert_eq!(node().capabilities, ["image.metadata.inspect"]);
+    heartbeat(node().generation, 1, vec![]).unwrap();
+    assert!(node().capabilities.is_empty());
 }
 
 #[test]

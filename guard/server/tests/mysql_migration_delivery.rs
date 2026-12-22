@@ -6,7 +6,9 @@ use base_db::{
     dbx::{DatabasePoolConfig, mysqlx::build_mysql_pool},
     sqlx::mysql::{MySqlConnectOptions, MySqlSslMode},
 };
+use gmv_guard_server::integration::model::{MqttRuntimeApplyState, MqttRuntimeRevision};
 use gmv_guard_server::store::mysql::MysqlStore;
+use gmv_guard_server::store::persistent::IntegrationRepository;
 
 #[test]
 #[ignore = "requires GMV_TEST_MYSQL_URL"]
@@ -202,6 +204,40 @@ fn mysql_schema_migrations_recover_after_partial_ddl() {
                 consolidation_migration,
                 (9, "guard_integration_schema_consolidation".to_string())
             );
+            let repository = IntegrationRepository::Mysql(store);
+            let revision = MqttRuntimeRevision {
+                revision: 0,
+                protocol_version: "v5".to_string(),
+                broker: "127.0.0.1".to_string(),
+                port: 1883,
+                client_id: "guard-mysql-test".to_string(),
+                username: None,
+                password_ciphertext: None,
+                tls: false,
+                publish_event_ttl_sec: 3600,
+                created_by: "test".to_string(),
+                created_at_ms: 100,
+            };
+            let second = repository
+                .save_mqtt_runtime_config(&revision, 1)
+                .await
+                .unwrap();
+            assert!(
+                !repository
+                    .update_mqtt_runtime_state(1, None, MqttRuntimeApplyState::Degraded, None, None, 200)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(repository.mqtt_runtime_config().await.unwrap(), Some(second));
+            assert!(repository.mqtt_runtime_revision(2).await.unwrap().is_some());
+            for _ in 0..2 {
+                assert!(
+                    repository
+                        .update_mqtt_runtime_state(2, Some(2), MqttRuntimeApplyState::Connected, None, None, 300)
+                        .await
+                        .unwrap()
+                );
+            }
             pool.close().await;
             base_db::sqlx::query(base_db::sqlx::AssertSqlSafe(format!(
                 "DROP DATABASE {schema}"

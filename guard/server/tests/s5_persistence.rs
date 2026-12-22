@@ -58,7 +58,7 @@ guard:
             )
             .unwrap();
 
-            let config = GuardAppConfig::load(config_path.to_string_lossy().into_owned());
+            let config = GuardAppConfig::load(config_path.to_string_lossy().into_owned()).unwrap();
             let store = PersistentStore::connect(&config).await.unwrap();
             store.initialize(&config).await.unwrap();
             let users = store.load_users().await.unwrap();
@@ -66,14 +66,14 @@ guard:
             assert!(users[0].verify_password("first-password").unwrap());
 
             let mut second_config = config.clone();
-            second_config.bootstrap.admin.pass = "second-password".to_string();
+            second_config.bootstrap.admin.credentials.pass = "second-password".to_string();
             store.initialize(&second_config).await.unwrap();
             let users = store.load_users().await.unwrap();
             assert!(users[0].verify_password("first-password").unwrap());
             assert!(!users[0].verify_password("second-password").unwrap());
 
             let mut restart_config = config.clone();
-            restart_config.bootstrap.admin.pass.clear();
+            restart_config.bootstrap.admin.credentials.pass.clear();
             store.initialize(&restart_config).await.unwrap();
             let users = store.load_users().await.unwrap();
             assert!(users[0].verify_password("first-password").unwrap());
@@ -98,6 +98,8 @@ guard:
                 tables,
                 [
                     "_base_db_migrations",
+                    "guard_capture_operation",
+                    "guard_capture_schedule",
                     "guard_command",
                     "guard_integration",
                     "guard_integration_audit",
@@ -128,7 +130,8 @@ guard:
                     (6, "guard_mqtt_action_policy_removal".to_string()),
                     (7, "guard_integration_master_key".to_string()),
                     (8, "guard_mqtt_runtime_schema_cleanup".to_string()),
-                    (9, "guard_integration_schema_consolidation".to_string())
+                    (9, "guard_integration_schema_consolidation".to_string()),
+                    (10, "guard_capture".to_string())
                 ]
             );
             let master_key = base_db::sqlx::query_as::<_, (i64, i64)>(
@@ -223,7 +226,8 @@ fn sqlite_preserves_reserved_user_expiration_v2_and_applies_integrations_v3() {
                     (6, "guard_mqtt_action_policy_removal".to_string()),
                     (7, "guard_integration_master_key".to_string()),
                     (8, "guard_mqtt_runtime_schema_cleanup".to_string()),
-                    (9, "guard_integration_schema_consolidation".to_string())
+                    (9, "guard_integration_schema_consolidation".to_string()),
+                    (10, "guard_capture".to_string())
                 ]
             );
             let integration_table = base_db::sqlx::query_scalar::<_, String>(
