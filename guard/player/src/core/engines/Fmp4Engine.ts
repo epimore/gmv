@@ -11,6 +11,7 @@ export class Fmp4Engine extends BaseEngine {
   private objectUrl?: string;
   private readonly queue: ArrayBuffer[] = [];
   private destroyed = false;
+  private seekToLiveBuffer = false;
 
   async attach(video: HTMLVideoElement, source: GmvSource): Promise<void> {
     this.video = video;
@@ -26,6 +27,7 @@ export class Fmp4Engine extends BaseEngine {
     }
 
     this.destroyed = false;
+    this.seekToLiveBuffer = source.rateMode === 'disabled';
     this.mediaSource = new MediaSource();
     this.objectUrl = URL.createObjectURL(this.mediaSource);
     video.src = this.objectUrl;
@@ -108,6 +110,12 @@ export class Fmp4Engine extends BaseEngine {
 
   private readonly flush = (): void => {
     if (this.destroyed || !this.sourceBuffer || this.sourceBuffer.updating) return;
+
+    if (this.seekToLiveBuffer && this.video && this.video.readyState >= 1 && this.sourceBuffer.buffered.length) {
+      const firstBuffered = this.sourceBuffer.buffered.start(0);
+      if (this.video.currentTime < firstBuffered) this.video.currentTime = firstBuffered;
+      this.seekToLiveBuffer = false;
+    }
 
     const chunk = this.queue.shift();
     if (!chunk) return;

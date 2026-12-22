@@ -4,7 +4,41 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-gmv-session-core = { path = "../core" }
+base.workspace = true
+base_db = { workspace = true, features = ["sqlite-bundled"] }
+base_rpc.workspace = true
+gmv-nodec = { path = "../../shared/nodec" }
+digest_auth = "0.3"
+gmv-protocol = { path = "../../shared/protocol" }
+ipnet = "2.11"
+oxvif = "0.19"
+prost = "0.14"
+sha2 = "0.10"
+tonic = "0.14"
+url.workspace = true
+uuid = { version = "1", features = ["v7"] }
+zeroize = { version = "1", features = ["serde"] }
+
+[dev-dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+hmac = "0.12"
+md-5 = "0.10"
+regex.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+roxmltree = "0.21"
+rtsp-types = "0.2"
+sha1 = "0.10"
+socket2 = "0.6"
+subtle = "2"
+axum.workspace = true
+rcgen = "0.14"
+tempfile = "3"
+time = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "process", "time", "sync"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nix = { version = "0.30", features = ["signal"] }
 
 [lints.rust]
 unsafe_code = "warn"

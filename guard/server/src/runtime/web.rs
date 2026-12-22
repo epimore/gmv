@@ -23,6 +23,7 @@ pub struct WebServerConfig {
     pub bind_addr: SocketAddr,
     pub allowed_origins: Vec<String>,
     pub ui_dist_dir: PathBuf,
+    pub onvif_catalog: Option<crate::api::v2::http::onvif::OnvifCatalogConfig>,
     pub tls: Option<WebTlsConfig>,
     pub media_https_http2_verified: bool,
     pub session_cookie_secure: bool,
@@ -41,6 +42,7 @@ impl WebServerConfig {
             bind_addr: http.bind_addr,
             allowed_origins: http.origins(),
             ui_dist_dir: http.ui_dist_dir.clone(),
+            onvif_catalog: http.onvif_catalog.clone(),
             tls: http.tls.enabled.then(|| WebTlsConfig {
                 certificate_path: http.tls.certificate_path.clone(),
                 private_key_path: http.tls.private_key_path.clone(),
@@ -58,6 +60,9 @@ impl WebServerConfig {
     }
 
     pub fn validate(&self) -> GuardResult<()> {
+        if let Some(onvif) = &self.onvif_catalog {
+            onvif.validate()?;
+        }
         if self.allowed_origins.is_empty() {
             return Err(GuardError::InvalidConfig(
                 "guard.http.origins must not be empty".to_string(),
@@ -113,6 +118,23 @@ pub async fn serve(
         config.ui_dist_dir.clone(),
     )
     .layer(axum::Extension(mqtt_publisher));
+    let app = if let Some(onvif) = &config.onvif_catalog {
+        let app = app.layer(axum::Extension(onvif.layer_state()?));
+        if onvif.media_origins.is_empty() {
+            app
+        } else {
+            let origins = onvif.media_origins.join(" ");
+            let policy = format!(
+                "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob: {origins}; connect-src 'self' {origins}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+            );
+            app.layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                axum::http::HeaderValue::from_str(&policy)?,
+            ))
+        }
+    } else {
+        app
+    };
     listener.set_nonblocking(true)?;
     let handle = axum_server::Handle::new();
     let shutdown = handle.clone();
@@ -152,6 +174,7 @@ mod tests {
             bind_addr: bind_addr.parse().unwrap(),
             allowed_origins: vec!["http://127.0.0.1:8080".to_string()],
             ui_dist_dir: PathBuf::from("guard/ui/dist"),
+            onvif_catalog: None,
             tls: tls.then(|| WebTlsConfig {
                 certificate_path: PathBuf::from("server.pem"),
                 private_key_path: PathBuf::from("server-key.pem"),

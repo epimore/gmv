@@ -1,3 +1,10 @@
+mod app;
+mod catalog;
+mod credentials;
+mod device;
+mod live;
+mod rpc;
+
 pub fn run() {
-    let _ = gmv_session_core::SERVICE_FAMILY;
+    base::daemon::run::<app::App, _>();
 }

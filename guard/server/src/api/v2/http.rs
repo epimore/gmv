@@ -77,6 +77,8 @@ use crate::store::model::{
 };
 use crate::store::persistent::{CommandRepository, IntegrationRepository, UserRepository};
 
+pub(crate) mod onvif;
+
 const CSRF_HEADER: &str = "x-csrf-token";
 const DEFAULT_GB_DEVICE_PAGE_SIZE: u32 = 20;
 const MAX_GB_DEVICE_PAGE_SIZE: u32 = 500;
@@ -139,6 +141,7 @@ pub fn router(state: HttpState) -> Router {
             post(cancel_media_operation),
         )
         .route("/nodes", get(nodes))
+        .merge(onvif::router())
         .route("/avai/installations", get(avai_installations))
         .route("/avai/image-inputs/{node_id}", get(avai_image_inputs))
         .route("/avai/vehicle-plans", post(avai_vehicle_plan))
@@ -606,7 +609,7 @@ pub fn openapi_contract() -> base::serde_json::Value {
         }
         paths.insert(format!("/openapi/v1{path}"), operations.into());
     }
-    base::serde_json::json!({
+    let mut contract = base::serde_json::json!({
         "openapi": "3.1.0",
         "info": {
             "title": "GMV Guard 三方 HTTP 开放接口",
@@ -683,7 +686,9 @@ pub fn openapi_contract() -> base::serde_json::Value {
             "idempotency_window_ms": HTTP_IDEMPOTENCY_TTL_MS
         },
         "x-gmv-http-mqtt-capabilities": integration_capabilities_contract()
-    })
+    });
+    onvif::append_live_business_contract(&mut contract);
+    contract
 }
 
 fn integration_callback_events_contract() -> base::serde_json::Value {
@@ -3866,6 +3871,7 @@ fn open_business_router(state: HttpState) -> Router<HttpState> {
         .route("/ai/tasks/{task_id}", get(ai_task))
         .route("/ai/tasks/{task_id}/cancel", post(cancel_ai_task))
         .route("/runtime/status", get(runtime_status))
+        .merge(onvif::live_router())
         .layer(middleware::from_fn_with_state(
             auth_state,
             authenticate_open_business_request,
@@ -4105,6 +4111,16 @@ fn required_header(headers: &HeaderMap, name: &'static str) -> Result<String, Ht
 }
 
 fn open_business_scope(method: &Method, path: &str) -> Option<&'static str> {
+    if let Some(onvif) = path.strip_prefix("/onvif/session-nodes/") {
+        return match (method, onvif.split('/').collect::<Vec<_>>().as_slice()) {
+            (&Method::POST, [_, "live"] | [_, "live", _, "renew"]) => Some("streams:preview"),
+            (&Method::POST, [_, "live", _, "stop"] | [_, "live", _, "outputs", _, "close"]) => {
+                Some("streams:write")
+            }
+            (&Method::GET, [_, "live", _, "outputs"]) => Some("streams:read"),
+            _ => None,
+        };
+    }
     if path.contains("/images") {
         return Some(if *method == Method::GET || path.ends_with("/access") {
             "images:read"

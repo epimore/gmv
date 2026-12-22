@@ -178,6 +178,56 @@ export const listUsers = () => request<UserInfo[]>('/users');
 export const createUser = (payload: CreateUserPayload) => request<UserInfo>('/users', { method: 'POST', body: JSON.stringify(payload) });
 export const updateUser = (username: string, payload: UpdateUserPayload) => request<UserInfo>('/users/' + encodeURIComponent(username), { method: 'POST', body: JSON.stringify(payload) });
 export const listNodes = () => request<NodeInfo[]>('/nodes');
+
+export interface OnvifProfile {
+  profile_id: string; name: string; encoding: string; width: number; height: number;
+  frame_rate: number | null; bitrate_kbps: number | null;
+  video_source_config_id: string; video_encoder_config_id: string;
+}
+export interface OnvifDevice {
+  device_id: string; manufacturer: string; model: string; firmware: string;
+  revision: number; verified_at_epoch_ms: number; stale: boolean; media_version: 'media1' | 'media2' | 'unknown';
+  channels: { channel_id: string; profiles: OnvifProfile[] }[];
+}
+interface OnvifDiscovery {
+  interface_addresses: string[];
+  candidates: { endpoint_reference: string; device_service_addresses: string[] }[];
+}
+const onvifPath = (node: string) => '/onvif/session-nodes/' + encodeURIComponent(node);
+export const discoverOnvif = (node: string, address = '') => request<OnvifDiscovery>(
+  onvifPath(node) + '/discover' + (address ? '?' + new URLSearchParams({ interface_address: address }) : ''),
+);
+export const listOnvifCredentialRefs = (node: string) => request<{ credential_refs: string[] }>(onvifPath(node) + '/credential-refs');
+export const listOnvifDevices = (node: string) => request<OnvifDevice[]>(onvifPath(node) + '/devices');
+export const getOnvifDevice = (node: string, device: string) => request<OnvifDevice>(onvifPath(node) + '/devices/' + encodeURIComponent(device));
+export const enrollOnvif = (node: string, address: string, reference: string) => request<OnvifDevice>(onvifPath(node) + '/devices', {
+  method: 'POST', body: JSON.stringify({ device_service_address: address, credential_ref: reference }),
+});
+export interface OnvifRebind { profile_id: string; previous_channel_id: string; new_channel_id: string }
+export const refreshOnvifDevice = (node: string, device: string, revision: number, confirmRebind?: OnvifRebind) => request<OnvifDevice>(
+  onvifPath(node) + '/devices/' + encodeURIComponent(device) + '/refresh',
+  { method: 'POST', body: JSON.stringify({ expected_revision: revision, confirm_rebind: confirmRebind }) },
+);
+interface OnvifLiveReply {
+  subscription_id: string; stream_id: string; stream_node_id: string;
+  state: 'starting' | 'ready' | 'stopped' | 'failed'; codec: string;
+  expires_at_ms: number; output: StreamOutputSummary | null;
+  device_teardown: 'confirmed' | 'unconfirmed' | null;
+}
+export const startOnvifPreview = (
+  node: string, id: string, device: string, channel: string, profile: string, revision: number,
+) => request<OnvifLiveReply>(onvifPath(node) + '/live', {
+  method: 'POST', body: JSON.stringify({
+    subscription_id: id, device_id: device, channel_id: channel, profile_id: profile, catalog_revision: revision,
+  }),
+});
+export const renewOnvifPreview = (node: string, id: string, openOutput: boolean) => request<OnvifLiveReply>(
+  onvifPath(node) + '/live/' + encodeURIComponent(id) + '/renew',
+  { method: 'POST', body: JSON.stringify({ open_output: openOutput }) },
+);
+export const stopOnvifPreview = (node: string, id: string) => request<OnvifLiveReply>(
+  onvifPath(node) + '/live/' + encodeURIComponent(id) + '/stop', { method: 'POST', keepalive: true },
+);
 export function pollEvents(afterId?: string, limit = 100, minPriority?: number, topicPrefix?: string): Promise<EventPage> { const query = new URLSearchParams({ limit: String(limit) }); if (afterId) query.set('after_id', afterId); if (minPriority) query.set('min_priority', String(minPriority)); if (topicPrefix) query.set('topic_prefix', topicPrefix); return request<EventPage>('/events?' + query); }
 export const listLeases = () => request<LeaseInfo[]>('/leases');
 export const listOutbox = (limit = 100) => request<OutboxInfo[]>('/integrations/outbox?limit=' + limit);

@@ -14,11 +14,11 @@ use base::exception::{GlobalResult, GlobalResultExt};
 use base::log::{debug, warn};
 use base::logger::episode::{EpisodeDecision, FailureEpisode};
 use base::tokio::sync::{broadcast, oneshot};
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use gmv_domain::info::output::OutputEnum;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub async fn chunk(stream_id: Arc<str>, token: Arc<str>, addr: SocketAddr) -> Response<Body> {
     match Register::get_base_stream_info_by_stream_id(stream_id.clone()) {
@@ -37,6 +37,8 @@ pub async fn chunk(stream_id: Arc<str>, token: Arc<str>, addr: SocketAddr) -> Re
                 OutPlayKind::Play => {
                     match Register::get_playable_muxer_rx(&stream_id, MuxerEnum::FMp4) {
                         Ok(Some(rx)) => {
+                            let lease = Register::is_pull_input(&stream_id)
+                                .then(|| (stream_id.clone(), token.clone(), addr.to_string()));
                             let on_disconnect: Option<Box<dyn FnOnce() + Send + Sync>> =
                                 Some(Box::new(move || {
                                     Register::listen_output_timeout(
@@ -47,7 +49,7 @@ pub async fn chunk(stream_id: Arc<str>, token: Arc<str>, addr: SocketAddr) -> Re
                                         0,
                                     );
                                 }));
-                            send_fmp4(ssrc, rx, on_disconnect).await
+                            send_fmp4(ssrc, rx, on_disconnect, lease)
                         }
                         Ok(None) | Err(_) => res_404(),
                     }
@@ -237,13 +239,36 @@ fn generate_mpd(stream_id: Arc<str>, mp: MediaParam) -> String {
     xml
 }
 
-async fn send_fmp4(
+fn send_fmp4(
     ssrc: u32,
     rx: MuxPacketReceiver,
     on_disconnect: Option<Box<dyn FnOnce() + Send + Sync>>,
+    lease: Option<(Arc<str>, Arc<str>, String)>,
 ) -> Response<Body> {
+    let revoked = async move {
+        let Some((stream_id, token, peer)) = lease else {
+            return std::future::pending::<()>().await;
+        };
+        loop {
+            base::tokio::time::sleep(Duration::from_secs(2)).await;
+            if !base::tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::guard_integration::check_playback(
+                    &stream_id,
+                    &token,
+                    Some(&peer),
+                    "DashFmp4",
+                ),
+            )
+            .await
+            .unwrap_or(false)
+            {
+                return;
+            }
+        }
+    };
     let wrapped = DisconnectAwareStream {
-        inner: Box::pin(fmp4_stream(ssrc, rx)),
+        inner: Box::pin(fmp4_stream(ssrc, rx).take_until(revoked)),
         on_drop: on_disconnect,
     };
 

@@ -18,8 +18,15 @@ rsmpeg = { version = "0.14.2", default-features = false, features = [
     "link_system_ffmpeg",
 ] }
 axum = { version = "0.8", features = ["ws"] }
+tower-http = { workspace = true, features = ["cors"] }
 axum-server = { workspace = true, features = ["tls-rustls"] }
 rtp-types = "0.1"
+rtsp-types = "0.2"
+sdp-types = "0.1"
+digest_auth = "0.3"
+base64 = "0.22"
+sha2 = "0.10"
+uuid.workspace = true
 socket2 = "0.6"
 fs2 = "0.4"
 

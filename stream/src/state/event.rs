@@ -173,6 +173,9 @@ impl Event {
         match out_event {
             OutEvent::StreamRegister(rsi) => {
                 let stream_id = rsi.base_stream_info.stream_id.clone();
+                if Register::is_pull_input(&stream_id) {
+                    return;
+                }
                 let response =
                     Self::call_session_hook_by_stream_id(&stream_id, "stream.registered", &rsi)
                         .await;
@@ -236,6 +239,10 @@ impl Event {
             }
             OutEvent::StreamIdle(os) => {
                 let stream_id = os.base_stream_info.stream_id.clone();
+                if Register::is_pull_input(&stream_id) {
+                    Register::close_stream_by_output(os, OutputEventRes::CloseMuxer);
+                    return;
+                }
                 let response =
                     Self::call_session_hook_by_stream_id(&stream_id, "stream.idle", &os).await;
                 let event_res = response

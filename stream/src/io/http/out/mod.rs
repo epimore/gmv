@@ -161,7 +161,9 @@ pub async fn stream_user_token_authorize(
     token: Arc<str>,
     addr: SocketAddr,
 ) -> OutPlayKind {
-    if Register::check_token(&(token.clone(), stream_id.clone())) {
+    if !Register::is_pull_input(&stream_id)
+        && Register::check_token(&(token.clone(), stream_id.clone()))
+    {
         OutPlayKind::Play
     } else {
         let play_info = StreamPlayInfo::new(bsi, Some(addr.to_string()), token.to_string(), out);

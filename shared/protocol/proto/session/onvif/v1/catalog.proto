@@ -1,0 +1,97 @@
+syntax = "proto3";
+
+package gmv.session.onvif.v1;
+
+service OnvifCatalog {
+  rpc Discover(DiscoverRequest) returns (DiscoverResponse);
+  rpc ListCredentialRefs(ListCredentialRefsRequest) returns (ListCredentialRefsResponse);
+  rpc Enroll(EnrollRequest) returns (Device);
+  rpc ListDevices(ListDevicesRequest) returns (ListDevicesResponse);
+  rpc GetDevice(DeviceRequest) returns (Device);
+  rpc Refresh(RefreshRequest) returns (Device);
+}
+
+enum MediaVersion {
+  MEDIA_VERSION_UNSPECIFIED = 0;
+  MEDIA_VERSION_MEDIA1 = 1;
+  MEDIA_VERSION_MEDIA2 = 2;
+}
+
+message DiscoverRequest {
+  string interface_address = 1;
+}
+
+message DiscoveryCandidate {
+  string endpoint_reference = 1;
+  repeated string device_service_addresses = 2;
+}
+
+message DiscoverResponse {
+  repeated DiscoveryCandidate candidates = 1;
+  repeated string interface_addresses = 2;
+}
+
+message ListCredentialRefsRequest {}
+
+message ListCredentialRefsResponse {
+  repeated string credential_refs = 1;
+}
+
+message EnrollRequest {
+  string device_service_address = 1;
+  string credential_ref = 2;
+}
+
+message ListDevicesRequest {}
+
+message ListDevicesResponse {
+  // Channel and profile details are returned by GetDevice.
+  repeated Device devices = 1;
+}
+
+message DeviceRequest {
+  string device_id = 1;
+}
+
+message RefreshRequest {
+  string device_id = 1;
+  int64 expected_revision = 2;
+  // Optional manual relocation of the same verified physical device.
+  string device_service_address = 3;
+  optional ProfileRebind confirm_rebind = 4;
+}
+
+message ProfileRebind {
+  string profile_id = 1;
+  string previous_channel_id = 2;
+  string new_channel_id = 3;
+}
+
+message Device {
+  string device_id = 1;
+  string manufacturer = 2;
+  string model = 3;
+  string firmware = 4;
+  int64 revision = 5;
+  int64 verified_at_epoch_ms = 6;
+  bool stale = 7;
+  MediaVersion media_version = 8;
+  repeated Channel channels = 9;
+}
+
+message Channel {
+  string channel_id = 1;
+  repeated Profile profiles = 2;
+}
+
+message Profile {
+  string profile_id = 1;
+  string name = 2;
+  string encoding = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  optional double frame_rate = 6;
+  optional uint32 bitrate_kbps = 7;
+  string video_source_config_id = 8;
+  string video_encoder_config_id = 9;
+}

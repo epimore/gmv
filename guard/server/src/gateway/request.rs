@@ -67,7 +67,8 @@ impl AllocationService {
                 let host_active = active_host_load(&leases, &host_by_node, &host_id);
                 let tcp_passive_busy =
                     requires_tcp_passive_isolation && load.tcp_passive_broadcasts > 0;
-                let media_capacity_exhausted = media_capacity_exhausted(&node);
+                let media_capacity_exhausted =
+                    request.capability != "onvif.pull.tcp" && media_capacity_exhausted(&node);
                 let media_supported = supports_requested_media(&node, &request.constraints);
                 let eligible = !tcp_passive_busy && !media_capacity_exhausted && media_supported;
                 let reason = if tcp_passive_busy {

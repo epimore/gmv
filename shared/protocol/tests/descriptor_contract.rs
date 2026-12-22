@@ -110,6 +110,7 @@ fn descriptor_contains_versioned_packages() {
         "gmv.common.v1",
         "gmv.guard.v1",
         "gmv.session.v1",
+        "gmv.session.onvif.v1",
         "gmv.stream.v1",
         "gmv.avai.v1",
         "gmv.avai.external_provider.v1",
@@ -118,6 +119,54 @@ fn descriptor_contains_versioned_packages() {
     ] {
         assert!(packages.contains(&package), "missing package {package}");
     }
+}
+
+#[test]
+fn onvif_catalog_rpc_only_accepts_device_addresses_and_credential_references() {
+    let descriptor = descriptor();
+    let file = descriptor_file(&descriptor, "gmv.session.onvif.v1");
+    let service = &file.service[0];
+    assert_eq!(service.name.as_deref(), Some("OnvifCatalog"));
+    assert_eq!(
+        service
+            .method
+            .iter()
+            .filter_map(|method| method.name.as_deref())
+            .collect::<Vec<_>>(),
+        [
+            "Discover",
+            "ListCredentialRefs",
+            "Enroll",
+            "ListDevices",
+            "GetDevice",
+            "Refresh"
+        ],
+    );
+    let enroll = descriptor_message(file, "EnrollRequest");
+    assert_eq!(enroll.field.len(), 2);
+    assert_eq!(
+        descriptor_field_number(enroll, "device_service_address"),
+        Some(1)
+    );
+    assert_eq!(descriptor_field_number(enroll, "credential_ref"), Some(2));
+    let refresh = descriptor_message(file, "RefreshRequest");
+    assert_eq!(
+        descriptor_field_number(refresh, "expected_revision"),
+        Some(2)
+    );
+    let device = descriptor_message(file, "Device");
+    assert!(
+        device
+            .field
+            .iter()
+            .all(|field| field.name.as_ref().is_some_and(|name| ![
+                "credential_ref",
+                "password",
+                "device_service_address",
+                "stream_uri"
+            ]
+            .contains(&name.as_str())))
+    );
 }
 
 #[test]

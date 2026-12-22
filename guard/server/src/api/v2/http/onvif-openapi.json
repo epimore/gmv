@@ -1,0 +1,1000 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "GMV Guard ONVIF 管理接口",
+    "version": "2.3.0"
+  },
+  "paths": {
+    "/api/v2/onvif/session-nodes/{node_id}/discover": {
+      "parameters": [
+        {
+          "name": "node_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "查询发现网卡或通过选定网卡发现设备",
+        "x-required-role": "admin",
+        "security": [
+          {
+            "GuardSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "interface_address",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Discovery"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Guard API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/onvif/session-nodes/{node_id}/credential-refs": {
+      "parameters": [
+        {
+          "name": "node_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "查询 Session 本地登记的凭据引用",
+        "x-required-role": "admin",
+        "security": [
+          {
+            "GuardSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialRefs"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Guard API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/onvif/session-nodes/{node_id}/devices": {
+      "parameters": [
+        {
+          "name": "node_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "列出设备目录摘要",
+        "x-required-role": "viewer",
+        "security": [
+          {
+            "GuardSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Device"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Guard API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "核验并登记设备",
+        "x-required-role": "admin",
+        "security": [
+          {
+            "GuardSession": [],
+            "CsrfToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Enrollment"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Device"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Guard API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/onvif/session-nodes/{node_id}/devices/{device_id}": {
+      "parameters": [
+        {
+          "name": "node_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "device_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "查询设备目录详情",
+        "x-required-role": "viewer",
+        "security": [
+          {
+            "GuardSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Device"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Guard API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/onvif/session-nodes/{node_id}/devices/{device_id}/refresh": {
+      "parameters": [
+        {
+          "name": "node_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "device_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "summary": "刷新指定设备的目录",
+        "x-required-role": "admin",
+        "security": [
+          {
+            "GuardSession": [],
+            "CsrfToken": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Refresh"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Device"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Guard API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/onvif/session-nodes/{node_id}/live": {
+      "parameters": [
+        {
+          "name": "node_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "summary": "申请 ONVIF 实时预览订阅",
+        "x-required-role": "viewer",
+        "security": [
+          {
+            "GuardSession": [],
+            "CsrfToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LivePreview"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Guard API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartPreview"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/onvif/session-nodes/{node_id}/live/{subscription_id}/renew": {
+      "parameters": [
+        {
+          "name": "node_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "subscription_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "summary": "续持订阅并按需签发 fMP4 播放地址",
+        "x-required-role": "viewer",
+        "security": [
+          {
+            "GuardSession": [],
+            "CsrfToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LivePreview"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Guard API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenewPreview"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/onvif/session-nodes/{node_id}/live/{subscription_id}/stop": {
+      "parameters": [
+        {
+          "name": "node_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "subscription_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "summary": "归还 ONVIF 实时预览订阅",
+        "x-required-role": "viewer",
+        "security": [
+          {
+            "GuardSession": [],
+            "CsrfToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LivePreview"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Guard API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/onvif/session-nodes/{node_id}/live/{subscription_id}/outputs": {
+      "parameters": [
+        {
+          "name": "node_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "subscription_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "查询本订阅的 ONVIF 输出",
+        "x-required-role": "viewer",
+        "security": [
+          {
+            "GuardSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "查询本订阅的 ONVIF 输出",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PreviewOutput"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Guard API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/onvif/session-nodes/{node_id}/live/{subscription_id}/outputs/{output_id}/close": {
+      "parameters": [
+        {
+          "name": "node_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "subscription_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "output_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "post": {
+        "summary": "关闭指定输出并保留 ONVIF 订阅",
+        "x-required-role": "viewer",
+        "security": [
+          {
+            "GuardSession": [],
+            "CsrfToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "关闭指定输出并保留 ONVIF 订阅",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "closed"
+                  ],
+                  "properties": {
+                    "closed": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Guard API 错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "GuardSession": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "gmv_session"
+      },
+      "CsrfToken": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-csrf-token"
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "user_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retryable": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "details": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ]
+      },
+      "Profile": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "profile_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "encoding": {
+            "type": "string"
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "frame_rate": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "bitrate_kbps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "video_source_config_id": {
+            "type": "string"
+          },
+          "video_encoder_config_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "profile_id",
+          "name",
+          "encoding",
+          "width",
+          "height",
+          "frame_rate",
+          "bitrate_kbps",
+          "video_source_config_id",
+          "video_encoder_config_id"
+        ]
+      },
+      "Channel": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "channel_id": {
+            "type": "string"
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Profile"
+            }
+          }
+        },
+        "required": [
+          "channel_id",
+          "profiles"
+        ]
+      },
+      "Device": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "device_id": {
+            "type": "string"
+          },
+          "manufacturer": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "firmware": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "verified_at_epoch_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "media_version": {
+            "type": "string",
+            "enum": [
+              "media1",
+              "media2",
+              "unknown"
+            ]
+          },
+          "channels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Channel"
+            }
+          }
+        },
+        "required": [
+          "device_id",
+          "manufacturer",
+          "model",
+          "firmware",
+          "revision",
+          "verified_at_epoch_ms",
+          "stale",
+          "media_version",
+          "channels"
+        ]
+      },
+      "Discovery": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "endpoint_reference": {
+                  "type": "string"
+                },
+                "device_service_addresses": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "endpoint_reference",
+                "device_service_addresses"
+              ]
+            }
+          },
+          "interface_addresses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "candidates",
+          "interface_addresses"
+        ]
+      },
+      "CredentialRefs": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "credential_refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "credential_refs"
+        ]
+      },
+      "Enrollment": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "device_service_address": {
+            "type": "string"
+          },
+          "credential_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_service_address",
+          "credential_ref"
+        ]
+      },
+      "Refresh": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "device_service_address": {
+            "type": "string"
+          },
+          "confirm_rebind": {
+            "$ref": "#/components/schemas/ProfileRebind"
+          }
+        },
+        "required": [
+          "expected_revision"
+        ]
+      },
+      "ProfileRebind": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "profile_id": {
+            "type": "string"
+          },
+          "previous_channel_id": {
+            "type": "string"
+          },
+          "new_channel_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "profile_id",
+          "previous_channel_id",
+          "new_channel_id"
+        ]
+      },
+      "StartPreview": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "subscription_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "channel_id": {
+            "type": "string"
+          },
+          "profile_id": {
+            "type": "string"
+          },
+          "catalog_revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "required": [
+          "subscription_id",
+          "device_id",
+          "channel_id",
+          "profile_id",
+          "catalog_revision"
+        ]
+      },
+      "RenewPreview": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "open_output": {
+            "type": "boolean"
+          }
+        }
+      },
+      "PreviewOutput": {
+        "type": "object",
+        "properties": {
+          "output_id": {
+            "type": "string"
+          },
+          "stream_id": {
+            "type": "string"
+          },
+          "output_type": {
+            "const": "fmp4"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "mime_codec": {
+            "type": "string"
+          },
+          "video_codec": {
+            "type": "string"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "LivePreview": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "subscription_id": {
+            "type": "string"
+          },
+          "stream_id": {
+            "type": "string"
+          },
+          "stream_node_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "starting",
+              "ready",
+              "stopped",
+              "failed"
+            ]
+          },
+          "codec": {
+            "type": "string"
+          },
+          "expires_at_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "device_teardown": {
+            "enum": ["confirmed", "unconfirmed", null],
+            "description": "最后订阅停止时的设备侧 TEARDOWN 回执"
+          },
+          "output": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PreviewOutput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "subscription_id",
+          "stream_id",
+          "stream_node_id",
+          "state",
+          "codec",
+          "expires_at_ms",
+          "device_teardown",
+          "output"
+        ]
+      }
+    }
+  }
+}

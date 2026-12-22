@@ -166,6 +166,7 @@ const UNKNOWN_STREAM_EXPIRE_MS: u64 = 30_000;
 //时间偏移：用于如mpd、playlist一次加载多个媒体片段，导致提前超时
 pub const DEFAULT_OFFSET_SECOND: u8 = 4;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_PULL_INPUT_KEY: AtomicU32 = AtomicU32::new(u32::MAX);
 
 #[inline]
 fn next_id() -> u64 {
@@ -176,6 +177,7 @@ type CrossbeamChannel = (
     crossbeam_channel::Receiver<RtpPacket>,
 );
 pub struct RtpChannel {
+    pull_timeline: Option<Arc<crate::media::rtp::PullTimeline>>,
     pub rtp_tx: crossbeam_channel::Sender<RtpPacket>,
     pub rtp_rx: crossbeam_channel::Receiver<RtpPacket>,
     pub in_has_timeout: AtomicU8, //输入流已超时n秒
@@ -193,10 +195,14 @@ pub struct RtpChannel {
     queue_full_episode: Mutex<FailureEpisode>,
 }
 impl RtpChannel {
-    fn new(stream_id: Arc<str>) -> RtpChannel {
+    fn new(
+        stream_id: Arc<str>,
+        pull_timeline: Option<Arc<crate::media::rtp::PullTimeline>>,
+    ) -> RtpChannel {
         let (rtp_tx, rtp_rx) = crossbeam_channel::bounded(RTP_BUFFER_SIZE * 10);
         let now_ms = unix_time_ms();
         Self {
+            pull_timeline,
             rtp_tx,
             rtp_rx,
             in_has_timeout: AtomicU8::new(0),
@@ -1156,7 +1162,7 @@ impl Register {
                 arc.stream_metadata_map.get_mut(&stream_id).map(|mut meta| {
                     let meta = &mut *meta;
                     let size = meta.output_count.get_muxer_size(info.play_type);
-                    if size == 0 {
+                    if size == 0 && meta.ssrc == info.base_stream_info.rtp_info.ssrc {
                         info!(
                             "stream output completed: action=media_output, stage=terminal, outcome=closed, reason=output_idle_timeout, stream_id={}, ssrc={}, generation={}, output={:?}",
                             stream_id,
@@ -1749,6 +1755,7 @@ impl Register {
     ) -> RefreshRtp {
         match Self::get().inner.clone().rtp_gateway_map.get(&ssrc) {
             None => RefreshRtp::UnknownSsrc,
+            Some(rc) if rc.pull_timeline.is_some() => RefreshRtp::UnknownSsrc,
             Some(rc) => match rc.refresh(ssrc, rtp_type, origin_trans) {
                 Ok(sender) => RefreshRtp::Ready(sender),
                 Err(error) => RefreshRtp::Failed(error),
@@ -1796,6 +1803,7 @@ impl Register {
                             converter: meta.converter.clone(),
                             media_ext: media_ext.clone(),
                             rtp_rx,
+                            pull_timeline: rtp_channel.pull_timeline.clone(),
                             context_event_rx: converter_event_rx,
                             first_rtp_at,
                             startup_io_deadline,
@@ -2163,6 +2171,72 @@ impl Register {
         }
     }
     pub fn init_media(media_config: MediaConfig) -> GlobalResult<u32> {
+        Self::init_media_input(media_config, None)
+    }
+
+    pub fn is_pull_input(stream_id: &str) -> bool {
+        let inner = &Self::get().inner;
+        inner
+            .stream_metadata_map
+            .get(stream_id)
+            .and_then(|meta| inner.rtp_gateway_map.get(&meta.ssrc))
+            .is_some_and(|channel| channel.pull_timeline.is_some())
+    }
+
+    pub fn register_pull_input(
+        mut config: MediaConfig,
+        media: MediaExt,
+        timeline: Arc<crate::media::rtp::PullTimeline>,
+    ) -> GlobalResult<u32> {
+        let arc = Self::get().inner.clone();
+        loop {
+            config.ssrc = NEXT_PULL_INPUT_KEY.fetch_sub(1, Ordering::Relaxed);
+            if !arc.rtp_gateway_map.contains_key(&config.ssrc) {
+                break;
+            }
+        }
+        let key = Self::init_media_input(config, Some(timeline))?;
+        Self::init_media_ext(key, media)?;
+        Ok(key)
+    }
+
+    pub fn push_pull_packet(
+        key: u32,
+        stream_id: &str,
+        payload_type: u8,
+        origin: SocketAddr,
+        packet: RtpPacket,
+    ) -> GlobalResult<()> {
+        let arc = Self::get().inner.clone();
+        let channel = arc
+            .rtp_gateway_map
+            .get(&key)
+            .filter(|channel| channel.pull_timeline.is_some() && &*channel.stream_id == stream_id)
+            .ok_or_else(|| {
+                GlobalError::new_biz_error(
+                    BaseErrorCode::NotFound.code(),
+                    "pull input is closed",
+                    |_| {},
+                )
+            })?;
+        let sender = channel.refresh(key, payload_type, (origin, Protocol::TCP))?;
+        match sender.try_send(packet) {
+            Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => Ok(()),
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                Err(GlobalError::new_biz_error(
+                    BaseErrorCode::InvalidState.code(),
+                    "pull media receiver is closed",
+                    |_| {},
+                ))
+            }
+        }
+    }
+
+    fn init_media_input(
+        media_config: MediaConfig,
+        pull_timeline: Option<Arc<crate::media::rtp::PullTimeline>>,
+    ) -> GlobalResult<u32> {
+        let direct = pull_timeline.is_some();
         let ssrc = media_config.ssrc;
         let time_schedule_key = TimeScheduleKey::RtpGateway(ssrc);
         let stream_id: Arc<str> = Arc::from(media_config.stream_id.as_str());
@@ -2261,7 +2335,7 @@ impl Register {
         }
         let viewer_output = viewer_output_enum(&media_config.output);
         let live_output_type = live_output_type_from_kind(&media_config.output);
-        let rtp_channel = RtpChannel::new(stream_id.clone());
+        let rtp_channel = RtpChannel::new(stream_id.clone(), pull_timeline);
         let converter = ConverterLayer::new(
             media_config.codec,
             media_config.transcode,
@@ -2284,9 +2358,23 @@ impl Register {
             stream_id.clone(),
             arc.event_tx.clone(),
         );
+        match arc.rtp_gateway_map.entry(ssrc) {
+            Entry::Occupied(mut entry) if !direct && entry.get().pull_timeline.is_none() => {
+                entry.insert(rtp_channel);
+            }
+            Entry::Occupied(_) => {
+                return Err(GlobalError::new_biz_error(
+                    BaseErrorCode::InvalidState.code(),
+                    "pull media input key is already reserved",
+                    |_| {},
+                ));
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(rtp_channel);
+            }
+        }
         arc.time_schedule
             .insert(time_schedule_key, RTP_INPUT_CHECK_INTERVAL);
-        arc.rtp_gateway_map.insert(ssrc, rtp_channel);
         arc.stream_metadata_map.insert(stream_id.clone(), metadata);
         if let Some(output_enum) = viewer_output
             && let Some(meta) = arc.stream_metadata_map.get(&stream_id)
@@ -2775,7 +2863,7 @@ mod unknown_stream_tests {
 
     #[test]
     fn media_start_is_claimed_once() {
-        let channel = RtpChannel::new(Arc::from("stream-a"));
+        let channel = RtpChannel::new(Arc::from("stream-a"), None);
         assert!(!channel.media_started.swap(true, Ordering::AcqRel));
         assert!(channel.media_started.swap(true, Ordering::AcqRel));
     }
@@ -2799,7 +2887,7 @@ mod unknown_stream_tests {
 
     #[test]
     fn finalized_rtp_channel_rejects_late_packets() {
-        let channel = RtpChannel::new(Arc::from("stream-finalizing"));
+        let channel = RtpChannel::new(Arc::from("stream-finalizing"), None);
         channel.wait_sign_in.store(false, Ordering::Release);
         let origin = (
             "127.0.0.1:9000".parse::<SocketAddr>().unwrap(),

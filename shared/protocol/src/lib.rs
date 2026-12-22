@@ -14,6 +14,12 @@ pub mod guard {
 }
 
 pub mod session {
+    pub mod onvif {
+        pub mod v1 {
+            tonic::include_proto!("gmv.session.onvif.v1");
+        }
+    }
+
     pub mod v1 {
         tonic::include_proto!("gmv.session.v1");
     }

@@ -6,6 +6,7 @@ pub mod general;
 pub mod guard_integration;
 pub mod io;
 mod media;
+mod onvif;
 pub mod state;
 
 fn main() {

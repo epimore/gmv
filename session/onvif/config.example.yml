@@ -1,0 +1,35 @@
+log:
+  level: info
+  stdout: true
+  file: false
+  prefix: onvif
+
+onvif:
+  node_id: session-onvif-lab
+  zone: lab
+  listen: 127.0.0.1:9443
+  advertised_host: '127.0.0.1'
+  advertised_port: 9443
+  guard_endpoint: http://127.0.0.1:18080
+  server_certificate: /etc/gmv/tls/onvif-server.pem
+  server_private_key: /etc/gmv/tls/onvif-server-key.pem
+  client_ca: /etc/gmv/tls/guard-client-ca.pem
+  guard_client_cert_sha256: 'REPLACE_WITH_GUARD_LEAF_DER_SHA256'
+  database: /var/lib/gmv-onvif/catalog.sqlite3
+  # Omit credentials_dir to read from systemd CREDENTIALS_DIRECTORY.
+  # credentials_dir: /run/gmv-onvif/credentials
+  # guard_ca: /etc/gmv/tls/guard-server-ca.pem
+  # device_ca: /etc/gmv/tls/onvif-device-ca.pem
+  allowed_device_networks:
+    - 192.0.2.0/24
+  discovery_interfaces: []
+  # Uncomment to enable live previews.
+  # live:
+  #   ca: /etc/gmv/tls/stream-ca.pem
+  #   certificate: /etc/gmv/tls/session-client.pem
+  #   private_key: /etc/gmv/tls/session-client-key.pem
+  #   allow_legacy_md5: false
+  #   streams:
+  #     stream-lab:
+  #       endpoint: https://stream.example.test:9444
+  #       certificate_sha256: REPLACE_WITH_STREAM_CLIENT_LEAF_DER_SHA256

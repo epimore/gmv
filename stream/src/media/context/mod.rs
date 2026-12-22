@@ -148,6 +148,7 @@ fn classify_read_frame(
 }
 
 pub struct MediaContext {
+    pull_clock: Option<PullClock>,
     pub ssrc: u32,
     pub stream_id: Option<Arc<str>>,
     pub media_ext: MediaExt,
@@ -272,6 +273,52 @@ unsafe fn sync_discovered_streams(
     supported_streams_discovered
 }
 
+struct PullClock {
+    timeline: Arc<crate::media::rtp::PullTimeline>,
+    last_rtp: Option<u32>,
+    pts: i64,
+    frames: i64,
+}
+
+impl PullClock {
+    fn new(timeline: Arc<crate::media::rtp::PullTimeline>) -> Self {
+        Self {
+            timeline,
+            last_rtp: None,
+            pts: 0,
+            frames: 0,
+        }
+    }
+
+    fn apply(&mut self, packet: &mut AVPacket, time_base: AVRational, video_delay: i32) {
+        let Some(timestamp) = self.timeline.take() else {
+            return;
+        };
+        if let Some(previous) = self.last_rtp.replace(timestamp) {
+            self.pts += i64::from(i32::from_ne_bytes(
+                timestamp.wrapping_sub(previous).to_ne_bytes(),
+            ));
+        }
+        let rtp_clock = AVRational {
+            num: 1,
+            den: 90_000,
+        };
+        let ticks = if self.timeline.frame_ticks > 0 {
+            self.timeline.frame_ticks
+        } else {
+            let duration = unsafe { av_rescale_q(packet.duration, time_base, rtp_clock) };
+            if duration > 0 { duration } else { 3_600 }
+        };
+        let dts = ((self.frames - i64::from(video_delay.max(0))) * ticks).min(self.pts);
+        self.frames += 1;
+        unsafe {
+            packet.pts = av_rescale_q(self.pts, rtp_clock, time_base);
+            packet.dts = av_rescale_q(dts, rtp_clock, time_base);
+            packet.duration = av_rescale_q(ticks, rtp_clock, time_base);
+        }
+    }
+}
+
 impl MediaContext {
     /// 判断是否有视频流
     fn has_video_stream(&self) -> (bool, usize) {
@@ -299,10 +346,15 @@ impl MediaContext {
         stream_config: StreamConfig,
         cancel: CancellationToken,
     ) -> GlobalResult<(MediaContext, MuxerLayer)> {
-        let read_control = Arc::new(RtpReadControl::new(
-            cancel,
-            stream_config.startup_io_deadline,
-        ));
+        let read_cancel = stream_config
+            .pull_timeline
+            .as_ref()
+            .map_or(cancel, |timeline| timeline.cancel.clone());
+        let mut read_control = RtpReadControl::new(read_cancel, stream_config.startup_io_deadline);
+        read_control
+            .pull_timeline
+            .clone_from(&stream_config.pull_timeline);
+        let read_control = Arc::new(read_control);
         let rtp_buffer = RtpPacketBuffer::init(
             ssrc,
             stream_config.rtp_rx,
@@ -318,6 +370,7 @@ impl MediaContext {
         let converter = stream_config.converter;
 
         let context = MediaContext {
+            pull_clock: stream_config.pull_timeline.map(PullClock::new),
             codec_context: CodecContext::init(converter.codec, converter.transcode),
             filter_context: FilterContext::init(converter.filter),
             ssrc,
@@ -430,6 +483,11 @@ impl MediaContext {
             let is_video = (*codecpar).codec_type == AVMediaType_AVMEDIA_TYPE_VIDEO;
             if is_video {
                 repair_stream_parameters_if_needed(st, &pkt, ext, param);
+            }
+            if let Some(clock) = &mut self.pull_clock
+                && is_video
+            {
+                clock.apply(&mut pkt, (*st).time_base, (*codecpar).video_delay);
             }
             if !repair_missing_timestamps(&mut pkt, (*codecpar).video_delay) {
                 warn!("Discard packet without pts/dts; ssrc: {}", self.ssrc);
@@ -755,6 +813,16 @@ impl MediaContext {
                         continue;
                     }
                     ReadFrameState::Eof => break,
+                }
+                if let Some(clock) = &mut self.pull_clock
+                    && pkt.stream_index == 0
+                {
+                    let track = *(*fmt_ctx).streams;
+                    clock.apply(
+                        &mut pkt,
+                        (*track).time_base,
+                        (*(*track).codecpar).video_delay,
+                    );
                 }
                 self.observe_packet_track(&pkt, &mut normalizer)?;
                 if pkt.stream_index < 0

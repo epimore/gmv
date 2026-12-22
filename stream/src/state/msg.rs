@@ -10,6 +10,7 @@ pub struct StreamConfig {
     pub context_event_rx: TypedReceiver<ContextEvent>,
     pub media_ext: MediaExt,
     pub rtp_rx: crossbeam_channel::Receiver<RtpPacket>,
+    pub(crate) pull_timeline: Option<std::sync::Arc<crate::media::rtp::PullTimeline>>,
     pub first_rtp_at: Instant,
     pub startup_io_deadline: Instant,
     pub resolved_in_wait_timeout: Duration,

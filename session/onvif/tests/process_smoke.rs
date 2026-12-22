@@ -1,0 +1,943 @@
+#![cfg(target_os = "linux")]
+
+#[path = "process_smoke/rtsp.rs"]
+mod rtsp;
+#[path = "process_smoke/soap.rs"]
+mod soap;
+#[path = "process_smoke/support.rs"]
+mod support;
+
+use anyhow::{Context, Result, bail, ensure};
+use base::serde_json::{self, Value, json};
+use base_db::sqlx::{self, sqlite::SqlitePoolOptions};
+use base_rpc::{RpcChannelConfig, TlsFileConfig};
+use gmv_protocol::session::onvif::v1::{
+    PullBinding, PullConnection, pull_authority_client::PullAuthorityClient,
+};
+use hmac::{Hmac, Mac as _};
+use prost::Message as _;
+use reqwest::{Method, StatusCode, header};
+use rtsp::{Algorithm, Camera, Codec};
+use sha2::{Digest, Sha256};
+use soap::{Profile, Soap};
+use std::{
+    env, fs,
+    process::Stdio,
+    time::{Duration, Instant},
+};
+use support::{
+    ADMIN, Daemon, Deployment, Guard, Network, PREFIX, enabled, field, id, json_response, root,
+};
+use tokio::{
+    io::AsyncWriteExt as _,
+    process::Command,
+    time::{sleep, timeout},
+};
+use tonic::Code;
+
+#[tokio::test]
+#[ignore = "requires built Guard and Session binaries"]
+async fn onvif_catalog() -> Result<()> {
+    let network = Network::new().await?;
+    let deployment = Deployment::new(&network, false)?;
+    let mut guard = deployment.start_guard()?;
+    let mut session = deployment.start_session()?;
+    let client = Guard::connect(&deployment, false, vec![&mut guard, &mut session]).await?;
+    let fixture = Soap::start(
+        deployment.network.camera,
+        &deployment.device_password,
+        false,
+        vec![Profile {
+            id: 1,
+            source: 1,
+            codec: "H264",
+            uri: String::new(),
+        }],
+    )
+    .await?;
+    assert_eq!(
+        client.get(&format!("{PREFIX}/credential-refs")).await?,
+        json!({"credential_refs": ["camera"]})
+    );
+    let device = discover_enroll(&client, &fixture).await?;
+    assert_eq!(device["media_version"], "media1");
+    assert_eq!(device["channels"][0]["channel_id"], "sensor-1");
+    assert_eq!(
+        device["channels"][0]["profiles"][0]["profile_id"],
+        "profile-1"
+    );
+    let path = format!("{PREFIX}/devices/{}", field(&device, "device_id"));
+    let refresh = format!("{path}/refresh");
+    let revision = json!({"expected_revision": device["revision"]});
+    assert_eq!(client.get(&path).await?, device);
+    let refreshed = client.post(&refresh, revision.clone()).await?;
+    assert_eq!(refreshed["revision"], device["revision"]);
+    assert_eq!(refreshed["stale"], false);
+
+    fixture.set_available(false);
+    assert_eq!(
+        client.post_status(&refresh, revision.clone()).await?,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let stale = client.get(&path).await?;
+    assert_eq!(stale["stale"], true);
+    assert_eq!(stale["channels"], device["channels"]);
+    fixture.set_available(true);
+    let recovered = client.post(&refresh, revision.clone()).await?;
+    assert_eq!(recovered["stale"], false);
+    assert_eq!(recovered["channels"], device["channels"]);
+
+    fixture.set_available(false);
+    assert_eq!(
+        client.post_status(&refresh, revision).await?,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    fixture.set_available(true);
+    let enrolled = enroll(&client, &fixture.address).await?;
+    assert_eq!(enrolled["stale"], false);
+    assert_eq!(enrolled["revision"], device["revision"]);
+    assert!(
+        enrolled["verified_at_epoch_ms"].as_i64().unwrap()
+            > device["verified_at_epoch_ms"].as_i64().unwrap()
+    );
+    assert_eq!(client.get(&path).await?, enrolled);
+    session.stop().await?;
+    guard.stop().await?;
+    println!("Guard HTTP → Session mTLS → SOAP and SQLite catalog passed");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires built Guard, Session, Stream and FFmpeg"]
+async fn onvif_live() -> Result<()> {
+    if enabled("GMV_ONVIF_ISOLATED") && env::var_os("GMV_ONVIF_NET_CHILD").is_none() {
+        let status = Command::new("unshare")
+            .args(["--user", "--map-root-user", "--net", "--"])
+            .arg(env::current_exe()?)
+            .args(["--ignored", "--exact", "onvif_live", "--nocapture"])
+            .env("GMV_ONVIF_NET_CHILD", fs::read_link("/proc/self/ns/net")?)
+            .kill_on_drop(true)
+            .status()
+            .await?;
+        ensure!(status.success(), "isolated ONVIF process test failed");
+        return Ok(());
+    }
+
+    let network = Network::new().await?;
+    let codecs = env::var("GMV_ONVIF_CODECS").unwrap_or_else(|_| "H264 H265".to_owned());
+    for codec in codecs.split_whitespace() {
+        let codec = match codec {
+            "H264" => Codec::H264,
+            "H265" => Codec::H265,
+            _ => bail!("unknown test codec"),
+        };
+        let deployment = Deployment::new(&network, true)?;
+        live(&deployment, codec).await?;
+    }
+    Ok(())
+}
+
+async fn discover_enroll(guard: &Guard, fixture: &Soap) -> Result<Value> {
+    let discovery = fixture.discovery()?;
+    let found = guard
+        .get(&format!("{PREFIX}/discover?interface_address=127.0.0.1"))
+        .await?;
+    drop(discovery);
+    assert_eq!(found["interface_addresses"], json!(["127.0.0.1"]));
+    assert!(found["candidates"].as_array().unwrap().iter().any(|row| {
+        row["device_service_addresses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|address| address == &fixture.address)
+    }));
+    enroll(guard, &fixture.address).await
+}
+
+async fn enroll(guard: &Guard, address: &str) -> Result<Value> {
+    guard
+        .post(
+            &format!("{PREFIX}/devices"),
+            json!({"device_service_address": address, "credential_ref": "camera"}),
+        )
+        .await
+}
+
+struct Live<'a> {
+    guard: &'a Guard,
+    device: Value,
+}
+
+impl Live<'_> {
+    fn selection(&self, subscription: &str, source: u8, profile: u8) -> Value {
+        json!({"subscription_id": subscription, "device_id": self.device["device_id"],
+            "catalog_revision": self.device["revision"], "channel_id": format!("sensor-{source}"),
+            "profile_id": format!("profile-{profile}")})
+    }
+
+    async fn start(&self, subscription: &str, source: u8, profile: u8) -> Result<Value> {
+        self.guard
+            .post(
+                &format!("{PREFIX}/live"),
+                self.selection(subscription, source, profile),
+            )
+            .await
+    }
+
+    async fn renew(&self, subscription: &str, output: bool) -> Result<Value> {
+        self.guard
+            .post(
+                &format!("{PREFIX}/live/{subscription}/renew"),
+                json!({"open_output": output}),
+            )
+            .await
+    }
+
+    async fn stop(&self, subscription: &str) -> Result<Value> {
+        self.guard
+            .post(&format!("{PREFIX}/live/{subscription}/stop"), json!({}))
+            .await
+    }
+
+    async fn ready(
+        &self,
+        subscription: &str,
+        accepts: impl Fn(&Value) -> bool,
+        retry: bool,
+    ) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            match self.renew(subscription, false).await {
+                Ok(value) if value["state"] == "ready" && accepts(&value) => return Ok(value),
+                Err(error) if !retry => return Err(error),
+                _ => {}
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "Stream video readiness timed out"
+            );
+            sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn lease_state(&self, stream: &str) -> Result<String> {
+        let leases = self.guard.get("/api/v2/leases").await?;
+        let lease = leases
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|lease| lease["resource_id"] == stream)
+            .context("missing Guard lease")?;
+        Ok(field(lease, "state").to_owned())
+    }
+}
+
+async fn live(deployment: &Deployment<'_>, codec: Codec) -> Result<()> {
+    let host = deployment.network.camera;
+    let primary = Camera::start(host, codec, &deployment.device_password).await?;
+    let mut profiles = vec![Profile {
+        id: 1,
+        source: 1,
+        codec: codec.label(),
+        uri: primary.uri().to_owned(),
+    }];
+    let extras = if codec == Codec::H265 {
+        let second = Camera::start(host, Codec::H264, &deployment.device_password).await?;
+        let alternate = Camera::start(host, Codec::H264, &deployment.device_password).await?;
+        profiles.extend([
+            Profile {
+                id: 2,
+                source: 2,
+                codec: "H264",
+                uri: second.uri().to_owned(),
+            },
+            Profile {
+                id: 3,
+                source: 1,
+                codec: "H264",
+                uri: alternate.uri().to_owned(),
+            },
+        ]);
+        Some((second, alternate))
+    } else {
+        None
+    };
+    let fixture = Soap::start(
+        host,
+        &deployment.device_password,
+        codec == Codec::H265,
+        profiles,
+    )
+    .await?;
+    let mut guard = deployment.start_guard()?;
+    let mut session = deployment.start_session()?;
+    let mut stream = deployment.start_stream()?;
+    let client = Guard::connect(
+        deployment,
+        true,
+        vec![&mut guard, &mut session, &mut stream],
+    )
+    .await?;
+    let device = discover_enroll(&client, &fixture).await?;
+    assert_eq!(
+        device["media_version"],
+        if codec == Codec::H264 {
+            "media1"
+        } else {
+            "media2"
+        }
+    );
+    let live = Live {
+        guard: &client,
+        device,
+    };
+    verify_playback(
+        deployment,
+        codec,
+        &live,
+        &fixture,
+        &primary,
+        extras.as_ref(),
+    )
+    .await?;
+    verify_artifacts(deployment, &primary)?;
+    if codec == Codec::H264 && enabled("GMV_ONVIF_RECOVERY") {
+        (session, stream) = recovery(deployment, &live, &primary, session, stream).await?;
+        verify_artifacts(deployment, &primary)?;
+    }
+    stream.stop().await?;
+    session.stop().await?;
+    guard.stop().await?;
+    Ok(())
+}
+
+async fn verify_playback(
+    deployment: &Deployment<'_>,
+    codec: Codec,
+    live: &Live<'_>,
+    fixture: &Soap,
+    primary: &Camera,
+    extras: Option<&(Camera, Camera)>,
+) -> Result<()> {
+    let (first, second) = (id(), id());
+    let (one, two) = tokio::try_join!(live.start(&first, 1, 1), live.start(&second, 1, 1))?;
+    assert_eq!(one["stream_id"], two["stream_id"]);
+    assert_eq!(
+        live.start(&first, 1, 1).await?["stream_id"],
+        one["stream_id"]
+    );
+    let main = field(&one, "stream_id");
+    live.ready(&first, |_| true, false)
+        .await
+        .with_context(|| format!("RTSP camera events: {:?}", primary.events()))?;
+    assert_eq!(live.renew(&second, false).await?["state"], "ready");
+
+    if codec == Codec::H264 {
+        signed_routes(live, main).await?;
+        assert_eq!(primary.count("connected"), 1);
+        assert_eq!(primary.count("TEARDOWN"), 0);
+    }
+    if let Some((camera, _)) = extras {
+        let side = id();
+        assert_ne!(live.start(&side, 2, 2).await?["stream_id"], main);
+        let side_ready = live.ready(&side, |_| true, false).await?;
+        assert!(field(&side_ready, "codec").eq_ignore_ascii_case("h264"));
+        assert_eq!(camera.count("PLAY"), 1);
+        assert_eq!(primary.count("PLAY"), 1);
+        assert_eq!(live.stop(&side).await?["device_teardown"], "confirmed");
+        assert_eq!(camera.count("TEARDOWN"), 1);
+        assert_eq!(primary.count("TEARDOWN"), 0);
+    }
+
+    let output = live.renew(&second, true).await?["output"].clone();
+    assert!(field(&output, "mime_codec").starts_with("video/mp4;"));
+    assert!(field(&output, "mime_codec").contains(codec.mime()));
+    let endpoint = field(&output, "endpoint");
+    assert!(endpoint.starts_with(&deployment.stream_origin));
+    decode_media(live.guard, endpoint, &deployment.origin).await?;
+    if enabled("GMV_ONVIF_BROWSER") {
+        browser(deployment, codec, field(&output, "mime_codec")).await?;
+    }
+    revoke_first(live, &first).await?;
+    assert_eq!(primary.count("connected"), 1);
+    assert_eq!(primary.count("TEARDOWN"), 0);
+    assert_eq!(live.renew(&second, false).await?["state"], "ready");
+    let alternate = if extras.is_some() {
+        let subscription = id();
+        assert_ne!(live.start(&subscription, 1, 3).await?["stream_id"], main);
+        live.ready(&subscription, |_| true, false).await?;
+        Some(subscription)
+    } else {
+        None
+    };
+    assert_eq!(live.stop(&second).await?["device_teardown"], "confirmed");
+    assert_eq!(live.stop(&second).await?["device_teardown"], "confirmed");
+    assert_eq!(primary.count("TEARDOWN"), 1);
+    assert_eq!(primary.count("disconnected"), 1);
+    assert!(primary.used_stale());
+    for method in [
+        "DESCRIBE",
+        "SETUP",
+        "PLAY",
+        "GET_PARAMETER",
+        "TEARDOWN",
+        "RTCP",
+    ] {
+        assert!(primary.count(method) > 0, "missing RTSP activity: {method}");
+    }
+    assert_eq!(live.lease_state(main).await?, "released");
+    println!(
+        "{codec:?}: real Digest, fMP4 decode, viewer revocation and last-consumer teardown passed"
+    );
+
+    if let Some(((camera, alternate_camera), alternate)) = extras.zip(alternate) {
+        assert_eq!(live.renew(&alternate, false).await?["state"], "ready");
+        assert_eq!(alternate_camera.count("PLAY"), 1);
+        assert_eq!(alternate_camera.count("TEARDOWN"), 0);
+        assert_eq!(live.stop(&alternate).await?["device_teardown"], "confirmed");
+        verify_profile_changes(live, fixture).await?;
+        assert_eq!(primary.count("PLAY"), 1);
+        assert_eq!(camera.count("PLAY"), 1);
+        println!(
+            "Media2: two-channel pull, profile switch, old stop fencing, reorder and removal passed"
+        );
+    }
+
+    Ok(())
+}
+
+async fn verify_profile_changes(live: &Live<'_>, fixture: &Soap) -> Result<()> {
+    let refresh = format!(
+        "{PREFIX}/devices/{}/refresh",
+        field(&live.device, "device_id")
+    );
+    fixture.reverse_profiles();
+    let reordered = live
+        .guard
+        .post(
+            &refresh,
+            json!({"expected_revision": live.device["revision"]}),
+        )
+        .await?;
+    assert_eq!(reordered["channels"], live.device["channels"]);
+    fixture.remove_profile(2);
+    let changed = live
+        .guard
+        .post(
+            &refresh,
+            json!({"expected_revision": reordered["revision"]}),
+        )
+        .await?;
+    assert_eq!(changed["channels"].as_array().unwrap().len(), 1);
+    assert_eq!(changed["channels"][0]["channel_id"], "sensor-1");
+    let mut selection = live.selection(&id(), 2, 2);
+    selection["catalog_revision"] = changed["revision"].clone();
+    assert_eq!(
+        live.guard
+            .post_status(&format!("{PREFIX}/live"), selection)
+            .await?,
+        StatusCode::NOT_FOUND
+    );
+    Ok(())
+}
+
+async fn revoke_first(live: &Live<'_>, first: &str) -> Result<()> {
+    let output = live.renew(first, true).await?["output"].clone();
+    let endpoint = field(&output, "endpoint");
+    let mut media = live.guard.media(endpoint).await?;
+    let mut init = Vec::new();
+    while init.len() < 1024 {
+        init.extend(
+            media
+                .chunk()
+                .await
+                .map_err(|_| anyhow::anyhow!("media read failed"))?
+                .context("media EOF")?,
+        );
+    }
+    assert!(init.windows(4).any(|window| window == b"ftyp"));
+    assert!(live.stop(first).await?["device_teardown"].is_null());
+    assert!(
+        timeout(Duration::from_secs(6), async {
+            while media
+                .chunk()
+                .await
+                .map_err(|_| anyhow::anyhow!("media read failed"))?
+                .is_some()
+            {}
+            Ok::<(), anyhow::Error>(())
+        })
+        .await?
+        .is_ok()
+    );
+    assert_eq!(
+        live.guard.media(endpoint).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    Ok(())
+}
+
+async fn decode_media(guard: &Guard, endpoint: &str, origin: &str) -> Result<()> {
+    let mut response = guard.media(endpoint).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        origin
+    );
+    let mut data = Vec::new();
+    while data.len() < 48 * 1024 {
+        data.extend(
+            response
+                .chunk()
+                .await
+                .map_err(|_| anyhow::anyhow!("media read failed"))?
+                .context("media EOF")?,
+        );
+    }
+    assert!(data.windows(4).any(|window| window == b"ftyp"));
+    assert!(data.windows(4).any(|window| window == b"moof"));
+    let mut decoder = rtsp::ffmpeg()
+        .args([
+            "-v",
+            "quiet",
+            "-f",
+            "mp4",
+            "-i",
+            "pipe:0",
+            "-frames:v",
+            "5",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = decoder.stdin.take().context("decoder stdin")?;
+    let writer = async {
+        stdin.write_all(&data).await?;
+        drop(stdin);
+        Ok::<(), std::io::Error>(())
+    };
+    let (written, output) = timeout(Duration::from_secs(8), async {
+        tokio::join!(writer, decoder.wait_with_output())
+    })
+    .await?;
+    written?;
+    let output = output?;
+    assert!(output.status.success());
+    assert!(
+        output.stdout.len() >= 5 * 192 * 128 * 3 / 2,
+        "fewer than five decoded frames"
+    );
+    Ok(())
+}
+
+async fn browser(deployment: &Deployment<'_>, codec: Codec, mime: &str) -> Result<()> {
+    let status = timeout(
+        Duration::from_secs(45),
+        Command::new("pnpm")
+            .args([
+                "test:e2e:live",
+                "onvif-preview.spec.ts",
+                "--workers=1",
+                "--reporter=line",
+                "--output",
+            ])
+            .arg(deployment.directory.path().join("playwright"))
+            .current_dir(root().join("guard/ui"))
+            .envs([
+                ("GMV_ONVIF_WEB", deployment.origin.as_str()),
+                ("GMV_ONVIF_USER", ADMIN),
+                ("GMV_ONVIF_TEST_PASS", deployment.admin_password.as_str()),
+                ("GMV_ONVIF_TEST_CODEC", codec.label()),
+                ("GMV_ONVIF_TEST_MIME", mime),
+            ])
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await??;
+    ensure!(status.success(), "Chromium ONVIF preview failed");
+    Ok(())
+}
+
+async fn signed_routes(live: &Live<'_>, stream: &str) -> Result<()> {
+    let integration = live
+        .guard
+        .post(
+            "/api/v2/integrations/business",
+            json!({
+                "request_id": id(), "name": "ONVIF test", "transport": "http",
+                "inbound_enabled": true, "outbound_enabled": false, "enabled": true,
+                "scopes": ["streams:preview", "streams:read", "streams:write"]
+            }),
+        )
+        .await?;
+    let credential = live
+        .guard
+        .post(
+            &format!(
+                "/api/v2/integrations/{}/credentials",
+                field(&integration, "integration_id")
+            ),
+            json!({"purpose": "http_inbound_verify"}),
+        )
+        .await?;
+    let key = field(&credential["credential"], "access_key");
+    let secret = field(&credential, "secret");
+    let path = PREFIX.replacen("/api/v2", "/openapi/v1", 1) + "/live";
+    let subscription = id();
+    let selection = live.selection(&subscription, 1, 1);
+    let operation = id();
+    let signed = |path: String, body, operation: String| {
+        signed_request(live.guard, key, secret, path, body, operation)
+    };
+    let held = signed(path.clone(), Some(selection.clone()), operation.clone()).await?;
+    assert_eq!(held["stream_id"], stream);
+    assert!(held["output"].is_null());
+    assert_eq!(
+        signed(path.clone(), Some(selection), operation).await?,
+        held
+    );
+    let subscription = format!("{path}/{subscription}");
+    let outputs = format!("{subscription}/outputs");
+    assert_eq!(
+        signed(outputs.clone(), None, String::new()).await?,
+        json!([])
+    );
+    let opened = signed(
+        format!("{subscription}/renew"),
+        Some(json!({"open_output": true})),
+        id(),
+    )
+    .await?;
+    let listed = signed(outputs.clone(), None, String::new()).await?;
+    assert_eq!(opened["output"]["output_type"], "fmp4");
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["output_id"], opened["output"]["output_id"]);
+    assert_eq!(listed[0]["endpoint"], "");
+    assert_eq!(
+        signed(
+            format!("{outputs}/{}/close", field(&listed[0], "output_id")),
+            Some(json!({})),
+            id()
+        )
+        .await?["closed"],
+        true
+    );
+    assert_eq!(signed(outputs, None, String::new()).await?, json!([]));
+    assert_eq!(
+        signed(format!("{subscription}/stop"), Some(json!({})), id()).await?["state"],
+        "stopped"
+    );
+    println!("Signed HTTP: input-only hold, replay, output create/list/close and release passed");
+    Ok(())
+}
+
+async fn signed_request(
+    guard: &Guard,
+    key: &str,
+    secret: &str,
+    path: String,
+    payload: Option<Value>,
+    operation: String,
+) -> Result<Value> {
+    let method = if payload.is_some() {
+        Method::POST
+    } else {
+        Method::GET
+    };
+    let body = payload
+        .as_ref()
+        .map(serde_json::to_vec)
+        .transpose()?
+        .unwrap_or_default();
+    let stamp = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).to_string();
+    let nonce = id();
+    let digest = format!("{:x}", Sha256::digest(&body));
+    let canonical = [
+        "GMV-HMAC-SHA256-V1",
+        key,
+        &stamp,
+        &nonce,
+        method.as_str(),
+        &path,
+        "",
+        &operation,
+        &digest,
+    ]
+    .join("\n");
+    let mut signature = Hmac::<Sha256>::new_from_slice(secret.as_bytes())?;
+    signature.update(canonical.as_bytes());
+    let mut request = guard
+        .unsigned(method, &path)
+        .header("x-gmv-access-key", key)
+        .header("x-gmv-timestamp", stamp)
+        .header("x-gmv-nonce", nonce)
+        .header("x-gmv-content-sha256", digest)
+        .header(
+            "x-gmv-signature",
+            format!("{:x}", signature.finalize().into_bytes()),
+        );
+    if payload.is_some() {
+        request = request
+            .header("x-gmv-request-id", operation)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body);
+    }
+    json_response(request.send().await?).await
+}
+
+async fn recovery(
+    deployment: &Deployment<'_>,
+    live: &Live<'_>,
+    camera: &Camera,
+    mut session: Daemon,
+    mut stream: Daemon,
+) -> Result<(Daemon, Daemon)> {
+    let subscription = id();
+    let old = live.start(&subscription, 1, 1).await?;
+    let old_id = field(&old, "stream_id");
+    live.ready(&subscription, |_| true, false).await?;
+    let connection = verify_authority(deployment, old_id).await?;
+
+    let connected = camera.count("connected");
+    let plays = camera.count("PLAY");
+    camera.interrupt();
+    let same = live
+        .ready(&subscription, |_| camera.count("PLAY") > plays, false)
+        .await?;
+    assert_eq!(same["stream_id"], old_id);
+    assert_eq!(camera.count("connected"), connected + 1);
+    println!("Fault injection: RTSP transport reconnection preserved the subscription");
+
+    session.stop().await?;
+    session = deployment.start_session()?;
+    let current = live
+        .ready(&subscription, |value| value["stream_id"] != old_id, true)
+        .await?;
+    assert_eq!(camera.count("connected"), connected + 2);
+    assert_eq!(camera.count("disconnected"), connected + 1);
+    assert_eq!(live.lease_state(old_id).await?, "released");
+    camera.lose_teardown(true);
+    let stopped = live.stop(&subscription).await?;
+    assert_eq!(stopped["device_teardown"], "unconfirmed");
+    assert_eq!(
+        live.stop(&subscription).await?["device_teardown"],
+        "unconfirmed"
+    );
+    assert_eq!(
+        acquire(deployment, "stream", connection).await?,
+        Code::PermissionDenied
+    );
+    assert_eq!(camera.count("disconnected"), camera.count("connected"));
+    assert_eq!(
+        live.lease_state(field(&current, "stream_id")).await?,
+        "released"
+    );
+    println!(
+        "Fault injection: Session restart fenced the old input and missing TEARDOWN remained unconfirmed"
+    );
+
+    verify_wrong_password(live, camera, &deployment.device_password).await?;
+    camera.lose_teardown(false);
+    let subscription = id();
+    live.start(&subscription, 1, 1).await?;
+    let old = live.ready(&subscription, |_| true, false).await?;
+    stream.stop().await?;
+    stream = deployment.start_stream()?;
+    let current = live
+        .ready(
+            &subscription,
+            |value| value["stream_id"] != old["stream_id"],
+            true,
+        )
+        .await?;
+    assert_eq!(camera.count("connected") - camera.count("disconnected"), 1);
+    assert_eq!(
+        live.stop(&subscription).await?["device_teardown"],
+        "confirmed"
+    );
+    let state = live.lease_state(field(&old, "stream_id")).await?;
+    assert!(["released", "failed", "expired"].contains(&state.as_str()));
+    assert_eq!(
+        live.lease_state(field(&current, "stream_id")).await?,
+        "released"
+    );
+    println!(
+        "Fault injection: Stream restart retired the old lease ({state}) and released the new lease"
+    );
+
+    if enabled("GMV_ONVIF_EXPIRY") {
+        expired_hold(live, camera).await?;
+    }
+    Ok((session, stream))
+}
+
+async fn verify_wrong_password(live: &Live<'_>, camera: &Camera, password: &str) -> Result<()> {
+    camera.set_password(&id());
+    let wrong = id();
+    let challenges = camera.count("401:DESCRIBE");
+    let denied = live.start(&wrong, 1, 1).await?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while live
+        .guard
+        .post_status(&format!("{PREFIX}/live/{wrong}/renew"), json!({}))
+        .await?
+        != StatusCode::UNPROCESSABLE_ENTITY
+    {
+        ensure!(
+            Instant::now() < deadline,
+            "wrong RTSP password did not reach an error"
+        );
+        sleep(Duration::from_millis(150)).await;
+    }
+    live.stop(&wrong).await?;
+    assert_eq!(camera.count("401:DESCRIBE") - challenges, 2);
+    assert_eq!(camera.count("disconnected"), camera.count("connected"));
+    assert_eq!(
+        live.lease_state(field(&denied, "stream_id")).await?,
+        "released"
+    );
+    println!("Fault injection: wrong RTSP password produced bounded 401 retry and lease release");
+
+    camera.set_password(password);
+    Ok(())
+}
+
+async fn verify_authority(deployment: &Deployment<'_>, old_id: &str) -> Result<PullConnection> {
+    let url = format!(
+        "sqlite://{}",
+        deployment.directory.path().join("onvif.db").display()
+    );
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    let binding: Vec<u8> = sqlx::query_scalar("SELECT binding FROM onvif_input WHERE id = ?")
+        .bind(old_id)
+        .fetch_one(&db)
+        .await?;
+    db.close().await;
+    let mut connection = PullConnection {
+        binding: Some(PullBinding::decode(binding.as_slice())?),
+        connection_generation: 1,
+    };
+    assert_eq!(
+        acquire(deployment, "stream", connection.clone()).await?,
+        Code::Ok
+    );
+    assert_eq!(
+        acquire(deployment, "guard", connection.clone()).await?,
+        Code::PermissionDenied
+    );
+    let mut wrong = connection.clone();
+    "wrong-stream-instance".clone_into(&mut wrong.binding.as_mut().unwrap().stream_instance_id);
+    assert_eq!(
+        acquire(deployment, "stream", wrong).await?,
+        Code::PermissionDenied
+    );
+    connection.connection_generation = 3;
+    assert_eq!(
+        acquire(deployment, "stream", connection.clone()).await?,
+        Code::PermissionDenied
+    );
+    connection.connection_generation = 1;
+    println!("Fault injection: wrong certificate, instance and connection generation rejected");
+
+    Ok(connection)
+}
+
+async fn acquire(
+    deployment: &Deployment<'_>,
+    certificate: &str,
+    connection: PullConnection,
+) -> Result<Code> {
+    let directory = deployment.directory.path();
+    let mut config = RpcChannelConfig::new(&deployment.session_endpoint);
+    config.tls = Some(
+        base_rpc::load_client_tls_from_files(&TlsFileConfig {
+            ca_certificate_path: Some(directory.join("ca.pem")),
+            client_certificate_path: Some(directory.join(format!("{certificate}.pem"))),
+            client_private_key_path: Some(directory.join(format!("{certificate}.key"))),
+            ..TlsFileConfig::default()
+        })
+        .map_err(|_| anyhow::anyhow!("load test client TLS"))?,
+    );
+    let mut authority = PullAuthorityClient::new(
+        base_rpc::connect_channel(&config)
+            .await
+            .map_err(|_| anyhow::anyhow!("connect test authority"))?,
+    );
+    Ok(authority
+        .acquire_target(connection)
+        .await
+        .map_or_else(|error| error.code(), |_| Code::Ok))
+}
+
+async fn expired_hold(live: &Live<'_>, camera: &Camera) -> Result<()> {
+    let (expired, held) = (id(), id());
+    live.start(&expired, 1, 1).await?;
+    live.start(&held, 1, 1).await?;
+    let last = live.ready(&expired, |_| true, false).await?;
+    let connected = camera.count("connected");
+    let deadline = Instant::now() + Duration::from_secs(52);
+    while Instant::now() < deadline {
+        let current = live.renew(&held, false).await?;
+        assert_eq!(current["stream_id"], last["stream_id"]);
+        assert_eq!(current["state"], "ready");
+        sleep(Duration::from_secs(2)).await;
+    }
+    assert_eq!(
+        live.guard
+            .post_status(&format!("{PREFIX}/live/{expired}/renew"), json!({}))
+            .await?,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(camera.count("connected"), connected);
+    assert_eq!(camera.count("connected") - camera.count("disconnected"), 1);
+    assert_eq!(live.stop(&held).await?["device_teardown"], "confirmed");
+    assert_eq!(camera.count("connected"), camera.count("disconnected"));
+    assert_eq!(
+        live.lease_state(field(&last, "stream_id")).await?,
+        "released"
+    );
+    println!(
+        "Fault injection: expired subscriber fenced, input-only hold survived idle, last release closed lease"
+    );
+    Ok(())
+}
+
+fn verify_artifacts(deployment: &Deployment<'_>, camera: &Camera) -> Result<()> {
+    let sensitive = [
+        deployment.device_password.as_bytes().to_vec(),
+        camera.uri().as_bytes().to_vec(),
+        b"Digest username=\"fixture\"".to_vec(),
+        Algorithm::Sha256
+            .ha1(&deployment.device_password)
+            .into_bytes(),
+        Algorithm::Md5.ha1(&deployment.device_password).into_bytes(),
+    ];
+    for item in fs::read_dir(deployment.directory.path())? {
+        let path = item?.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                [".log", ".yml", ".db", "-wal"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+            })
+        {
+            let contents = fs::read(&path)?;
+            ensure!(
+                sensitive.iter().all(|secret| !contents
+                    .windows(secret.len())
+                    .any(|window| window == secret)),
+                "sensitive test device data persisted in {:?}",
+                path.file_name()
+            );
+        }
+    }
+    Ok(())
+}

@@ -37,7 +37,7 @@ use gmv_protocol::session::v1::{
 use gmv_protocol::stream::v1::stream_control_client::StreamControlClient;
 use gmv_protocol::stream::v1::{
     AudioTrackState, CloseOutputRequest, CreateOutputRequest, GetPlaybackEndpointsRequest,
-    OutputAudioMode, OutputInfo, OutputState,
+    OutputAudioMode, OutputInfo, OutputState, ReleaseSubscriptionOutputsRequest,
 };
 use uuid::Uuid;
 
@@ -2690,6 +2690,49 @@ impl BusinessControl {
         }
         edge.success();
         Ok(response.closed)
+    }
+
+    pub async fn release_stream_outputs(
+        &self,
+        operation_id: &str,
+        stream_id: &str,
+        subscription_id: &str,
+    ) -> GuardResult<()> {
+        let stream = self.stream_node_for_resource(stream_id)?;
+        let stream_grpc = grpc_uri(&stream)?;
+        let mut client = StreamControlClient::new(connect_rpc(&stream_grpc, "stream").await?);
+        let edge = RpcEdge::new(
+            "stream",
+            "release_subscription_outputs",
+            &stream.identity.node_id,
+            operation_id,
+            stream_id,
+        );
+        let response = edge.response(
+            client
+                .release_subscription_outputs(ReleaseSubscriptionOutputsRequest {
+                    operation: Some(OperationRef {
+                        operation_id: operation_id.to_owned(),
+                        idempotency_key: operation_id.to_owned(),
+                    }),
+                    stream_id: stream_id.to_owned(),
+                    subscription_id: subscription_id.to_owned(),
+                })
+                .await,
+        )?;
+        if let Some(error) = non_empty_error(response.error) {
+            edge.business_rejection(&error);
+            return Err(remote_error(
+                "stream",
+                "release_subscription_outputs",
+                error,
+                "stream_output_close_failed",
+                "媒体输出关闭失败",
+                true,
+            ));
+        }
+        edge.success();
+        Ok(())
     }
 
     fn stream_node_for_resource(&self, stream_id: &str) -> GuardResult<NodeRecord> {

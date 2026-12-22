@@ -27,13 +27,25 @@ pub fn listen_http_server(addr: SocketAddr) -> GlobalResult<std::net::TcpListene
 pub async fn run(
     std_http_listener: std::net::TcpListener,
     tls: Option<HttpTlsConfig>,
-    _tx: Sender<u32>,
+    _tx: Sender<crate::media::MediaDispatch>,
     cancel_token: CancellationToken,
 ) -> GlobalResult<()> {
     std_http_listener
         .set_nonblocking(true)
         .hand_log(|msg| error!("{msg}"))?;
-    let app = Router::new().merge(out::routes()).merge(api::routes());
+    let origins = crate::state::register::Register::get_server_conf()
+        .http
+        .allowed_origins
+        .iter()
+        .map(|origin| origin.parse::<axum::http::HeaderValue>())
+        .collect::<Result<Vec<_>, _>>()
+        .hand_log(|msg| error!("invalid Stream playback origin: {msg}"))?;
+    let playback = out::routes().layer(
+        tower_http::cors::CorsLayer::new()
+            .allow_origin(tower_http::cors::AllowOrigin::list(origins))
+            .allow_methods([axum::http::Method::GET]),
+    );
+    let app = Router::new().merge(playback).merge(api::routes());
     let service = app.into_make_service_with_connect_info::<SocketAddr>();
     let handle = axum_server::Handle::new();
     let shutdown = handle.clone();

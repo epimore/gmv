@@ -1,0 +1,125 @@
+syntax = "proto3";
+package gmv.session.onvif.v1;
+
+service OnvifLive {
+  rpc StartLive(StartLiveRequest) returns (LiveSubscription);
+  rpc RenewLive(SubscriptionRequest) returns (LiveSubscription);
+  rpc StopLive(SubscriptionRequest) returns (LiveSubscription);
+  rpc QueryLive(SubscriptionRequest) returns (LiveSubscription);
+}
+
+service PullAuthority {
+  rpc AcquireTarget(PullConnection) returns (PullTarget);
+  rpc BindVideoTrack(BindVideoTrackRequest) returns (PullTarget);
+  rpc AuthorizeRequest(DigestRequest) returns (DigestResponse);
+}
+
+service OnvifPull {
+  rpc StartPull(PullBinding) returns (PullObservation);
+  rpc QueryPull(PullBinding) returns (PullObservation);
+  rpc StopPull(PullBinding) returns (PullObservation);
+}
+
+message SourceSelection {
+  string device_id = 1;
+  string channel_id = 2;
+  string profile_id = 3;
+  int64 catalog_revision = 4;
+}
+message StartLiveRequest {
+  SourceSelection source = 1;
+  string subscription_id = 2;
+  string consumer_id = 3;
+}
+message SubscriptionRequest {
+  string subscription_id = 1;
+  string consumer_id = 2;
+}
+enum LiveState {
+  LIVE_STATE_UNSPECIFIED = 0;
+  LIVE_STATE_STARTING = 1;
+  LIVE_STATE_READY = 2;
+  LIVE_STATE_STOPPED = 3;
+  LIVE_STATE_FAILED = 4;
+}
+enum DeviceTeardown {
+  DEVICE_TEARDOWN_UNSPECIFIED = 0;
+  DEVICE_TEARDOWN_CONFIRMED = 1;
+  DEVICE_TEARDOWN_UNCONFIRMED = 2;
+}
+message LiveSubscription {
+  string subscription_id = 1;
+  string stream_id = 2;
+  string stream_node_id = 3;
+  string stream_instance_id = 4;
+  string lease_id = 5;
+  string route_id = 6;
+  LiveState state = 7;
+  int64 expires_at_epoch_ms = 8;
+  string codec = 9;
+  DeviceTeardown device_teardown = 10;
+}
+message PullBinding {
+  string grant_id = 1;
+  string stream_id = 2;
+  string stream_node_id = 3;
+  string stream_instance_id = 4;
+  string session_node_id = 5;
+  string session_instance_id = 6;
+  string route_id = 7;
+  string lease_id = 8;
+  uint64 generation = 9;
+  int64 deadline_epoch_ms = 10;
+  SourceSelection source = 11;
+}
+message PullConnection {
+  PullBinding binding = 1;
+  uint64 connection_generation = 2;
+}
+message PullTarget {
+  // Memory only, no userinfo; transmit only on the authenticated grant channel.
+  string uri = 1;
+}
+message BindVideoTrackRequest {
+  PullConnection connection = 1;
+  string content_base = 2;
+  string aggregate_control = 3;
+  string video_control = 4;
+}
+enum RtspMethod {
+  RTSP_METHOD_UNSPECIFIED = 0;
+  RTSP_METHOD_DESCRIBE = 1;
+  RTSP_METHOD_SETUP = 2;
+  RTSP_METHOD_PLAY = 3;
+  RTSP_METHOD_GET_PARAMETER = 4;
+  RTSP_METHOD_OPTIONS = 5;
+  RTSP_METHOD_TEARDOWN = 6;
+}
+enum DigestAlgorithm {
+  DIGEST_ALGORITHM_UNSPECIFIED = 0;
+  DIGEST_ALGORITHM_SHA256 = 1;
+  DIGEST_ALGORITHM_MD5 = 2;
+}
+message DigestChallenge {
+  DigestAlgorithm algorithm = 1;
+  string realm = 2;
+  string nonce = 3;
+  optional string opaque = 4;
+  bool stale = 5;
+}
+message DigestRequest {
+  PullConnection connection = 1;
+  uint64 request_id = 2;
+  RtspMethod method = 3;
+  string target = 4;
+  DigestChallenge challenge = 5;
+}
+message DigestResponse {
+  // A complete per-request response header. Never log or persist.
+  string authorization = 1;
+}
+message PullObservation {
+  LiveState state = 1;
+  string codec = 2;
+  bool device_teardown_confirmed = 3;
+}

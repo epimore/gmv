@@ -23,8 +23,13 @@ pub mod rtp;
 mod rw;
 
 pub const DEFAULT_IO_BUF_SIZE: usize = 1024 * 1024;
+
+pub(crate) enum MediaDispatch {
+    Receive(u32),
+    Pull(u32, base::bus::mpsc::TypedReceiver<StreamConfig>),
+}
 // 转发媒体流，不进入MediaContext
-pub async fn handle_process(mut rx: Receiver<u32>, runtime: GlobalRuntime) {
+pub(crate) async fn handle_process(mut rx: Receiver<MediaDispatch>, runtime: GlobalRuntime) {
     unsafe {
         let ff_level = match log::max_level() {
             LevelFilter::Off | LevelFilter::Error | LevelFilter::Warn | LevelFilter::Info => {
@@ -37,7 +42,7 @@ pub async fn handle_process(mut rx: Receiver<u32>, runtime: GlobalRuntime) {
     }
 
     loop {
-        let ssrc = base::tokio::select! {
+        let dispatch = base::tokio::select! {
             _ = runtime.cancel.cancelled() => break,
             ssrc = rx.recv() => {
                 let Some(ssrc) = ssrc else {
@@ -52,19 +57,34 @@ pub async fn handle_process(mut rx: Receiver<u32>, runtime: GlobalRuntime) {
                 ssrc
             }
         };
-        if let Ok(mut sc_rx) = Register::sub_bus_mpsc_channel::<StreamConfig>(&ssrc) {
+        let (ssrc, receiver) = match dispatch {
+            MediaDispatch::Receive(ssrc) => {
+                (ssrc, Register::sub_bus_mpsc_channel::<StreamConfig>(&ssrc))
+            }
+            MediaDispatch::Pull(ssrc, receiver) => (ssrc, Ok(receiver)),
+        };
+        if let Ok(mut sc_rx) = receiver {
             //此处可以不使用超时等待，统一流输入超时处理即可；输入超时-清理该ssrc所有信息，包含此处的发送句柄，完成资源释放
             let stream_config = base::tokio::select! {
                 _ = runtime.cancel.cancelled() => break,
                 stream_config = sc_rx.recv() => stream_config,
             };
             if let Ok(stream_config) = stream_config {
+                let pull_worker = if let Some(timeline) = &stream_config.pull_timeline {
+                    let Some(worker) = timeline.admit_worker() else {
+                        continue;
+                    };
+                    Some(worker)
+                } else {
+                    None
+                };
                 let stream_id =
                     Register::stream_id_by_ssrc(ssrc).unwrap_or_else(|| Arc::from("unknown"));
                 let worker_stream_id = stream_id.clone();
                 let worker_runtime = runtime.clone();
                 let task_name = format!("stream-media-worker-{ssrc}");
                 if let Err(err) = runtime.spawn_blocking(task_name, move || {
+                    let _pull_worker = pull_worker;
                     let (mut ctx, muxer_layer) = match MediaContext::init(
                         ssrc,
                         stream_config,

@@ -207,6 +207,7 @@ pub struct StreamGuardNode {
     pub host_id: String,
     pub installation_id: String,
     pub takeover: bool,
+    pub zone: String,
 }
 
 impl StreamGuardNode {
@@ -261,6 +262,7 @@ impl StreamGuardNode {
             ],
             installation_id: String::new(),
             takeover: false,
+            zone: String::new(),
         }
     }
 
@@ -273,7 +275,7 @@ impl StreamGuardNode {
             capabilities: self.capabilities.clone(),
             startup_snapshot: Some(snapshot),
             host_metrics: None,
-            zone: String::new(),
+            zone: self.zone.clone(),
             takeover: self.takeover,
             config: self.config_summary(),
             installation_id: self.installation_id.clone(),
@@ -387,6 +389,14 @@ impl StreamControlRpc {
             #[cfg(test)]
             admission_pauses: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    pub(crate) async fn remove_closed_pull_outputs(&self, stream_id: &str) {
+        self.inner
+            .lock()
+            .await
+            .outputs
+            .retain(|_, output| output.stream_id != stream_id);
     }
 
     pub async fn resource_snapshot(&self) -> NodeResourceSnapshot {
@@ -834,7 +844,7 @@ pub struct StreamControlAdapter {
     terminal_subscriptions: HashMap<(String, String), i64>,
     finalized_streams: HashMap<String, FinalizedStreamRuntime>,
     restart_close_watches: HashMap<String, RestartCloseWatch>,
-    media_tx: Option<mpsc::Sender<u32>>,
+    media_tx: Option<mpsc::Sender<crate::media::MediaDispatch>>,
     media_endpoints: Option<Arc<MediaEndpointManager>>,
     admission: AdmissionBarrier,
 }
@@ -968,7 +978,10 @@ impl StreamControlAdapter {
         self
     }
 
-    pub fn with_media_tx(mut self, media_tx: mpsc::Sender<u32>) -> Self {
+    pub(crate) fn with_media_tx(
+        mut self,
+        media_tx: mpsc::Sender<crate::media::MediaDispatch>,
+    ) -> Self {
         self.media_tx = Some(media_tx);
         self
     }
@@ -2083,12 +2096,14 @@ impl StreamControlAdapter {
                         subscription_id,
                     });
             }
-            media_tx.try_send(ssrc).map_err(|err| {
-                error(
-                    "media_tx_busy",
-                    &format!("send media init event failed: {err}"),
-                )
-            })
+            media_tx
+                .try_send(crate::media::MediaDispatch::Receive(ssrc))
+                .map_err(|err| {
+                    error(
+                        "media_tx_busy",
+                        &format!("send media init event failed: {err}"),
+                    )
+                })
         });
         stream_unit_response(result)
     }

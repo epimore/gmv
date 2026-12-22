@@ -5,7 +5,7 @@ use gmv_domain::info::media_info_ext::MediaExt;
 use std::collections::VecDeque;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 pub struct RtpPacket {
@@ -35,7 +35,64 @@ pub enum RtpInterruptReason {
     StartupDeadline,
 }
 
+pub(crate) struct PullTimeline {
+    entries: parking_lot::Mutex<VecDeque<u32>>,
+    pub(crate) parameter_sets: Bytes,
+    pub(crate) frame_ticks: i64,
+    pub(crate) cancel: CancellationToken,
+    worker_state: AtomicU8,
+    worker_done: base::tokio::sync::Notify,
+}
+
+impl PullTimeline {
+    pub(crate) fn new(parameter_sets: Bytes, frame_ticks: i64, cancel: CancellationToken) -> Self {
+        Self {
+            entries: parking_lot::Mutex::default(),
+            parameter_sets,
+            frame_ticks,
+            cancel,
+            worker_state: AtomicU8::new(0),
+            worker_done: base::tokio::sync::Notify::new(),
+        }
+    }
+
+    pub(crate) fn admit_worker(self: &Arc<Self>) -> Option<PullWorker> {
+        self.worker_state
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| PullWorker(self.clone()))
+    }
+
+    pub(crate) async fn close(&self) {
+        self.cancel.cancel();
+        let _ = self
+            .worker_state
+            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
+        loop {
+            let finished = self.worker_done.notified();
+            if self.worker_state.load(Ordering::Acquire) == 2 {
+                break;
+            }
+            finished.await;
+        }
+    }
+
+    pub(crate) fn take(&self) -> Option<u32> {
+        self.entries.lock().pop_front()
+    }
+}
+
+pub(crate) struct PullWorker(Arc<PullTimeline>);
+
+impl Drop for PullWorker {
+    fn drop(&mut self) {
+        self.0.worker_state.store(2, Ordering::Release);
+        self.0.worker_done.notify_one();
+    }
+}
+
 pub struct RtpReadControl {
+    pub(crate) pull_timeline: Option<Arc<PullTimeline>>,
     cancel: CancellationToken,
     startup_deadline: Instant,
     startup_complete: AtomicBool,
@@ -44,6 +101,7 @@ pub struct RtpReadControl {
 impl RtpReadControl {
     pub fn new(cancel: CancellationToken, startup_deadline: Instant) -> Self {
         Self {
+            pull_timeline: None,
             cancel,
             startup_deadline,
             startup_complete: AtomicBool::new(false),
@@ -402,7 +460,33 @@ impl RtpPacketBuffer {
         } else {
             let data = self.au_buffer.split().freeze();
             if self.should_output_access_unit(data.as_ref()) {
-                self.ready_aus.push_back(data);
+                if let Some(timeline) = &self.control.pull_timeline {
+                    let keyframe = match self.payload_kind {
+                        PayloadKind::H264 => h264_access_unit_has_keyframe(&data),
+                        PayloadKind::H265 => h265_access_unit_has_keyframe(&data),
+                        _ => false,
+                    };
+                    if let Some(timestamp) = self.au_timestamp {
+                        let mut entries = timeline.entries.lock();
+                        if entries.len() < 8192 {
+                            entries.push_back(timestamp);
+                        } else {
+                            self.wait_keyframe = true;
+                            return;
+                        }
+                    }
+                    if keyframe && !timeline.parameter_sets.is_empty() {
+                        let mut unit =
+                            BytesMut::with_capacity(timeline.parameter_sets.len() + data.len());
+                        unit.extend_from_slice(&timeline.parameter_sets);
+                        unit.extend_from_slice(&data);
+                        self.ready_aus.push_back(unit.freeze());
+                    } else {
+                        self.ready_aus.push_back(data);
+                    }
+                } else {
+                    self.ready_aus.push_back(data);
+                }
             }
         }
 
@@ -476,7 +560,7 @@ impl RtpPacketBuffer {
     }
 
     fn prefill_initial_window(&mut self) {
-        let mut reorder_deadline = None;
+        let mut reorder_deadline: Option<Instant> = None;
         while self.queue_count < self.queue_window && !self.input_closed {
             if self.control.interrupt_reason().is_some() {
                 return;

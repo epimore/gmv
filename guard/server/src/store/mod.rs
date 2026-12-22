@@ -351,6 +351,46 @@ impl InMemoryGuardStore {
         })
     }
 
+    pub fn update_playback_expiry(
+        &self,
+        token: &str,
+        now: i64,
+        expires: i64,
+        cap_to_hold: bool,
+    ) -> bool {
+        let mut inner = self.inner.write();
+        let Some(ticket) = inner.playback_tickets.get_mut(token) else {
+            return false;
+        };
+        if ticket.expires_at_ms <= now {
+            return false;
+        }
+        ticket.expires_at_ms = if cap_to_hold {
+            expires.min(ticket.absolute_expires_at_ms)
+        } else {
+            expires
+        };
+        ticket.expires_at_ms > now
+    }
+
+    pub fn update_onvif_ticket_hold(
+        &self,
+        stream_id: &str,
+        subscription_id: &str,
+        now: i64,
+        expires: i64,
+    ) {
+        let mut inner = self.inner.write();
+        for ticket in inner.playback_tickets.values_mut().filter(|ticket| {
+            ticket.stream_id == stream_id
+                && ticket.subscription_id == subscription_id
+                && ticket.expires_at_ms > now
+        }) {
+            ticket.expires_at_ms = expires;
+            ticket.absolute_expires_at_ms = expires;
+        }
+    }
+
     pub fn revoke_playback_token(&self, token: &str) {
         self.inner.write().playback_tickets.remove(token);
     }

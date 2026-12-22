@@ -68,6 +68,8 @@ pub struct ServerConf {
     pub grpc: GrpcServerConf,
     pub media: MediaServerConf,
     #[serde(default)]
+    pub onvif_pull: Option<crate::onvif::Config>,
+    #[serde(default)]
     pub management_socket: Option<PathBuf>,
     #[serde(default = "default_management_component_id")]
     pub management_component_id: String,
@@ -117,6 +119,8 @@ pub struct MediaListenerConf {
 pub struct HttpServerConf {
     pub listen_addr: SocketAddr,
     pub public_url: String,
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
     #[serde(default)]
     pub tls: HttpTlsConf,
 }

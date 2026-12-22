@@ -197,6 +197,26 @@ impl GuardControl for GuardControlRpc {
             .store
             .get_node(&owner.node_id)
             .ok_or_else(|| Status::not_found("allocated node disappeared"))?;
+        if request.stream_type == "onvif.pull.tcp" {
+            let mut lease = self
+                .store
+                .get_lease(&lease_id)
+                .ok_or_else(|| Status::not_found("pull lease disappeared"))?;
+            lease.endpoints = node
+                .endpoints
+                .iter()
+                .filter(|endpoint| endpoint.name == "onvif-pull")
+                .cloned()
+                .collect();
+            if lease.endpoints.len() != 1 {
+                self.fail_allocation(&lease_id, &route_id, &owner.instance_id);
+                return Err(Status::failed_precondition(
+                    "ONVIF pull endpoint is unavailable",
+                ));
+            }
+            self.store.update_lease(lease.clone()).map_err(status)?;
+            return Ok(Response::new(allocation_response(lease, 30_000)));
+        }
         let start_result = start_receive(
             self.stream_control.as_ref(),
             &node,
@@ -337,7 +357,7 @@ impl GuardControl for GuardControlRpc {
                 )),
             }));
         }
-        let Some(mut ticket) = self.store.get_playback_ticket(&request.token) else {
+        let Some(ticket) = self.store.get_playback_ticket(&request.token) else {
             return Ok(reject_playback(
                 "invalid_playback_token",
                 "playback token is not valid",
@@ -395,8 +415,18 @@ impl GuardControl for GuardControlRpc {
                 "stream has no consistent active allocation",
             ));
         }
-        ticket.expires_at_ms = now + PLAYBACK_TOKEN_TTL_MS;
-        self.store.upsert_playback_ticket(ticket);
+        let onvif = allocation.is_some_and(|(lease, _)| lease.stream_type == "onvif.pull.tcp");
+        if !self.store.update_playback_expiry(
+            &request.token,
+            now,
+            now + PLAYBACK_TOKEN_TTL_MS,
+            onvif,
+        ) {
+            return Ok(reject_playback(
+                "playback_token_expired",
+                "playback token has expired",
+            ));
+        }
         Ok(Response::new(CheckPlaybackResponse {
             accepted: true,
             error: None,
@@ -463,7 +493,11 @@ impl GuardControlRpc {
                 request.lease_id, current.instance_id, request.expected_instance_id
             )));
         }
+        if current.route_id != request.route_id && current.stream_type == "onvif.pull.tcp" {
+            return Err(Status::failed_precondition("ONVIF pull route changed"));
+        }
         if matches!(transition, LeaseTransition::Fail | LeaseTransition::Release)
+            && current.stream_type != "onvif.pull.tcp"
             && !current.endpoints.is_empty()
             && !matches!(
                 current.state,
@@ -494,10 +528,23 @@ impl GuardControlRpc {
                 .confirm(&request.lease_id, &request.expected_instance_id),
             LeaseTransition::Fail => LeaseService::new(self.store.clone())
                 .fail(&request.lease_id, &request.expected_instance_id),
+            LeaseTransition::Release
+                if current.stream_type == "onvif.pull.tcp"
+                    && matches!(current.state, LeaseState::Expired | LeaseState::Failed) =>
+            {
+                Ok(current)
+            }
             LeaseTransition::Release => LeaseService::new(self.store.clone())
                 .release(&request.lease_id, &request.expected_instance_id),
         }
         .map_err(status)?;
+        if matches!(transition, LeaseTransition::Confirm)
+            && lease.stream_type == "onvif.pull.tcp"
+            && let Some(mut route) = self.store.get_route(&lease.route_id)
+        {
+            route.state = RouteState::Running;
+            self.store.upsert_route(route);
+        }
         if matches!(transition, LeaseTransition::Release) {
             if let Some(mut route) = self
                 .store

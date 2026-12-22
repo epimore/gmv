@@ -163,6 +163,16 @@ impl Daemon<StreamBootstrap> for App {
                     .with_media_endpoints(media_endpoints.clone())
                     .with_media_tx(tx.clone()),
             );
+            if let Some(config) = &self.conf.onvif_pull {
+                node.endpoints.push(config.start(
+                    node.identity.clone(),
+                    &network_rt,
+                    tx.clone(),
+                    control_rpc.clone(),
+                )?);
+                node.capabilities.push("onvif.pull.tcp".to_string());
+                node.zone.clone_from(&config.zone);
+            }
             if let Some(socket) = management_socket {
                 let owner = Arc::new(ManagedDrainOwner::new(
                     management_component_id,

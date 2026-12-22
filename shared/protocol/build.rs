@@ -10,6 +10,8 @@ fn main() -> io::Result<()> {
         proto_root.join("guard/v1/node_control.proto"),
         proto_root.join("guard/v1/control.proto"),
         proto_root.join("session/v1/control.proto"),
+        proto_root.join("session/onvif/v1/catalog.proto"),
+        proto_root.join("session/onvif/v1/live.proto"),
         proto_root.join("stream/v1/control.proto"),
         proto_root.join("avai/v1/control.proto"),
         proto_root.join("avai/model_management/v1/management.proto"),
