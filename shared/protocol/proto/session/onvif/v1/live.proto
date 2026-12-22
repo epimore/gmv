@@ -18,6 +18,7 @@ service OnvifPull {
   rpc StartPull(PullBinding) returns (PullObservation);
   rpc QueryPull(PullBinding) returns (PullObservation);
   rpc StopPull(PullBinding) returns (PullObservation);
+  rpc ReleasePullSubscription(PullSubscriptionRelease) returns (PullSubscriptionReleased);
 }
 
 message SourceSelection {
@@ -72,6 +73,11 @@ message PullBinding {
   int64 deadline_epoch_ms = 10;
   SourceSelection source = 11;
 }
+message PullSubscriptionRelease {
+  PullBinding binding = 1;
+  string subscription_id = 2;
+}
+message PullSubscriptionReleased {}
 message PullConnection {
   PullBinding binding = 1;
   uint64 connection_generation = 2;

@@ -1,4 +1,4 @@
-use crate::io::http::out::{OutPlayKind, stream_user_token_authorize};
+use crate::io::http::out::{OutPlayKind, PullPlayback, stream_user_token_authorize};
 use crate::io::http::{res_401, res_404};
 use crate::media::context::event::ContextEvent;
 use crate::media::context::event::inner::InnerEvent;
@@ -124,6 +124,7 @@ pub async fn m3u8_handler(
         return res_404();
     };
     let ssrc = base.rtp_info.ssrc;
+    let playback = PullPlayback::for_input(&stream_id, &token, addr, OutputEnum::HlsFmp4);
     match stream_user_token_authorize(
         OutputEnum::HlsFmp4,
         base,
@@ -151,10 +152,16 @@ pub async fn m3u8_handler(
     if Register::insert_out_token(stream_id.clone(), OutputEnum::HlsFmp4, token.clone()).is_err() {
         return res_404();
     }
-    if profile == PlaylistProfile::LowLatency && !wait_for_playlist(&store, directives).await {
+    let available =
+        profile != PlaylistProfile::LowLatency || wait_for_playlist(&store, directives).await;
+    if let Some(playback) = playback
+        && !playback.check().await
+    {
+        return res_401();
+    }
+    if !available {
         return status_response(StatusCode::SERVICE_UNAVAILABLE);
     }
-
     let state = store.state.read().await;
     let encoded_token: String = url::form_urlencoded::byte_serialize(token.as_bytes()).collect();
     let playlist = render_playlist(&state, &stream_id, &encoded_token, profile);
@@ -169,33 +176,38 @@ pub async fn m3u8_handler(
 pub async fn init_mp4_handler(
     stream_id: Arc<str>,
     token: Arc<str>,
+    addr: SocketAddr,
     query: &HashMap<String, String>,
 ) -> Response<Body> {
     let Some(base) = Register::get_base_stream_info_by_stream_id(stream_id.clone()) else {
         return res_404();
     };
-    if !Register::check_token(&(token, Arc::from(base.stream_id.as_str()))) {
+    let playback = PullPlayback::for_input(&stream_id, &token, addr, OutputEnum::HlsFmp4);
+    if !Register::check_token(&(token, stream_id.clone())) {
         return res_401();
     }
     let Some(store) = ensure_store(&stream_id, base.rtp_info.ssrc).await else {
         return res_404();
     };
-    let state = store.state.read().await;
-    let init = match query.get("gmv-hls-generation") {
-        Some(value) => match value
-            .parse::<u64>()
-            .ok()
-            .and_then(|generation| find_init(&state, generation))
-        {
-            Some(init) => init.clone(),
-            None => return res_404(),
-        },
-        None => state.init.clone(),
+    let init = {
+        let state = store.state.read().await;
+        match query.get("gmv-hls-generation") {
+            Some(value) => value
+                .parse::<u64>()
+                .ok()
+                .and_then(|generation| find_init(&state, generation))
+                .cloned(),
+            None => Some(state.init.clone()),
+        }
     };
-    media_response(init)
+    hls_media_response(init, playback).await
 }
 
-pub async fn segment_mp4_handler(segment_id: Arc<str>, token: Arc<str>) -> Response<Body> {
+pub async fn segment_mp4_handler(
+    segment_id: Arc<str>,
+    token: Arc<str>,
+    addr: SocketAddr,
+) -> Response<Body> {
     let Some((stream_id, resource)) = parse_media_resource(&segment_id) else {
         return res_404();
     };
@@ -203,6 +215,7 @@ pub async fn segment_mp4_handler(segment_id: Arc<str>, token: Arc<str>) -> Respo
     let Some(base) = Register::get_base_stream_info_by_stream_id(stream_id.clone()) else {
         return res_404();
     };
+    let playback = PullPlayback::for_input(&stream_id, &token, addr, OutputEnum::HlsFmp4);
     if !Register::check_token(&(token, stream_id.clone())) {
         return res_401();
     }
@@ -214,19 +227,41 @@ pub async fn segment_mp4_handler(segment_id: Arc<str>, token: Arc<str>) -> Respo
         part_seq,
     } = resource
     {
+        if let Some(playback) = &playback
+            && !playback.check().await
+        {
+            return res_401();
+        }
         wait_for_part(&store, segment_seq, part_seq).await;
     }
-    let state = store.state.read().await;
-    match resource {
-        MediaResource::Segment(seq) => find_segment(&state, seq)
-            .map(|data| media_response(data.clone()))
-            .unwrap_or_else(res_404),
-        MediaResource::Part {
-            segment_seq,
-            part_seq,
-        } => find_part(&state, segment_seq, part_seq)
-            .map(|part| media_response(part.data.clone()))
-            .unwrap_or_else(res_404),
+    let media = {
+        let state = store.state.read().await;
+        match resource {
+            MediaResource::Segment(seq) => find_segment(&state, seq).cloned(),
+            MediaResource::Part {
+                segment_seq,
+                part_seq,
+            } => find_part(&state, segment_seq, part_seq).map(|part| part.data.clone()),
+        }
+    };
+    hls_media_response(media, playback).await
+}
+
+async fn hls_media_response(
+    media: Option<Bytes>,
+    playback: Option<PullPlayback>,
+) -> Response<Body> {
+    let cache_control = if let Some(playback) = playback {
+        if !playback.check().await {
+            return res_401();
+        }
+        "no-store"
+    } else {
+        "no-cache"
+    };
+    match media {
+        Some(data) => media_response(data, cache_control),
+        None => res_404(),
     }
 }
 
@@ -840,11 +875,11 @@ fn remove_store_if_same(
         .is_some()
 }
 
-fn media_response(data: Bytes) -> Response<Body> {
+fn media_response(data: Bytes, cache_control: &'static str) -> Response<Body> {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "video/mp4")
-        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CACHE_CONTROL, cache_control)
         .header(header::CONTENT_LENGTH, data.len())
         .body(Body::from(data))
         .expect("valid HLS media response")

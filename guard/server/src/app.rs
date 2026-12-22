@@ -185,6 +185,14 @@ pub async fn start_guard(
     };
     let mqtt_executor = MqttCommandExecutor::new(operations.clone(), api_store.clone())
         .with_auth(auth.clone())
+        .with_onvif(
+            config
+                .http
+                .onvif_catalog
+                .as_ref()
+                .map(|config| config.layer_state())
+                .transpose()?,
+        )
         .with_media_https_http2_verified(config.http.media_https_http2_verified)
         .with_dynamic_result_outbox(
             persistent.outbox_repository(),

@@ -59,12 +59,17 @@ message RefreshRequest {
   // Optional manual relocation of the same verified physical device.
   string device_service_address = 3;
   optional ProfileRebind confirm_rebind = 4;
+  repeated ProfileRebind confirm_rebinds = 5;
 }
 
 message ProfileRebind {
   string profile_id = 1;
   string previous_channel_id = 2;
   string new_channel_id = 3;
+}
+
+message ProfileRebindSet {
+  repeated ProfileRebind changes = 1;
 }
 
 message Device {

@@ -367,16 +367,16 @@ function refresh(device: OnvifDevice) {
         updated = await refreshOnvifDevice(node, device.device_id, device.revision);
       } catch (error) {
         if (!(error instanceof ApiError) || error.code !== 'onvif_profile_rebind_required') throw error;
-        const { profile_id, previous_channel_id, new_channel_id } = error.details;
+        const changes = JSON.parse(error.details.changes ?? '[]') as import('../api/client').OnvifRebind[];
+        if (!changes.length) throw error;
         const confirmed = await ElMessageBox.confirm(
-          `档位 ${profile_id} 的视频源从 ${previous_channel_id} 变更为 ${new_channel_id}。请核对设备配置后确认。`,
+          changes.map(({ profile_id, previous_channel_id, new_channel_id }) =>
+            `档位 ${profile_id} 的视频源从 ${previous_channel_id} 变更为 ${new_channel_id}。`).join(' ') + '请核对设备配置后确认。',
           '确认档位映射', { type: 'warning', confirmButtonText: '确认变更', cancelButtonText: '取消' },
         ).then(() => true, () => false);
         if (node !== nodeId.value) return;
         if (!confirmed) throw error;
-        updated = await refreshOnvifDevice(node, device.device_id, device.revision, {
-          profile_id, previous_channel_id, new_channel_id,
-        });
+        updated = await refreshOnvifDevice(node, device.device_id, device.revision, changes);
       }
       if (node !== nodeId.value) return;
       devices.value = devices.value.map((row) => row.device_id === device.device_id ? updated : row);

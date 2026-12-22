@@ -848,6 +848,11 @@
           },
           "confirm_rebind": {
             "$ref": "#/components/schemas/ProfileRebind"
+          },
+          "confirm_rebinds": {
+            "type": "array",
+            "description": "Complete mapping change set. Supply only one confirmation field. Conflict responses provide the current set as JSON in details.changes.",
+            "items": { "$ref": "#/components/schemas/ProfileRebind" }
           }
         },
         "required": [

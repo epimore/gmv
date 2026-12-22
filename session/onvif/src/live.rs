@@ -1,6 +1,7 @@
 mod authority;
 use crate::{catalog::now_ms, credentials, device, rpc::CatalogRpc};
 use base::{
+    futures::{StreamExt as _, stream},
     serde::Deserialize,
     tokio::{self, sync::Mutex},
     utils::rt::GlobalRuntime,
@@ -9,18 +10,19 @@ use base_db::sqlx::{self, Row, SqlitePool};
 use base_rpc::{RpcChannelConfig, RpcClientTlsConfig, TlsFileConfig};
 use gmv_protocol::common::v1::{NodeKind, OperationRef};
 use gmv_protocol::guard::v1::{
-    AllocateStreamRequest, LeaseRequest, QueryRouteRequest, RouteState,
-    guard_control_client::GuardControlClient,
+    AllocateStreamRequest, LeaseRequest, QueryRouteRequest, RevokeOnvifSubscriptionTicketsRequest,
+    RouteState, guard_control_client::GuardControlClient,
 };
 use gmv_protocol::session::onvif::v1::{
-    DeviceTeardown, LiveState, LiveSubscription, PullBinding, SourceSelection, StartLiveRequest,
-    SubscriptionRequest, onvif_live_server::OnvifLive, onvif_pull_client::OnvifPullClient,
+    DeviceTeardown, LiveState, LiveSubscription, PullBinding, PullSubscriptionRelease,
+    SourceSelection, StartLiveRequest, SubscriptionRequest, onvif_live_server::OnvifLive,
+    onvif_pull_client::OnvifPullClient,
 };
 use prost::Message as _;
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tonic::{Request, Response, Status, transport::Channel};
@@ -53,6 +55,8 @@ struct Peer {
 
 #[derive(Clone)]
 pub(crate) struct Live(Arc<Inner>);
+type InputMutations = HashMap<(String, String), Weak<Mutex<()>>>;
+
 struct Inner {
     catalog: CatalogRpc,
     node_id: String,
@@ -61,7 +65,7 @@ struct Inner {
     tls: RpcClientTlsConfig,
     peers: BTreeMap<String, Peer>,
     allow_legacy_md5: bool,
-    mutations: Mutex<()>,
+    mutations: Mutex<InputMutations>,
     contexts: Mutex<HashMap<String, authority::Grant>>,
 }
 struct Input {
@@ -70,7 +74,7 @@ struct Input {
     binding: Option<PullBinding>,
     codec: String,
     state: i32,
-    expires: i64,
+    shared_expires: i64,
     teardown_confirmed: bool,
 }
 
@@ -139,6 +143,9 @@ impl Live {
                 expires INTEGER NOT NULL, stopped INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS onvif_hold_input ON onvif_hold(input_id, stopped, expires);
+            CREATE TABLE IF NOT EXISTS onvif_hold_released (
+                subscription_id TEXT PRIMARY KEY REFERENCES onvif_hold(id)
+            );
             UPDATE onvif_input SET state = 5 WHERE state IN (1, 2);
         ").execute(catalog.catalog.pool()).await.map_err(db_error)?;
         let live = Self(Arc::new(Inner {
@@ -149,7 +156,7 @@ impl Live {
             tls,
             peers,
             allow_legacy_md5: config.allow_legacy_md5,
-            mutations: Mutex::new(()),
+            mutations: Mutex::new(HashMap::new()),
             contexts: Mutex::new(HashMap::new()),
         }));
         let manager = live.clone();
@@ -176,6 +183,18 @@ impl Live {
 
     fn pool(&self) -> &SqlitePool {
         self.0.catalog.catalog.pool()
+    }
+
+    async fn mutation(&self, device_id: &str, profile_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.0.mutations.lock().await;
+        let key = (device_id.to_owned(), profile_id.to_owned());
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
     }
 
     async fn guard(&self) -> Result<GuardControlClient<Channel>, Status> {
@@ -246,7 +265,7 @@ impl Live {
                 .map_err(invalid)?,
             codec: row.try_get("codec").map_err(db_error)?,
             state: row.try_get("state").map_err(db_error)?,
-            expires: row.try_get("expires").map_err(db_error)?,
+            shared_expires: row.try_get("expires").map_err(db_error)?,
             teardown_confirmed: row.try_get("teardown_confirmed").map_err(db_error)?,
         })
     }
@@ -464,21 +483,115 @@ impl Live {
         }
         Ok(())
     }
-    async fn sweep(&self) -> Result<(), Status> {
-        let Ok(_guard) = self.0.mutations.try_lock() else {
+    async fn reclaim_hold(&self, input: &Input, subscription_id: &str) -> Result<(), Status> {
+        let released: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM onvif_hold_released WHERE subscription_id = ?)",
+        )
+        .bind(subscription_id)
+        .fetch_one(self.pool())
+        .await
+        .map_err(db_error)?;
+        if released {
             return Ok(());
-        };
-        let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT i.id FROM onvif_input i WHERE i.state = 5 OR
-             (i.state IN (1, 2) AND NOT EXISTS (SELECT 1 FROM onvif_hold h
-               WHERE h.input_id = i.id AND h.stopped = 0 AND h.expires > ?)) ORDER BY i.id LIMIT 16"
-        ).bind(now_ms()).fetch_all(self.pool()).await.map_err(db_error)?;
-        for id in ids {
-            let mut input = self.input(&id).await?;
-            if let Err(error) = self.close(&mut input).await {
-                base::log::warn!("ONVIF stop pending: input_id={id}, code={:?}", error.code());
+        }
+        if let Some(binding) = &input.binding {
+            self.stream(binding)
+                .await?
+                .release_pull_subscription(PullSubscriptionRelease {
+                    binding: Some(binding.clone()),
+                    subscription_id: subscription_id.to_owned(),
+                })
+                .await?;
+            self.guard()
+                .await?
+                .revoke_onvif_subscription_tickets(RevokeOnvifSubscriptionTicketsRequest {
+                    allocation: Some(lease(binding)),
+                    stream_id: input.id.clone(),
+                    subscription_id: subscription_id.to_owned(),
+                })
+                .await?;
+        }
+        sqlx::query(
+            "INSERT INTO onvif_hold_released (subscription_id) VALUES (?) ON CONFLICT DO NOTHING",
+        )
+        .bind(subscription_id)
+        .execute(self.pool())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
+    async fn sweep_input(&self, id: &str) -> Result<(), Status> {
+        let mut input = self.input(id).await?;
+        let now = now_ms();
+        let expired: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM onvif_hold h WHERE input_id = ? AND (stopped = 1 OR expires <= ?)
+             AND NOT EXISTS (SELECT 1 FROM onvif_hold_released r WHERE r.subscription_id = h.id)",
+        )
+        .bind(id)
+        .bind(now)
+        .fetch_all(self.pool())
+        .await
+        .map_err(db_error)?;
+        let upstream =
+            if input.state == 5 || (matches!(input.state, 1 | 2) && input.shared_expires <= now) {
+                self.close(&mut input).await
+            } else {
+                Ok(())
+            };
+        for subscription_id in expired {
+            if let Err(error) = self.reclaim_hold(&input, &subscription_id).await {
+                base::log::warn!(
+                    "ONVIF subscription cleanup pending: input_id={id}, subscription_id={subscription_id}, code={:?}",
+                    error.code()
+                );
             }
         }
+        upstream
+    }
+
+    async fn sweep(&self) -> Result<(), Status> {
+        self.0
+            .mutations
+            .lock()
+            .await
+            .retain(|_, lock| lock.strong_count() != 0);
+        let candidates: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT i.id, i.device_id, i.profile_id FROM onvif_input i WHERE i.state = 5 OR
+             (i.state IN (1, 2) AND NOT EXISTS (SELECT 1 FROM onvif_hold h
+               WHERE h.input_id = i.id AND h.stopped = 0 AND h.expires > ?)) OR
+             EXISTS (SELECT 1 FROM onvif_hold h WHERE h.input_id = i.id AND (h.stopped = 1 OR h.expires <= ?)
+               AND NOT EXISTS (SELECT 1 FROM onvif_hold_released r WHERE r.subscription_id = h.id))
+             ORDER BY i.id DESC",
+        )
+        .bind(now_ms())
+        .bind(now_ms())
+        .fetch_all(self.pool())
+        .await
+        .map_err(db_error)?;
+        let mut by_source = HashMap::<_, Vec<_>>::new();
+        for (id, device_id, profile_id) in candidates {
+            by_source
+                .entry((device_id, profile_id))
+                .or_default()
+                .push(id);
+        }
+        stream::iter(by_source)
+            .for_each_concurrent(16, |((device_id, profile_id), ids)| async move {
+                let mutation = self.mutation(&device_id, &profile_id).await;
+                let Ok(_guard) = mutation.try_lock() else {
+                    return;
+                };
+                for id in ids {
+                    if let Err(error) = self.sweep_input(&id).await {
+                        base::log::warn!(
+                            "ONVIF cleanup pending: input_id={id}, code={:?}",
+                            error.code()
+                        );
+                    }
+                }
+            })
+            .await;
         Ok(())
     }
 
@@ -547,16 +660,29 @@ impl Live {
         Ok(input)
     }
 
-    async fn hold(&self, req: &SubscriptionRequest) -> Result<Input, Status> {
-        let id: String =
-            sqlx::query_scalar("SELECT input_id FROM onvif_hold WHERE id = ? AND consumer = ?")
-                .bind(&req.subscription_id)
-                .bind(&req.consumer_id)
-                .fetch_optional(self.pool())
-                .await
-                .map_err(db_error)?
-                .ok_or_else(|| Status::not_found("ONVIF subscription not found"))?;
-        self.input(&id).await
+    async fn hold(&self, req: &SubscriptionRequest) -> Result<(Input, bool, i64), Status> {
+        let (id, stopped, expires): (String, bool, i64) = sqlx::query_as(
+            "SELECT input_id, stopped, expires FROM onvif_hold WHERE id = ? AND consumer = ?",
+        )
+        .bind(&req.subscription_id)
+        .bind(&req.consumer_id)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| Status::not_found("ONVIF subscription not found"))?;
+        Ok((self.input(&id).await?, stopped, expires))
+    }
+
+    async fn lock_hold(
+        &self,
+        req: &SubscriptionRequest,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, Status> {
+        let (input, _, _) = self.hold(req).await?;
+        Ok(self
+            .mutation(&input.source.device_id, &input.source.profile_id)
+            .await
+            .lock_owned()
+            .await)
     }
 }
 #[tonic::async_trait]
@@ -578,7 +704,11 @@ impl OnvifLive for Live {
                 "invalid ONVIF subscription identity",
             ));
         }
-        let _guard = self.0.mutations.lock().await;
+        let _guard = self
+            .mutation(&source.device_id, &source.profile_id)
+            .await
+            .lock_owned()
+            .await;
         let codec = self.profile(&source).await?;
         if !matches!(codec.to_ascii_lowercase().as_str(), "h264" | "h265") {
             return Err(Status::unimplemented(
@@ -592,7 +722,7 @@ impl OnvifLive for Live {
         .fetch_optional(self.pool())
         .await
         .map_err(db_error)?;
-        let id = if let Some((id, owner, stopped, expires)) = existing {
+        let (id, expires) = if let Some((id, owner, stopped, expires)) = existing {
             if owner != req.consumer_id || self.input(&id).await?.source != source {
                 return Err(Status::already_exists(
                     "ONVIF subscription content conflicts",
@@ -603,11 +733,11 @@ impl OnvifLive for Live {
                     "ONVIF subscription has expired or closed",
                 ));
             }
-            id
+            (id, expires)
         } else {
             let mut prior = self.active_source(&source).await?;
             if let Some(input) = prior.as_mut()
-                && (input.source != source || input.state == 5 || input.expires <= now_ms())
+                && (input.source != source || input.state == 5 || input.shared_expires <= now_ms())
             {
                 self.close(input).await?;
                 prior = None;
@@ -621,18 +751,25 @@ impl OnvifLive for Live {
                 Some(input) => input.id,
                 None => Self::create_input(&mut tx, &source, &codec).await?,
             };
-            sqlx::query(
-                "INSERT INTO onvif_hold (id, consumer, input_id, expires) VALUES (?, ?, ?, ?)",
+            let expires = now_ms() + HOLD_MS;
+            let inserted = sqlx::query(
+                "INSERT INTO onvif_hold (id, consumer, input_id, expires) VALUES (?, ?, ?, ?)
+                 ON CONFLICT(id) DO NOTHING",
             )
             .bind(&req.subscription_id)
             .bind(&req.consumer_id)
             .bind(&id)
-            .bind(now_ms() + HOLD_MS)
+            .bind(expires)
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
+            if inserted.rows_affected() == 0 {
+                return Err(Status::already_exists(
+                    "ONVIF subscription content conflicts",
+                ));
+            }
             tx.commit().await.map_err(db_error)?;
-            id
+            (id, expires)
         };
         let mut input = self.input(&id).await?;
         if input.state == 1 && input.binding.is_none() {
@@ -641,7 +778,11 @@ impl OnvifLive for Live {
         if input.state == 1 {
             self.observation(&mut input, true).await?;
         }
-        Ok(Response::new(subscription(&input, req.subscription_id)))
+        Ok(Response::new(subscription(
+            &input,
+            req.subscription_id,
+            expires,
+        )))
     }
 
     async fn renew_live(
@@ -650,27 +791,21 @@ impl OnvifLive for Live {
     ) -> Result<Response<LiveSubscription>, Status> {
         self.0.catalog.authorized(&request)?;
         let req = request.into_inner();
-        let _guard = self.0.mutations.lock().await;
-        let mut input = self.hold(&req).await?;
+        let _guard = self.lock_hold(&req).await?;
+        let (mut input, _, _) = self.hold(&req).await?;
         self.profile(&input.source).await?;
-        let expires = now_ms() + HOLD_MS;
-        {
-            let result = sqlx::query(
-                "UPDATE onvif_hold SET expires = ? WHERE id = ? AND stopped = 0 AND expires > ?",
-            )
-            .bind(expires)
-            .bind(&req.subscription_id)
-            .bind(now_ms())
-            .execute(self.pool())
-            .await
-            .map_err(db_error)?;
-            if result.rows_affected() == 0 {
-                return Err(Status::failed_precondition(
-                    "ONVIF subscription is no longer active",
-                ));
-            }
-        }
-        input.expires = expires;
+        let now = now_ms();
+        let expires: i64 = sqlx::query_scalar(
+            "UPDATE onvif_hold SET expires = MAX(expires, ?)
+             WHERE id = ? AND stopped = 0 AND expires > ? RETURNING expires",
+        )
+        .bind(now + HOLD_MS)
+        .bind(&req.subscription_id)
+        .bind(now)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| Status::failed_precondition("ONVIF subscription is no longer active"))?;
         if matches!(input.state, 3 | 5) {
             input = self.resume(input).await?;
         } else if input.binding.is_none() {
@@ -695,7 +830,11 @@ impl OnvifLive for Live {
                 }
             }
         }
-        Ok(Response::new(subscription(&input, req.subscription_id)))
+        Ok(Response::new(subscription(
+            &input,
+            req.subscription_id,
+            expires,
+        )))
     }
 
     async fn query_live(
@@ -704,24 +843,19 @@ impl OnvifLive for Live {
     ) -> Result<Response<LiveSubscription>, Status> {
         self.0.catalog.authorized(&request)?;
         let req = request.into_inner();
-        let input = self.hold(&req).await?;
-        let active: bool = sqlx::query_scalar(
-            "SELECT stopped = 0 AND expires > ? FROM onvif_hold WHERE id = ? AND input_id = ?",
-        )
-        .bind(now_ms())
-        .bind(&req.subscription_id)
-        .bind(&input.id)
-        .fetch_optional(self.pool())
-        .await
-        .map_err(db_error)?
-        .unwrap_or(false);
-        if !active {
+        let _guard = self.lock_hold(&req).await?;
+        let (input, stopped, expires) = self.hold(&req).await?;
+        if stopped || expires <= now_ms() {
             return Err(Status::failed_precondition(
                 "ONVIF subscription has stopped or expired",
             ));
         }
         self.profile(&input.source).await?;
-        Ok(Response::new(subscription(&input, req.subscription_id)))
+        Ok(Response::new(subscription(
+            &input,
+            req.subscription_id,
+            expires,
+        )))
     }
 
     async fn stop_live(
@@ -730,17 +864,20 @@ impl OnvifLive for Live {
     ) -> Result<Response<LiveSubscription>, Status> {
         self.0.catalog.authorized(&request)?;
         let req = request.into_inner();
-        let _guard = self.0.mutations.lock().await;
-        let mut input = self.hold(&req).await?;
+        let _guard = self.lock_hold(&req).await?;
+        let (mut input, _, expires) = self.hold(&req).await?;
         sqlx::query("UPDATE onvif_hold SET stopped = 1 WHERE id = ?")
             .bind(&req.subscription_id)
             .execute(self.pool())
             .await
             .map_err(db_error)?;
-        if matches!(input.state, 1 | 2 | 5) && self.input(&input.id).await?.expires <= now_ms() {
+        if matches!(input.state, 1 | 2 | 5)
+            && self.input(&input.id).await?.shared_expires <= now_ms()
+        {
             self.close(&mut input).await?;
         }
-        let mut reply = subscription(&input, req.subscription_id);
+        self.reclaim_hold(&input, &req.subscription_id).await?;
+        let mut reply = subscription(&input, req.subscription_id, expires);
         reply.state = LiveState::Stopped as i32;
         Ok(Response::new(reply))
     }
@@ -754,7 +891,7 @@ fn lease(binding: &PullBinding) -> LeaseRequest {
         error: None,
     }
 }
-fn subscription(input: &Input, id: String) -> LiveSubscription {
+fn subscription(input: &Input, id: String, expires: i64) -> LiveSubscription {
     let mut value = LiveSubscription {
         stream_id: input.id.clone(),
         subscription_id: id,
@@ -764,7 +901,7 @@ fn subscription(input: &Input, id: String) -> LiveSubscription {
             input.state
         },
         codec: input.codec.clone(),
-        expires_at_epoch_ms: input.expires,
+        expires_at_epoch_ms: expires,
         device_teardown: match (
             input.state,
             input.binding.is_some(),

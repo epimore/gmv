@@ -11,6 +11,7 @@ service GuardControl {
   rpc ConfirmLease(LeaseRequest) returns (LeaseResponse);
   rpc FailLease(LeaseRequest) returns (LeaseResponse);
   rpc ReleaseLease(LeaseRequest) returns (LeaseResponse);
+  rpc RevokeOnvifSubscriptionTickets(RevokeOnvifSubscriptionTicketsRequest) returns (RevokeOnvifSubscriptionTicketsResponse);
   rpc QueryNode(QueryNodeRequest) returns (QueryNodeResponse);
   rpc QueryRoute(QueryRouteRequest) returns (QueryRouteResponse);
   rpc CheckPlayback(CheckPlaybackRequest) returns (CheckPlaybackResponse);
@@ -37,6 +38,14 @@ message LeaseRequest {
   string expected_instance_id = 3;
   gmv.common.v1.ErrorDetail error = 4;
 }
+
+message RevokeOnvifSubscriptionTicketsRequest {
+  LeaseRequest allocation = 1;
+  string stream_id = 2;
+  string subscription_id = 3;
+}
+
+message RevokeOnvifSubscriptionTicketsResponse {}
 
 message LeaseResponse {
   LeaseState state = 1;

@@ -178,6 +178,7 @@ message CreateOutputRequest {
   gmv.common.v1.EndpointMode endpoint_mode = 4;
   string audio_codec = 5;
   string subscription_id = 6;
+  int64 subscription_expires_at_ms = 7;
 }
 
 message CreateOutputResponse {

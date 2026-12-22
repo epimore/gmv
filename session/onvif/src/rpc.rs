@@ -232,6 +232,15 @@ impl OnvifCatalog for CatalogRpc {
         if record.snapshot.revision != request.expected_revision {
             return Err(Status::aborted("ONVIF catalog revision changed"));
         }
+        if request.confirm_rebind.is_some() && !request.confirm_rebinds.is_empty() {
+            return Err(Status::invalid_argument(
+                "use only one ONVIF confirmation field",
+            ));
+        }
+        let confirmations = request
+            .confirm_rebind
+            .as_ref()
+            .map_or(request.confirm_rebinds.as_slice(), std::slice::from_ref);
         let address = if request.device_service_address.is_empty() {
             &record.address
         } else {
@@ -241,12 +250,7 @@ impl OnvifCatalog for CatalogRpc {
         let refreshed = match self.inspect(&endpoint, &record.credential_ref).await {
             Ok(inventory) => {
                 self.catalog
-                    .refresh_confirmed(
-                        &record,
-                        endpoint.as_str(),
-                        inventory,
-                        request.confirm_rebind.as_ref(),
-                    )
+                    .refresh_confirmed(&record, endpoint.as_str(), inventory, confirmations)
                     .await
             }
             Err(error) => Err(error),

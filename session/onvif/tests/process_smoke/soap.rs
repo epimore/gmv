@@ -20,6 +20,7 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::{
     net::{TcpListener, UdpSocket},
+    sync::Notify,
     task::JoinHandle,
 };
 
@@ -40,6 +41,9 @@ struct Device {
     media2: bool,
     available: Arc<AtomicBool>,
     profiles: Arc<Mutex<Vec<Profile>>>,
+    stream_uri_blocked: Arc<AtomicBool>,
+    stream_uri_entered: Arc<Notify>,
+    stream_uri_resume: Arc<Notify>,
 }
 
 pub(super) struct Soap {
@@ -63,6 +67,9 @@ impl Soap {
             media2,
             available: Arc::new(AtomicBool::new(true)),
             profiles: Arc::new(Mutex::new(profiles)),
+            stream_uri_blocked: Arc::new(AtomicBool::new(false)),
+            stream_uri_entered: Arc::new(Notify::new()),
+            stream_uri_resume: Arc::new(Notify::new()),
         };
         let app = Router::new()
             .fallback(post(soap))
@@ -79,6 +86,23 @@ impl Soap {
         self.device.available.store(available, Ordering::Relaxed);
     }
 
+    pub fn block_stream_uri(&self) {
+        self.device
+            .stream_uri_blocked
+            .store(true, Ordering::Relaxed);
+    }
+
+    pub async fn stream_uri_entered(&self) {
+        self.device.stream_uri_entered.notified().await;
+    }
+
+    pub fn resume_stream_uri(&self) {
+        self.device
+            .stream_uri_blocked
+            .store(false, Ordering::Relaxed);
+        self.device.stream_uri_resume.notify_one();
+    }
+
     pub fn reverse_profiles(&self) {
         self.device.profiles.lock().unwrap().reverse();
     }
@@ -89,6 +113,12 @@ impl Soap {
             .lock()
             .unwrap()
             .retain(|profile| profile.id != id);
+    }
+
+    pub fn move_profiles(&self, source: u8) {
+        for profile in self.device.profiles.lock().unwrap().iter_mut() {
+            profile.source = source;
+        }
     }
 
     pub fn discovery(&self) -> Result<Discovery> {
@@ -158,6 +188,10 @@ async fn soap(
     {
         return Err(StatusCode::FORBIDDEN);
     }
+    if action == "GetStreamUri" && device.stream_uri_blocked.load(Ordering::Relaxed) {
+        device.stream_uri_entered.notify_one();
+        device.stream_uri_resume.notified().await;
+    }
     let names = if device.media2 { MEDIA2 } else { MEDIA1 };
     let profiles = device.profiles.lock().unwrap();
     let response = match action {
@@ -166,7 +200,7 @@ async fn soap(
             format!("<SystemDateAndTime><UTCDateTime><Time><Hour>{}</Hour><Minute>{}</Minute><Second>{}</Second></Time><Date><Year>{}</Year><Month>{}</Month><Day>{}</Day></Date></UTCDateTime></SystemDateAndTime>",
                 now.hour(), now.minute(), now.second(), now.year(), u8::from(now.month()), now.day())
         }
-        "GetDeviceInformation" => "<Manufacturer>Fixture</Manufacturer><Model>IPC</Model><FirmwareVersion>1</FirmwareVersion><SerialNumber>test-only</SerialNumber>".to_owned(),
+        "GetDeviceInformation" => format!("<Manufacturer>Fixture</Manufacturer><Model>IPC</Model><FirmwareVersion>1</FirmwareVersion><SerialNumber>{}</SerialNumber>", device.origin),
         "GetServices" => format!("<Service><Namespace>{names}</Namespace><XAddr>{}/media</XAddr></Service>", device.origin),
         "GetProfiles" => {
             let mut result = String::new();

@@ -39,6 +39,7 @@ struct StoreInner {
     command_ids: HashMap<String, i64>,
     integration_delivery_keys: HashMap<(String, String), i64>,
     playback_tickets: HashMap<String, PlaybackTicketRecord>,
+    revoked_onvif_subscriptions: HashMap<(String, String), i64>,
     stream_session_owners: HashMap<String, StreamSessionOwnerRecord>,
     stream_input_owners: HashMap<String, StreamSessionOwnerRecord>,
     broadcast_operations: HashMap<String, BroadcastOperationRecord>,
@@ -290,6 +291,41 @@ impl InMemoryGuardStore {
             .insert(ticket.token.clone(), ticket);
     }
 
+    pub fn insert_onvif_playback_ticket(&self, ticket: PlaybackTicketRecord, now: i64) -> bool {
+        let mut inner = self.inner.write();
+        inner
+            .revoked_onvif_subscriptions
+            .retain(|_, expires| *expires > now);
+        if ticket.expires_at_ms <= now
+            || inner
+                .revoked_onvif_subscriptions
+                .contains_key(&(ticket.stream_id.clone(), ticket.subscription_id.clone()))
+        {
+            return false;
+        }
+        inner.playback_tickets.insert(ticket.token.clone(), ticket);
+        true
+    }
+
+    pub fn revoke_onvif_subscription_tickets(
+        &self,
+        stream_id: &str,
+        subscription_id: &str,
+        now: i64,
+    ) {
+        let mut inner = self.inner.write();
+        inner
+            .revoked_onvif_subscriptions
+            .retain(|_, expires| *expires > now);
+        inner.revoked_onvif_subscriptions.insert(
+            (stream_id.to_owned(), subscription_id.to_owned()),
+            now + 120_000,
+        );
+        inner.playback_tickets.retain(|_, ticket| {
+            ticket.stream_id != stream_id || ticket.subscription_id != subscription_id
+        });
+    }
+
     pub fn get_playback_ticket(&self, token: &str) -> Option<PlaybackTicketRecord> {
         self.inner.read().playback_tickets.get(token).cloned()
     }
@@ -386,8 +422,8 @@ impl InMemoryGuardStore {
                 && ticket.subscription_id == subscription_id
                 && ticket.expires_at_ms > now
         }) {
-            ticket.expires_at_ms = expires;
-            ticket.absolute_expires_at_ms = expires;
+            ticket.expires_at_ms = ticket.expires_at_ms.max(expires);
+            ticket.absolute_expires_at_ms = ticket.absolute_expires_at_ms.max(expires);
         }
     }
 

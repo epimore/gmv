@@ -89,7 +89,7 @@ server:
 
 在 ONVIF 页面展开设备，选中通道和档位后点击“实时预览”。相同档位的订阅共享该设备的一个 RTSP 上游，最后一个消费者停止后关闭上游和租约。停止接口的 `device_teardown` 为 `unconfirmed` 时，本地连接已关闭，设备端未确认 TEARDOWN。
 
-历史档位跨源移动需由管理员核对设备配置后，对 `/api/v2/onvif/session-nodes/{node_id}/devices/{device_id}/refresh` 发出 POST。请求同时携带当前 `expected_revision` 与 `confirm_rebind`，并明确填写 `profile_id`、`previous_channel_id`、`new_channel_id`。
+历史档位跨源移动需由管理员核对设备配置后，对 `/api/v2/onvif/session-nodes/{node_id}/devices/{device_id}/refresh` 发出 POST。请求同时携带当前 `expected_revision` 与完整的 `confirm_rebinds` 数组。每项填写 `profile_id`、`previous_channel_id`、`new_channel_id`。冲突响应在 `details.changes` 中返回待确认集合的 JSON 字符串。已有的 `confirm_rebind` 字段可用于单项确认，两种字段只能使用一种。
 
 第三方集成选 HTTP 时，通过 `/openapi/v1/onvif/session-nodes/{node_id}/live` 申请订阅。请求使用既有 HMAC 签名和 `X-GMV-Request-ID`，指定设备、通道、档位、目录修订和订阅 UUID。只有持有者可续持、管理输出或释放订阅。
 
@@ -111,6 +111,7 @@ server:
 cargo test -p gmv-session-onvif -p gmv-protocol
 cargo build -p gmv-session-onvif -p gmv-guard-server -p gmv-stream
 cargo test -p gmv-session-onvif --test process_smoke onvif_catalog -- --ignored --nocapture
+cargo test -p gmv-session-onvif --test process_smoke onvif_mqtt -- --ignored --nocapture
 (cd guard/ui && pnpm build)
 GMV_ONVIF_ISOLATED=1 GMV_ONVIF_BROWSER=1 GMV_ONVIF_RECOVERY=1 \
   GMV_ONVIF_EXPIRY=1 GMV_ONVIF_B_FRAMES=2 \
@@ -119,6 +120,10 @@ GMV_ONVIF_ISOLATED=1 GMV_ONVIF_BROWSER=1 GMV_ONVIF_RECOVERY=1 \
 ```
 
 `GMV_ONVIF_ISOLATED=1` 通过 Linux 的 `unshare`、`nsenter` 和 `ip` 在独立命名空间中配置 veth，并为模拟设备分配测试网段地址。默认在回环网络运行。使用 `GMV_ONVIF_LEGACY_MD5=1` 可验证显式启用的旧设备兼容策略。
+
+MQTT 联调需要本机 `mosquitto`，测试单独启动 Broker 和 Guard 数据库。通过真实 FLV、fMP4 响应体核对主动释放、自然到期和独立关闭输出，要求被撤权订阅在 5 秒内结束响应。同步验证旧 HLS、LL-HLS 播放列表、初始化片段和分片请求被拒绝，以及另一订阅和共享 RTSP 连接仍然可用。
+
+业务应用选择 MQTT 后，命令 payload 带 `protocol: "onvif"` 与 `session_node_id`。`stream.start` 的 target 为设备 ID，payload 同时填写订阅 UUID、通道、档位和目录修订。后续 `stream.renew`、`stream.output.create/list/close` 和 `stream.release` 使用订阅 UUID 作为 target。创建输出填写 `output_type`，关闭输出填写 `output_id`。按返回的 `expires_at_ms` 续持该订阅。
 
 真机复核请分别连接 Media1 IPC 和 Media2 多通道 NVR，记录型号、固件、发现网卡、认证方式、各通道实际首帧和租约释放结果。删掉一个测试档位后刷新并核对修订，断开设备网络确认目录保留上次可信映射。逐轨校验当前支持获准聚合 URI 下同主机、端口和查询参数的直接子路径。使用其他控制 URI 结构的设备需单独核对互通性。
 

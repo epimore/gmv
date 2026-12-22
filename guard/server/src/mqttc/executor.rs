@@ -35,6 +35,7 @@ pub struct MqttCommandExecutor {
     result_outbox: Option<(OutboxRepository, HashMap<String, String>)>,
     result_integrations: Option<IntegrationRepository>,
     media_https_http2_verified: bool,
+    onvif: Option<crate::api::v2::http::onvif::CatalogConnection>,
 }
 
 impl MqttCommandExecutor {
@@ -48,11 +49,20 @@ impl MqttCommandExecutor {
             result_outbox: None,
             result_integrations: None,
             media_https_http2_verified: false,
+            onvif: None,
         }
     }
 
     pub fn with_auth(mut self, auth: AuthState) -> Self {
         self.auth = Some(auth);
+        self
+    }
+
+    pub fn with_onvif(
+        mut self,
+        connection: Option<crate::api::v2::http::onvif::CatalogConnection>,
+    ) -> Self {
+        self.onvif = connection;
         self
     }
 
@@ -88,8 +98,28 @@ impl MqttCommandExecutor {
         };
         let operation = self
             .operations
-            .start(command.operation_request(requested_by))?;
+            .start(command.operation_request(requested_by.clone()))?;
         let result: GuardResult<Value> = async {
+            if matches!(
+                command.action.as_str(),
+                "stream.start"
+                    | "stream.renew"
+                    | "stream.release"
+                    | "stream.output.create"
+                    | "stream.output.list"
+                    | "stream.output.close"
+            ) && (command.payload.get("protocol").is_some()
+                || command.action.as_str() == "stream.renew")
+            {
+                return crate::api::v2::http::onvif::live::execute_mqtt(
+                    self.onvif.clone(),
+                    self.store.clone(),
+                    self.auth.as_ref(),
+                    &command,
+                    requested_by,
+                )
+                .await;
+            }
             match command.action {
                 CommandAction::StreamStart => {
                     let device_id = payload_string(&command.payload, "device_id")
@@ -381,6 +411,11 @@ impl MqttCommandExecutor {
             }
             "stream.output.list" => {
                 let stream_id = command_target_or_payload(command, "stream_id")?;
+                if stream_id.starts_with("onvif-") {
+                    return Err(GuardError::InvalidIdentity(
+                        "ONVIF outputs require a subscription".to_owned(),
+                    ));
+                }
                 self.control
                     .list_stream_outputs(&stream_id)
                     .await
@@ -408,6 +443,11 @@ impl MqttCommandExecutor {
             }
             "stream.output.close" => {
                 let stream_id = required_payload_string(&command.payload, "stream_id")?;
+                if stream_id.starts_with("onvif-") {
+                    return Err(GuardError::InvalidIdentity(
+                        "ONVIF outputs require a subscription".to_owned(),
+                    ));
+                }
                 let output_id = command_target_or_payload(command, "output_id")?;
                 let closed = self
                     .control

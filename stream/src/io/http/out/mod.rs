@@ -19,6 +19,7 @@ use std::process::id;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 mod dash;
 mod flv;
@@ -58,7 +59,7 @@ async fn handler(
                     };
                     hls::m3u8_handler(id, token, addr, &map, profile).await
                 }
-                "hmp4" => hls::init_mp4_handler(id, token, &map).await,
+                "hmp4" => hls::init_mp4_handler(id, token, addr, &map).await,
                 "m4s"
                     if id.rsplit_once("-part-").is_some_and(|(_, suffix)| {
                         suffix.split_once('-').is_some_and(|(segment, part)| {
@@ -68,7 +69,7 @@ async fn handler(
                         .rsplit_once('-')
                         .is_some_and(|(_, sequence)| sequence.parse::<u64>().is_ok()) =>
                 {
-                    hls::segment_mp4_handler(id, token).await
+                    hls::segment_mp4_handler(id, token, addr).await
                 }
                 "mp4" => {
                     crate::io::local::mp4::serve_completed(
@@ -104,6 +105,55 @@ async fn handler(
                     dash::segment(id, token, addr).await
                 }
                 _ => res_404(),
+            }
+        }
+    }
+}
+
+struct PullPlayback {
+    stream_id: Arc<str>,
+    token: Arc<str>,
+    peer: String,
+    output: OutputEnum,
+}
+
+impl PullPlayback {
+    fn for_input(
+        stream_id: &Arc<str>,
+        token: &Arc<str>,
+        addr: SocketAddr,
+        output: OutputEnum,
+    ) -> Option<Self> {
+        Register::is_pull_input(stream_id).then(|| Self {
+            stream_id: stream_id.clone(),
+            token: token.clone(),
+            peer: addr.to_string(),
+            output,
+        })
+    }
+
+    async fn check(&self) -> bool {
+        base::tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::guard_integration::check_playback(
+                &self.stream_id,
+                &self.token,
+                Some(&self.peer),
+                &format!("{:?}", self.output),
+            ),
+        )
+        .await
+        .unwrap_or(false)
+    }
+
+    async fn revoked(playback: Option<Self>) {
+        let Some(playback) = playback else {
+            return std::future::pending::<()>().await;
+        };
+        loop {
+            base::tokio::time::sleep(Duration::from_secs(2)).await;
+            if !playback.check().await {
+                return;
             }
         }
     }

@@ -157,7 +157,7 @@ async fn deleted_profile_binding_survives_restart_and_requires_exact_confirmatio
         new_channel_id: "source-b".to_string(),
     };
     let updated = catalog
-        .refresh_confirmed(&record, address, inventory(moved), Some(&confirmation))
+        .refresh_confirmed(&record, address, inventory(moved), &[confirmation])
         .await
         .unwrap();
     assert_eq!(updated.revision, removed.revision + 1);
@@ -170,4 +170,81 @@ async fn deleted_profile_binding_survives_restart_and_requires_exact_confirmatio
             .code(),
         tonic::Code::Aborted
     );
+}
+
+#[tokio::test]
+async fn profile_rebind_requires_the_complete_set_after_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("catalog.sqlite");
+    let address = "http://192.0.2.10/onvif/device_service";
+    let catalog = Catalog::open(&path).await.unwrap();
+    let original = catalog
+        .enroll(
+            address,
+            "fixture",
+            inventory(&[("source-a", &["a", "b"]), ("source-b", &["c"])]),
+        )
+        .await
+        .unwrap();
+    let record = catalog.get(&original.device_id).await.unwrap();
+    let removed = catalog
+        .refresh(
+            &record,
+            address,
+            inventory(&[("source-a", &["b"]), ("source-b", &["c"])]),
+        )
+        .await
+        .unwrap();
+    drop(catalog);
+
+    let catalog = Catalog::open(&path).await.unwrap();
+    let record = catalog.get(&original.device_id).await.unwrap();
+    let moved = &[("source-b", &["c", "b", "a"][..])];
+    let changes = ["a", "b"].map(|profile_id| ProfileRebind {
+        profile_id: profile_id.to_owned(),
+        previous_channel_id: "source-a".to_owned(),
+        new_channel_id: "source-b".to_owned(),
+    });
+    let mut wrong = changes.clone();
+    wrong[1].previous_channel_id = "different-source".to_owned();
+    let duplicate = [changes[0].clone(), changes[0].clone()];
+    let mut extra = changes.to_vec();
+    extra.push(ProfileRebind {
+        profile_id: "c".to_owned(),
+        previous_channel_id: "source-a".to_owned(),
+        new_channel_id: "source-b".to_owned(),
+    });
+    for confirmation in [&[][..], &changes[..1], &wrong, &duplicate, &extra] {
+        let rejected = catalog
+            .refresh_confirmed(&record, address, inventory(moved), confirmation)
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            ProfileRebindSet::decode(rejected.details())
+                .unwrap()
+                .changes,
+            changes
+        );
+        assert_eq!(
+            catalog.get(&original.device_id).await.unwrap().snapshot,
+            removed
+        );
+    }
+    let [first, second] = changes;
+    let updated = catalog
+        .refresh_confirmed(&record, address, inventory(moved), &[second, first])
+        .await
+        .unwrap();
+    assert_eq!(updated.revision, removed.revision + 1);
+    drop(catalog);
+
+    let catalog = Catalog::open(&path).await.unwrap();
+    let record = catalog.get(&original.device_id).await.unwrap();
+    assert_eq!(record.snapshot, updated);
+    let verified = catalog
+        .refresh(&record, address, inventory(moved))
+        .await
+        .unwrap();
+    assert_eq!(verified.revision, updated.revision);
 }

@@ -8,6 +8,7 @@ use gmv_protocol::guard::v1::{
     AllocateStreamRequest, AllocateStreamResponse, CheckPlaybackRequest, CheckPlaybackResponse,
     LeaseRequest as ProtoLeaseRequest, LeaseResponse, LeaseState as ProtoLeaseState,
     QueryNodeRequest, QueryNodeResponse, QueryRouteRequest, QueryRouteResponse,
+    RevokeOnvifSubscriptionTicketsRequest, RevokeOnvifSubscriptionTicketsResponse,
     RouteState as ProtoRouteState,
 };
 use gmv_protocol::stream::v1::{
@@ -314,6 +315,46 @@ impl GuardControl for GuardControlRpc {
         debug!("guard_control.release_lease, req:{request:?}");
         self.transition_lease(request, LeaseTransition::Release)
             .await
+    }
+
+    async fn revoke_onvif_subscription_tickets(
+        &self,
+        request: Request<RevokeOnvifSubscriptionTicketsRequest>,
+    ) -> Result<Response<RevokeOnvifSubscriptionTicketsResponse>, Status> {
+        let request = request.into_inner();
+        let allocation = request
+            .allocation
+            .ok_or_else(|| Status::invalid_argument("ONVIF allocation binding is required"))?;
+        let stream_uuid = request
+            .stream_id
+            .strip_prefix("onvif-")
+            .and_then(|id| Uuid::parse_str(id).ok());
+        if stream_uuid.is_none()
+            || Uuid::parse_str(&request.subscription_id).is_err()
+            || allocation.lease_id != format!("lease-{}", request.stream_id)
+            || allocation.route_id != format!("route-{}", request.stream_id)
+            || allocation.expected_instance_id.is_empty()
+        {
+            return Err(Status::invalid_argument(
+                "invalid ONVIF subscription binding",
+            ));
+        }
+        if let Some(lease) = self.store.get_lease(&allocation.lease_id)
+            && (lease.stream_type != "onvif.pull.tcp"
+                || lease.route_id != allocation.route_id
+                || lease.resource_id != request.stream_id
+                || lease.instance_id != allocation.expected_instance_id)
+        {
+            return Err(Status::failed_precondition(
+                "ONVIF allocation ownership changed",
+            ));
+        }
+        self.store.revoke_onvif_subscription_tickets(
+            &request.stream_id,
+            &request.subscription_id,
+            now_ms(),
+        );
+        Ok(Response::new(RevokeOnvifSubscriptionTicketsResponse {}))
     }
 
     async fn query_node(

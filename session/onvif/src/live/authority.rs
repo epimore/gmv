@@ -85,7 +85,7 @@ impl Live {
         }
         let input = self.input(&binding.stream_id).await?;
         if input.binding.as_ref() != Some(binding)
-            || !(matches!(input.state, 1 | 2) && input.expires > now_ms()
+            || !(matches!(input.state, 1 | 2) && input.shared_expires > now_ms()
                 || closing && input.state == 5)
         {
             return Err(deny());

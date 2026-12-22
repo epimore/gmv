@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 
+#[path = "process_smoke/mqtt.rs"]
+mod mqtt;
 #[path = "process_smoke/rtsp.rs"]
 mod rtsp;
 #[path = "process_smoke/soap.rs"]
@@ -305,6 +307,10 @@ async fn live(deployment: &Deployment<'_>, codec: Codec) -> Result<()> {
         (session, stream) = recovery(deployment, &live, &primary, session, stream).await?;
         verify_artifacts(deployment, &primary)?;
     }
+    if codec == Codec::H264 && enabled("GMV_ONVIF_EXPIRY") {
+        session = expired_hold(deployment, &live, &primary, session).await?;
+        independent_devices(deployment, &live, primary.uri()).await?;
+    }
     stream.stop().await?;
     session.stop().await?;
     guard.stop().await?;
@@ -437,6 +443,48 @@ async fn verify_profile_changes(live: &Live<'_>, fixture: &Soap) -> Result<()> {
             .post_status(&format!("{PREFIX}/live"), selection)
             .await?,
         StatusCode::NOT_FOUND
+    );
+    fixture.move_profiles(2);
+    let revision = &changed["revision"];
+    let batch = ["profile-1", "profile-3"].map(|profile_id| json!({
+        "profile_id": profile_id, "previous_channel_id": "sensor-1", "new_channel_id": "sensor-2"
+    }));
+    for confirmation in [&[][..], &batch[..1]] {
+        assert_eq!(
+            live.guard
+                .post_status(
+                    &refresh,
+                    json!({
+                        "expected_revision": revision, "confirm_rebinds": confirmation
+                    })
+                )
+                .await?,
+            StatusCode::CONFLICT
+        );
+    }
+    let committed = live
+        .guard
+        .post(
+            &refresh,
+            json!({
+                "expected_revision": revision, "confirm_rebinds": batch
+            }),
+        )
+        .await?;
+    assert_eq!(
+        committed["revision"].as_i64().unwrap(),
+        revision.as_i64().unwrap() + 1
+    );
+    assert_eq!(committed["channels"][0]["channel_id"], "sensor-2");
+    assert_eq!(
+        committed["channels"][0]["profiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    println!(
+        "Media2 batch rebind rejected partial confirmation and committed both mappings together"
     );
     Ok(())
 }
@@ -596,22 +644,25 @@ async fn signed_routes(live: &Live<'_>, stream: &str) -> Result<()> {
     assert_eq!(held["stream_id"], stream);
     assert!(held["output"].is_null());
     assert_eq!(
-        signed(path.clone(), Some(selection), operation).await?,
+        signed(path.clone(), Some(selection.clone()), operation.clone()).await?,
         held
     );
-    let subscription = format!("{path}/{subscription}");
-    let outputs = format!("{subscription}/outputs");
+    let subscription_path = format!("{path}/{subscription}");
+    let outputs = format!("{subscription_path}/outputs");
     assert_eq!(
         signed(outputs.clone(), None, String::new()).await?,
         json!([])
     );
     let opened = signed(
-        format!("{subscription}/renew"),
+        format!("{subscription_path}/renew"),
         Some(json!({"open_output": true})),
         id(),
     )
     .await?;
     let listed = signed(outputs.clone(), None, String::new()).await?;
+    let replayed = signed(path, Some(selection), operation).await?;
+    assert_eq!(replayed["expires_at_ms"], opened["expires_at_ms"]);
+    assert_eq!(replayed["subscription_id"], subscription);
     assert_eq!(opened["output"]["output_type"], "fmp4");
     assert_eq!(listed.as_array().unwrap().len(), 1);
     assert_eq!(listed[0]["output_id"], opened["output"]["output_id"]);
@@ -627,7 +678,7 @@ async fn signed_routes(live: &Live<'_>, stream: &str) -> Result<()> {
     );
     assert_eq!(signed(outputs, None, String::new()).await?, json!([]));
     assert_eq!(
-        signed(format!("{subscription}/stop"), Some(json!({})), id()).await?["state"],
+        signed(format!("{subscription_path}/stop"), Some(json!({})), id()).await?["state"],
         "stopped"
     );
     println!("Signed HTTP: input-only hold, replay, output create/list/close and release passed");
@@ -768,9 +819,6 @@ async fn recovery(
         "Fault injection: Stream restart retired the old lease ({state}) and released the new lease"
     );
 
-    if enabled("GMV_ONVIF_EXPIRY") {
-        expired_hold(live, camera).await?;
-    }
     Ok((session, stream))
 }
 
@@ -853,6 +901,17 @@ async fn acquire(
     certificate: &str,
     connection: PullConnection,
 ) -> Result<Code> {
+    let mut authority = PullAuthorityClient::new(session_channel(deployment, certificate).await?);
+    Ok(authority
+        .acquire_target(connection)
+        .await
+        .map_or_else(|error| error.code(), |_| Code::Ok))
+}
+
+async fn session_channel(
+    deployment: &Deployment<'_>,
+    certificate: &str,
+) -> Result<tonic::transport::Channel> {
     let directory = deployment.directory.path();
     let mut config = RpcChannelConfig::new(&deployment.session_endpoint);
     config.tls = Some(
@@ -864,48 +923,399 @@ async fn acquire(
         })
         .map_err(|_| anyhow::anyhow!("load test client TLS"))?,
     );
-    let mut authority = PullAuthorityClient::new(
-        base_rpc::connect_channel(&config)
-            .await
-            .map_err(|_| anyhow::anyhow!("connect test authority"))?,
-    );
-    Ok(authority
-        .acquire_target(connection)
+    base_rpc::connect_channel(&config)
         .await
-        .map_or_else(|error| error.code(), |_| Code::Ok))
+        .map_err(|_| anyhow::anyhow!("connect test Session"))
 }
 
-async fn expired_hold(live: &Live<'_>, camera: &Camera) -> Result<()> {
+async fn expired_hold(
+    deployment: &Deployment<'_>,
+    live: &Live<'_>,
+    camera: &Camera,
+    session: Daemon,
+) -> Result<Daemon> {
+    use gmv_protocol::stream::v1::{
+        GetPlaybackEndpointsRequest, stream_control_client::StreamControlClient,
+    };
+    let mut stream = StreamControlClient::connect(deployment.stream_rpc.clone()).await?;
     let (expired, held) = (id(), id());
     live.start(&expired, 1, 1).await?;
-    live.start(&held, 1, 1).await?;
-    let last = live.ready(&expired, |_| true, false).await?;
+    live.ready(&expired, |_| true, false).await?;
+    let owner = live.renew(&expired, true).await?;
+    let db = open_live_db(deployment).await?;
+    inject_lost_release_confirmation(&db, &expired).await?;
+    let old_deadline = owner["expires_at_ms"].as_i64().unwrap();
+    let endpoint = field(&owner["output"], "endpoint");
+    let stream_id = field(&owner, "stream_id");
+
+    sleep(Duration::from_secs(10)).await;
+    let other = live.start(&held, 1, 1).await?;
+    assert_eq!(other["stream_id"], stream_id);
+    assert!(other["expires_at_ms"].as_i64().unwrap() - old_deadline >= 9_000);
+    assert_eq!(
+        live.start(&expired, 1, 1).await?["expires_at_ms"],
+        old_deadline
+    );
+    verify_subscription_deadlines(deployment, live, &expired, &held, old_deadline).await?;
     let connected = camera.count("connected");
-    let deadline = Instant::now() + Duration::from_secs(52);
-    while Instant::now() < deadline {
-        let current = live.renew(&held, false).await?;
-        assert_eq!(current["stream_id"], last["stream_id"]);
-        assert_eq!(current["state"], "ready");
-        sleep(Duration::from_secs(2)).await;
-    }
+
+    let other = live.renew(&held, true).await?;
+    let query = GetPlaybackEndpointsRequest {
+        stream_id: stream_id.to_owned(),
+    };
+    assert_eq!(
+        stream
+            .get_playback_endpoints(query.clone())
+            .await?
+            .into_inner()
+            .outputs
+            .len(),
+        2
+    );
+    wait_for_expired_output(
+        live,
+        &held,
+        field(&other["output"], "endpoint"),
+        &mut stream,
+        &query,
+    )
+    .await?;
     assert_eq!(
         live.guard
             .post_status(&format!("{PREFIX}/live/{expired}/renew"), json!({}))
             .await?,
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    assert!(live.guard.media(endpoint).await?.status().is_client_error());
+    let output_id = field(&other["output"], "output_id");
+    assert_eq!(
+        live.guard
+            .post(
+                &format!("{PREFIX}/live/{held}/outputs/{output_id}/close"),
+                json!({}),
+            )
+            .await?["closed"],
+        true
+    );
+    let reopened = live.renew(&held, true).await?;
+    let next = id();
+    live.start(&next, 1, 1).await?;
+    live.renew(&next, true).await?;
+    assert_eq!(
+        stream
+            .get_playback_endpoints(query.clone())
+            .await?
+            .into_inner()
+            .outputs
+            .len(),
+        2
+    );
+    sqlx::query("UPDATE onvif_hold SET expires = CAST(unixepoch('subsec') * 1000 AS INTEGER) + 1500 WHERE id = ?")
+        .bind(&next).execute(&db).await?;
+    wait_for_expired_output(
+        live,
+        &held,
+        field(&reopened["output"], "endpoint"),
+        &mut stream,
+        &query,
+    )
+    .await?;
     assert_eq!(camera.count("connected"), connected);
     assert_eq!(camera.count("connected") - camera.count("disconnected"), 1);
-    assert_eq!(live.stop(&held).await?["device_teardown"], "confirmed");
-    assert_eq!(camera.count("connected"), camera.count("disconnected"));
+    recover_release(
+        deployment,
+        live,
+        camera,
+        session,
+        &db,
+        (&expired, &held, stream_id),
+    )
+    .await
+}
+
+async fn inject_lost_release_confirmation(db: &sqlx::SqlitePool, subscription: &str) -> Result<()> {
+    sqlx::raw_sql(
+        "CREATE TABLE test_lost_confirmation (id TEXT PRIMARY KEY);
+         CREATE TRIGGER lose_release_confirmation BEFORE INSERT ON onvif_hold_released
+         WHEN NEW.subscription_id IN (SELECT id FROM test_lost_confirmation)
+         BEGIN SELECT RAISE(ABORT, 'injected confirmation loss'); END;",
+    )
+    .execute(db)
+    .await?;
+    sqlx::query("INSERT INTO test_lost_confirmation (id) VALUES (?)")
+        .bind(subscription)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+async fn verify_subscription_deadlines(
+    deployment: &Deployment<'_>,
+    live: &Live<'_>,
+    expired: &str,
+    held: &str,
+    old_deadline: i64,
+) -> Result<()> {
+    let nodes = live.guard.get("/api/v2/nodes").await?;
+    let instance = nodes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["node_id"] == "camera-lab")
+        .context("missing ONVIF Session")?;
+    let mut query_a = tonic::Request::new(gmv_protocol::session::onvif::v1::SubscriptionRequest {
+        subscription_id: expired.to_owned(),
+        consumer_id: ADMIN.to_owned(),
+    });
+    query_a.metadata_mut().insert(
+        "x-gmv-onvif-instance",
+        field(instance, "instance_id").parse()?,
+    );
+    let mut session_client =
+        gmv_protocol::session::onvif::v1::onvif_live_client::OnvifLiveClient::new(
+            session_channel(deployment, "guard").await?,
+        );
     assert_eq!(
-        live.lease_state(field(&last, "stream_id")).await?,
+        session_client
+            .query_live(query_a)
+            .await?
+            .into_inner()
+            .expires_at_epoch_ms,
+        old_deadline
+    );
+    let (renewed_a, renewed_b) =
+        tokio::try_join!(live.renew(expired, false), live.renew(held, false))?;
+    assert_eq!(
+        live.start(expired, 1, 1).await?["expires_at_ms"],
+        renewed_a["expires_at_ms"]
+    );
+    assert_eq!(
+        live.start(held, 1, 1).await?["expires_at_ms"],
+        renewed_b["expires_at_ms"]
+    );
+    Ok(())
+}
+
+type StreamClient =
+    gmv_protocol::stream::v1::stream_control_client::StreamControlClient<tonic::transport::Channel>;
+
+async fn wait_for_expired_output(
+    live: &Live<'_>,
+    held: &str,
+    endpoint: &str,
+    stream: &mut StreamClient,
+    query: &gmv_protocol::stream::v1::GetPlaybackEndpointsRequest,
+) -> Result<()> {
+    let mut media = live
+        .guard
+        .media_for(endpoint, Duration::from_secs(65))
+        .await?;
+    assert_eq!(media.status(), StatusCode::OK);
+    let read = async {
+        while media
+            .chunk()
+            .await
+            .map_err(|_| anyhow::anyhow!("remaining subscription media read failed"))?
+            .is_some()
+        {}
+        bail!("remaining subscription lost media during expiry")
+    };
+    let poll = async {
+        let deadline = Instant::now() + Duration::from_secs(55);
+        loop {
+            let outputs = stream
+                .get_playback_endpoints(query.clone())
+                .await?
+                .into_inner()
+                .outputs;
+            if outputs.len() == 1 {
+                assert_eq!(outputs[0].subscription_id, held);
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "Stream listed {} outputs after expiry",
+                outputs.len()
+            );
+            let current = live.renew(held, false).await?;
+            assert_eq!(current["stream_id"], query.stream_id);
+            assert_eq!(current["state"], "ready");
+            sleep(Duration::from_secs(2)).await;
+        }
+        Ok(())
+    };
+    tokio::select! {
+        result = poll => result,
+        result = read => result,
+    }
+}
+
+async fn recover_release(
+    deployment: &Deployment<'_>,
+    live: &Live<'_>,
+    camera: &Camera,
+    session: Daemon,
+    db: &sqlx::SqlitePool,
+    subscriptions: (&str, &str, &str),
+) -> Result<Daemon> {
+    use gmv_protocol::stream::v1::GetPlaybackEndpointsRequest;
+    let (expired, held, stream_id) = subscriptions;
+    let mut stream = StreamClient::connect(deployment.stream_rpc.clone()).await?;
+    let reconciled = || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM onvif_hold_released WHERE subscription_id = ?)",
+        )
+        .bind(expired)
+        .fetch_one(db)
+        .await
+    };
+    assert!(!reconciled().await?);
+    session.stop().await?;
+    sqlx::query("DROP TRIGGER lose_release_confirmation")
+        .execute(db)
+        .await?;
+    let session = deployment.start_session()?;
+    let recovered = live
+        .ready(held, |reply| reply["stream_id"] != stream_id, true)
+        .await?;
+    timeout(Duration::from_secs(10), async {
+        while !reconciled().await? {
+            sleep(Duration::from_millis(100)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let retired = stream
+        .get_playback_endpoints(GetPlaybackEndpointsRequest {
+            stream_id: stream_id.to_owned(),
+        })
+        .await?
+        .into_inner();
+    assert_eq!(retired.outputs.len(), 0);
+    assert_eq!(live.stop(held).await?["device_teardown"], "confirmed");
+    assert_eq!(camera.count("connected"), camera.count("disconnected"));
+    assert_eq!(live.lease_state(stream_id).await?, "released");
+    assert_eq!(
+        live.lease_state(field(&recovered, "stream_id")).await?,
         "released"
     );
     println!(
-        "Fault injection: expired subscriber fenced, input-only hold survived idle, last release closed lease"
+        "Staggered expiry reclaimed the old output; Session reconciled lost release confirmation after restart"
+    );
+    Ok(session)
+}
+
+async fn independent_devices(
+    deployment: &Deployment<'_>,
+    live: &Live<'_>,
+    uri: &str,
+) -> Result<()> {
+    let make_soap = || {
+        Soap::start(
+            deployment.network.camera,
+            &deployment.device_password,
+            false,
+            vec![Profile {
+                id: 1,
+                source: 1,
+                codec: "H264",
+                uri: uri.to_owned(),
+            }],
+        )
+    };
+    let (soap_a, soap_b, soap_d) = tokio::try_join!(make_soap(), make_soap(), make_soap())?;
+    let (a, b, d) = tokio::try_join!(
+        enroll(live.guard, &soap_a.address),
+        enroll(live.guard, &soap_b.address),
+        enroll(live.guard, &soap_d.address),
+    )?;
+    let [a, b, d] = [a, b, d].map(|device| Live {
+        guard: live.guard,
+        device,
+    });
+    let (hold_a, hold_b, hold_c, hold_d, expiring_d, remaining_d) =
+        (id(), id(), id(), id(), id(), id());
+    let d_input = d.start(&hold_d, 1, 1).await?;
+    d.ready(&hold_d, |_| true, false).await?;
+    assert_eq!(
+        d.start(&expiring_d, 1, 1).await?["stream_id"],
+        d_input["stream_id"]
+    );
+    assert_eq!(
+        d.start(&remaining_d, 1, 1).await?["stream_id"],
+        d_input["stream_id"]
+    );
+    live.start(&hold_c, 1, 1).await?;
+    live.ready(&hold_c, |_| true, false).await?;
+
+    let db = open_live_db(deployment).await?;
+    soap_a.block_stream_uri();
+    let start_a = a.start(&hold_a, 1, 1);
+    tokio::pin!(start_a);
+    timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            () = soap_a.stream_uri_entered() => Ok(()),
+            result = &mut start_a => bail!("blocked SOAP returned before release: {result:?}"),
+        }
+    })
+    .await??;
+    let other_devices = async {
+        sqlx::query("UPDATE onvif_hold SET expires = CAST(unixepoch('subsec') * 1000 AS INTEGER) + 100 WHERE id = ?")
+            .bind(&expiring_d).execute(&db).await?;
+        let (started, renewed, stopped) = tokio::try_join!(
+            b.start(&hold_b, 1, 1),
+            live.renew(&hold_c, false),
+            d.stop(&hold_d),
+        )?;
+        assert_eq!(renewed["state"], "ready");
+        assert_eq!(stopped["state"], "stopped");
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM onvif_hold_released WHERE subscription_id = ?)",
+        )
+        .bind(&expiring_d)
+        .fetch_one(&db)
+        .await?
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, anyhow::Error>(started)
+    };
+    timeout(Duration::from_secs(8), async {
+        tokio::select! {
+            result = other_devices => result,
+            result = &mut start_a => bail!("blocked SOAP returned before other devices finished: {result:?}"),
+        }
+    }).await??;
+    soap_a.resume_stream_uri();
+    start_a.await?;
+    a.ready(&hold_a, |_| true, false).await?;
+    b.ready(&hold_b, |_| true, false).await?;
+    for (device, hold) in [
+        (&a, &hold_a),
+        (&b, &hold_b),
+        (live, &hold_c),
+        (&d, &remaining_d),
+    ] {
+        assert_eq!(device.stop(hold).await?["state"], "stopped");
+    }
+    assert_eq!(
+        d.lease_state(field(&d_input, "stream_id")).await?,
+        "released"
+    );
+    println!(
+        "Blocked GetStreamUri on device A did not block B start, C renew or D stop and expiry"
     );
     Ok(())
+}
+
+async fn open_live_db(deployment: &Deployment<'_>) -> Result<sqlx::SqlitePool> {
+    Ok(SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            deployment.directory.path().join("onvif.db").display()
+        ))
+        .await?)
 }
 
 fn verify_artifacts(deployment: &Deployment<'_>, camera: &Camera) -> Result<()> {

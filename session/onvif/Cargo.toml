@@ -21,6 +21,7 @@ zeroize = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
 anyhow.workspace = true
+base_mqtt.workspace = true
 base64 = "0.22"
 hmac = "0.12"
 md-5 = "0.10"

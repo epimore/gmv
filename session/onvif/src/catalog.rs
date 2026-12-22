@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base_db::dbx::DatabasePoolConfig;
 use base_db::dbx::sqlitex::{SqliteConnectionConfig, build_sqlite_pool};
 use base_db::sqlx::{self, Row, Sqlite, SqlitePool, Transaction};
-use gmv_protocol::session::onvif::v1::{Device, ProfileRebind};
+use gmv_protocol::session::onvif::v1::{Device, ProfileRebind, ProfileRebindSet};
 use oxvif::DeviceInfo;
 use prost::Message as _;
 use tonic::Status;
@@ -74,7 +74,7 @@ impl Catalog {
             .await
             .map_err(db_error)?;
         for row in rows {
-            record_bindings(&mut tx, &decode(&row)?, None).await?;
+            record_bindings(&mut tx, &decode(&row)?, &[]).await?;
         }
         tx.commit().await.map_err(db_error)?;
         Ok(Self(pool))
@@ -145,7 +145,7 @@ impl Catalog {
         .execute(&mut *tx)
         .await
         .map_err(db_error)?;
-        record_bindings(&mut tx, &snapshot, None).await?;
+        record_bindings(&mut tx, &snapshot, &[]).await?;
         tx.commit().await.map_err(db_error)?;
         Ok(snapshot)
     }
@@ -194,7 +194,7 @@ impl Catalog {
         address: &str,
         inventory: Inventory,
     ) -> Result<Device, Status> {
-        self.refresh_confirmed(record, address, inventory, None)
+        self.refresh_confirmed(record, address, inventory, &[])
             .await
     }
 
@@ -203,7 +203,7 @@ impl Catalog {
         record: &Record,
         address: &str,
         inventory: Inventory,
-        confirm: Option<&ProfileRebind>,
+        confirm: &[ProfileRebind],
     ) -> Result<Device, Status> {
         record.verify_identity(&inventory.info)?;
         let mut tx = self
@@ -263,9 +263,9 @@ fn record(row: &sqlx::sqlite::SqliteRow) -> Result<Record, Status> {
 async fn record_bindings(
     tx: &mut Transaction<'_, Sqlite>,
     device: &Device,
-    confirm: Option<&ProfileRebind>,
+    confirm: &[ProfileRebind],
 ) -> Result<(), Status> {
-    let mut confirmed = false;
+    let mut changes = Vec::new();
     for channel in &device.channels {
         for profile in &channel.profiles {
             let previous: Option<String> = sqlx::query_scalar(
@@ -276,24 +276,11 @@ async fn record_bindings(
                 if previous == channel.channel_id {
                     continue;
                 }
-                if !confirm.is_some_and(|confirm| {
-                    confirm.profile_id == profile.profile_id
-                        && confirm.previous_channel_id == previous
-                        && confirm.new_channel_id == channel.channel_id
-                }) {
-                    return Err(Status::with_details(
-                        tonic::Code::FailedPrecondition,
-                        "ONVIF profile changed video source; explicit confirmation is required",
-                        ProfileRebind {
-                            profile_id: profile.profile_id.clone(),
-                            previous_channel_id: previous,
-                            new_channel_id: channel.channel_id.clone(),
-                        }
-                        .encode_to_vec()
-                        .into(),
-                    ));
-                }
-                confirmed = true;
+                changes.push(ProfileRebind {
+                    profile_id: profile.profile_id.clone(),
+                    previous_channel_id: previous,
+                    new_channel_id: channel.channel_id.clone(),
+                });
             }
             sqlx::query("INSERT INTO onvif_profile_binding (device_id, media_version, profile_id, channel_id) VALUES (?, ?, ?, ?)
                 ON CONFLICT (device_id, media_version, profile_id) DO UPDATE SET channel_id = excluded.channel_id")
@@ -301,9 +288,14 @@ async fn record_bindings(
                 .execute(&mut **tx).await.map_err(db_error)?;
         }
     }
-    if confirm.is_some() && !confirmed {
-        return Err(Status::failed_precondition(
-            "ONVIF profile confirmation does not match the device mapping",
+    changes.sort_unstable_by(|a, b| a.profile_id.cmp(&b.profile_id));
+    let mut supplied = confirm.to_vec();
+    supplied.sort_unstable_by(|a, b| a.profile_id.cmp(&b.profile_id));
+    if changes != supplied {
+        return Err(Status::with_details(
+            tonic::Code::FailedPrecondition,
+            "ONVIF profile confirmations must match the complete mapping change",
+            ProfileRebindSet { changes }.encode_to_vec().into(),
         ));
     }
     Ok(())

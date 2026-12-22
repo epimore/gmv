@@ -204,9 +204,9 @@ export const enrollOnvif = (node: string, address: string, reference: string) =>
   method: 'POST', body: JSON.stringify({ device_service_address: address, credential_ref: reference }),
 });
 export interface OnvifRebind { profile_id: string; previous_channel_id: string; new_channel_id: string }
-export const refreshOnvifDevice = (node: string, device: string, revision: number, confirmRebind?: OnvifRebind) => request<OnvifDevice>(
+export const refreshOnvifDevice = (node: string, device: string, revision: number, confirmRebinds?: OnvifRebind[]) => request<OnvifDevice>(
   onvifPath(node) + '/devices/' + encodeURIComponent(device) + '/refresh',
-  { method: 'POST', body: JSON.stringify({ expected_revision: revision, confirm_rebind: confirmRebind }) },
+  { method: 'POST', body: JSON.stringify({ expected_revision: revision, confirm_rebinds: confirmRebinds }) },
 );
 interface OnvifLiveReply {
   subscription_id: string; stream_id: string; stream_node_id: string;

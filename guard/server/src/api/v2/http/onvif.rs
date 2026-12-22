@@ -8,14 +8,14 @@ use base::serde_json::{Value, json};
 use base_rpc::{RpcChannelConfig, RpcClientTlsConfig, TlsFileConfig};
 use gmv_protocol::session::onvif::v1::{
     Device, DeviceRequest, DiscoverRequest, EnrollRequest, ListCredentialRefsRequest,
-    ListDevicesRequest, MediaVersion, ProfileRebind, RefreshRequest,
+    ListDevicesRequest, MediaVersion, ProfileRebind, ProfileRebindSet, RefreshRequest,
     onvif_catalog_client::OnvifCatalogClient,
 };
 use prost::Message as _;
 use tonic::Request;
 use tonic::transport::Channel;
 
-mod live;
+pub(crate) mod live;
 
 use super::{
     HeaderMap, HttpError, HttpState, Json, Role, Router, StatusCode, require_role, require_write,
@@ -92,10 +92,18 @@ pub struct CatalogConnection {
     endpoints: BTreeMap<String, String>,
 }
 
+impl std::fmt::Debug for CatalogConnection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CatalogConnection")
+            .finish_non_exhaustive()
+    }
+}
+
 impl CatalogConnection {
     async fn connect(
         &self,
-        state: &HttpState,
+        store: &crate::store::InMemoryGuardStore,
         node_id: &str,
     ) -> Result<(Channel, String), HttpError> {
         let endpoint = self.endpoints.get(node_id).ok_or_else(|| {
@@ -103,9 +111,7 @@ impl CatalogConnection {
                 "ONVIF catalog endpoint not configured".to_string(),
             ))
         })?;
-        let node = state
-            .api
-            .store()
+        let node = store
             .get_node(node_id)
             .filter(|node| {
                 node.identity.kind == NodeKind::Session
@@ -200,7 +206,7 @@ async fn connect(
             "ONVIF catalog is not configured".to_string(),
         ))
     })?;
-    connection.connect(state, node_id).await
+    connection.connect(&state.api.store(), node_id).await
 }
 
 fn request<T>(message: T, instance: &str) -> Result<Request<T>, HttpError> {
@@ -390,11 +396,23 @@ struct RebindConfirmation {
     new_channel_id: String,
 }
 
+impl From<RebindConfirmation> for ProfileRebind {
+    fn from(value: RebindConfirmation) -> Self {
+        Self {
+            profile_id: value.profile_id,
+            previous_channel_id: value.previous_channel_id,
+            new_channel_id: value.new_channel_id,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(crate = "base::serde", deny_unknown_fields)]
 struct RefreshPayload {
     expected_revision: i64,
     confirm_rebind: Option<RebindConfirmation>,
+    #[serde(default)]
+    confirm_rebinds: Vec<RebindConfirmation>,
     #[serde(default)]
     device_service_address: String,
 }
@@ -415,13 +433,12 @@ async fn refresh(
                 device_id,
                 expected_revision: payload.expected_revision,
                 device_service_address: payload.device_service_address,
-                confirm_rebind: payload.confirm_rebind.map(|value| {
-                    gmv_protocol::session::onvif::v1::ProfileRebind {
-                        profile_id: value.profile_id,
-                        previous_channel_id: value.previous_channel_id,
-                        new_channel_id: value.new_channel_id,
-                    }
-                }),
+                confirm_rebind: payload.confirm_rebind.map(Into::into),
+                confirm_rebinds: payload
+                    .confirm_rebinds
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
             },
             &instance,
         )?)
@@ -429,7 +446,7 @@ async fn refresh(
         .map_err(|status| {
             if status.code() == tonic::Code::FailedPrecondition
                 && !status.details().is_empty()
-                && let Ok(change) = ProfileRebind::decode(status.details())
+                && let Ok(changes) = ProfileRebindSet::decode(status.details())
             {
                 return HttpError {
                     status: StatusCode::CONFLICT,
@@ -437,14 +454,23 @@ async fn refresh(
                     message: "ONVIF profile source changed".to_string(),
                     user_message: Some("档位的视频源已变更，需要管理员确认".to_string()),
                     retryable: Some(false),
-                    details: [
-                        ("profile_id".to_string(), change.profile_id),
-                        (
-                            "previous_channel_id".to_string(),
-                            change.previous_channel_id,
-                        ),
-                        ("new_channel_id".to_string(), change.new_channel_id),
-                    ]
+                    details: [(
+                        "changes".to_owned(),
+                        base::serde_json::Value::Array(
+                            changes
+                                .changes
+                                .iter()
+                                .map(|change| {
+                                    base::serde_json::json!({
+                                        "profile_id": change.profile_id,
+                                        "previous_channel_id": change.previous_channel_id,
+                                        "new_channel_id": change.new_channel_id,
+                                    })
+                                })
+                                .collect(),
+                        )
+                        .to_string(),
+                    )]
                     .into(),
                 };
             }
@@ -454,7 +480,7 @@ async fn refresh(
     Ok(Json(response.into()))
 }
 
-fn rpc_error(code: tonic::Code) -> HttpError {
+pub(super) fn rpc_error(code: tonic::Code) -> HttpError {
     use tonic::Code;
     let (status, error_code, message, retryable) = match code {
         Code::InvalidArgument => (

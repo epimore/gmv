@@ -1,6 +1,8 @@
 use crate::general::mp::MediaParam;
 use crate::general::util::dump;
-use crate::io::http::out::{DisconnectAwareStream, OutPlayKind, stream_user_token_check};
+use crate::io::http::out::{
+    DisconnectAwareStream, OutPlayKind, PullPlayback, stream_user_token_check,
+};
 use crate::io::http::{res_401, res_404};
 use crate::media::context::event::ContextEvent;
 use crate::media::context::event::inner::InnerEvent;
@@ -18,13 +20,14 @@ use futures_util::{StreamExt, stream};
 use gmv_domain::info::output::OutputEnum;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub async fn chunk(stream_id: Arc<str>, token: Arc<str>, addr: SocketAddr) -> Response<Body> {
     match Register::get_base_stream_info_by_stream_id(stream_id.clone()) {
         None => res_404(),
         Some(bsi) => {
             let ssrc = bsi.rtp_info.ssrc;
+            let playback = PullPlayback::for_input(&stream_id, &token, addr, OutputEnum::DashFmp4);
             match stream_user_token_check(
                 OutputEnum::DashFmp4,
                 bsi,
@@ -37,8 +40,6 @@ pub async fn chunk(stream_id: Arc<str>, token: Arc<str>, addr: SocketAddr) -> Re
                 OutPlayKind::Play => {
                     match Register::get_playable_muxer_rx(&stream_id, MuxerEnum::FMp4) {
                         Ok(Some(rx)) => {
-                            let lease = Register::is_pull_input(&stream_id)
-                                .then(|| (stream_id.clone(), token.clone(), addr.to_string()));
                             let on_disconnect: Option<Box<dyn FnOnce() + Send + Sync>> =
                                 Some(Box::new(move || {
                                     Register::listen_output_timeout(
@@ -49,7 +50,7 @@ pub async fn chunk(stream_id: Arc<str>, token: Arc<str>, addr: SocketAddr) -> Re
                                         0,
                                     );
                                 }));
-                            send_fmp4(ssrc, rx, on_disconnect, lease)
+                            send_fmp4(ssrc, rx, on_disconnect, playback)
                         }
                         Ok(None) | Err(_) => res_404(),
                     }
@@ -243,32 +244,10 @@ fn send_fmp4(
     ssrc: u32,
     rx: MuxPacketReceiver,
     on_disconnect: Option<Box<dyn FnOnce() + Send + Sync>>,
-    lease: Option<(Arc<str>, Arc<str>, String)>,
+    playback: Option<PullPlayback>,
 ) -> Response<Body> {
-    let revoked = async move {
-        let Some((stream_id, token, peer)) = lease else {
-            return std::future::pending::<()>().await;
-        };
-        loop {
-            base::tokio::time::sleep(Duration::from_secs(2)).await;
-            if !base::tokio::time::timeout(
-                Duration::from_secs(2),
-                crate::guard_integration::check_playback(
-                    &stream_id,
-                    &token,
-                    Some(&peer),
-                    "DashFmp4",
-                ),
-            )
-            .await
-            .unwrap_or(false)
-            {
-                return;
-            }
-        }
-    };
     let wrapped = DisconnectAwareStream {
-        inner: Box::pin(fmp4_stream(ssrc, rx).take_until(revoked)),
+        inner: Box::pin(fmp4_stream(ssrc, rx).take_until(PullPlayback::revoked(playback))),
         on_drop: on_disconnect,
     };
 

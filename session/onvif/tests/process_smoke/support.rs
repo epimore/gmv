@@ -158,6 +158,7 @@ pub(super) struct Deployment<'a> {
     pub origin: String,
     pub session_endpoint: String,
     pub stream_origin: String,
+    pub stream_rpc: String,
     pub network: &'a Network,
     guard: Value,
     session: Value,
@@ -237,6 +238,7 @@ impl<'a> Deployment<'a> {
             origin,
             session_endpoint,
             stream_origin,
+            stream_rpc: format!("http://{}:{stream_rpc}", network.stream),
             network,
             guard,
             session,
@@ -479,11 +481,15 @@ impl Guard {
     }
 
     pub async fn media(&self, endpoint: &str) -> Result<Response> {
+        self.media_for(endpoint, Duration::from_secs(10)).await
+    }
+
+    pub async fn media_for(&self, endpoint: &str, duration: Duration) -> Result<Response> {
         // reqwest errors can carry the complete playback URL.
         self.client
             .get(endpoint)
             .header(header::ORIGIN, &self.origin)
-            .timeout(Duration::from_secs(10))
+            .timeout(duration)
             .send()
             .await
             .map_err(|_| anyhow!("media download failed"))

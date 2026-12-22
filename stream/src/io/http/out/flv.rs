@@ -1,4 +1,6 @@
-use crate::io::http::out::{DisconnectAwareStream, OutPlayKind, stream_user_token_check};
+use crate::io::http::out::{
+    DisconnectAwareStream, OutPlayKind, PullPlayback, stream_user_token_check,
+};
 use crate::io::http::{res_401, res_404};
 use crate::media::context::event::ContextEvent;
 use crate::media::context::event::inner::InnerEvent;
@@ -16,7 +18,7 @@ use base::log::{debug, warn};
 use base::logger::episode::{EpisodeDecision, FailureEpisode};
 use base::tokio::sync::{broadcast, oneshot};
 use base::tokio::time::timeout;
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use gmv_domain::info::obj::{BaseStreamInfo, StreamPlayInfo};
 use gmv_domain::info::output::OutputEnum;
 use std::net::SocketAddr;
@@ -28,6 +30,7 @@ pub async fn handler(stream_id: Arc<str>, token: Arc<str>, addr: SocketAddr) -> 
         None => res_404(),
         Some(bsi) => {
             let ssrc = bsi.rtp_info.ssrc;
+            let playback = PullPlayback::for_input(&stream_id, &token, addr, OutputEnum::HttpFlv);
             match stream_user_token_check(
                 OutputEnum::HttpFlv,
                 bsi,
@@ -50,7 +53,7 @@ pub async fn handler(stream_id: Arc<str>, token: Arc<str>, addr: SocketAddr) -> 
                                         0,
                                     );
                                 }));
-                            send_frame(ssrc, rx, on_disconnect)
+                            send_frame(ssrc, rx, on_disconnect, playback)
                         }
                         Ok(None) | Err(_) => res_404(),
                     }
@@ -66,9 +69,10 @@ fn send_frame(
     ssrc: u32,
     rx: MuxPacketReceiver,
     on_disconnect: Option<Box<dyn FnOnce() + Send + Sync>>,
+    playback: Option<PullPlayback>,
 ) -> Response<Body> {
     let wrapped_stream = DisconnectAwareStream {
-        inner: Box::pin(flv_stream(ssrc, rx)),
+        inner: Box::pin(flv_stream(ssrc, rx).take_until(PullPlayback::revoked(playback))),
         on_drop: on_disconnect,
     };
 
@@ -86,7 +90,7 @@ mod tests {
     fn flv_response_omits_connection_header() {
         let rx = MuxPacketSender::new(1).subscribe();
 
-        let response = send_frame(1, rx, None);
+        let response = send_frame(1, rx, None, None);
 
         assert_eq!(
             response.headers().get("Content-Type").unwrap(),

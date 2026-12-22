@@ -122,6 +122,53 @@ fn descriptor_contains_versioned_packages() {
 }
 
 #[test]
+fn onvif_subscription_cleanup_has_bound_wire_contracts() {
+    let descriptor = descriptor();
+    let live = descriptor
+        .file
+        .iter()
+        .find(|file| file.name.as_deref() == Some("session/onvif/v1/live.proto"))
+        .unwrap();
+    let release = descriptor_message(live, "PullSubscriptionRelease");
+    assert_eq!(descriptor_field_number(release, "binding"), Some(1));
+    assert_eq!(descriptor_field_number(release, "subscription_id"), Some(2));
+    let pull = live
+        .service
+        .iter()
+        .find(|service| service.name.as_deref() == Some("OnvifPull"))
+        .unwrap();
+    let method = pull
+        .method
+        .iter()
+        .find(|method| method.name.as_deref() == Some("ReleasePullSubscription"))
+        .unwrap();
+    assert_eq!(
+        method.input_type.as_deref(),
+        Some(".gmv.session.onvif.v1.PullSubscriptionRelease")
+    );
+    let guard = descriptor
+        .file
+        .iter()
+        .find(|file| file.name.as_deref() == Some("guard/v1/control.proto"))
+        .unwrap();
+    let tickets = descriptor_message(guard, "RevokeOnvifSubscriptionTicketsRequest");
+    assert_eq!(descriptor_field_number(tickets, "allocation"), Some(1));
+    assert_eq!(descriptor_field_number(tickets, "stream_id"), Some(2));
+    assert_eq!(descriptor_field_number(tickets, "subscription_id"), Some(3));
+    let stream = descriptor
+        .file
+        .iter()
+        .find(|file| file.name.as_deref() == Some("stream/v1/control.proto"))
+        .unwrap();
+    let output = descriptor_message(stream, "CreateOutputRequest");
+    assert_eq!(descriptor_field_number(output, "subscription_id"), Some(6));
+    assert_eq!(
+        descriptor_field_number(output, "subscription_expires_at_ms"),
+        Some(7)
+    );
+}
+
+#[test]
 fn onvif_catalog_rpc_only_accepts_device_addresses_and_credential_references() {
     let descriptor = descriptor();
     let file = descriptor_file(&descriptor, "gmv.session.onvif.v1");
@@ -154,6 +201,10 @@ fn onvif_catalog_rpc_only_accepts_device_addresses_and_credential_references() {
         descriptor_field_number(refresh, "expected_revision"),
         Some(2)
     );
+    assert_eq!(descriptor_field_number(refresh, "confirm_rebind"), Some(4));
+    assert_eq!(descriptor_field_number(refresh, "confirm_rebinds"), Some(5));
+    let changes = descriptor_message(file, "ProfileRebindSet");
+    assert_eq!(descriptor_field_number(changes, "changes"), Some(1));
     let device = descriptor_message(file, "Device");
     assert!(
         device

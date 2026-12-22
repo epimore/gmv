@@ -188,6 +188,7 @@ pub async fn create_output(
         endpoint_mode: EndpointMode::Single as i32,
         audio_codec: audio_codec.to_string(),
         subscription_id: subscription_id.to_string(),
+        subscription_expires_at_ms: 0,
     };
     base::log::debug!(
         "session rpc client outbound: method=stream_control.create_output, node={}, stream_id={}, output_type={}",

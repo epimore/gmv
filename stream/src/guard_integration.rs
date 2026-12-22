@@ -399,6 +399,26 @@ impl StreamControlRpc {
             .retain(|_, output| output.stream_id != stream_id);
     }
 
+    pub(crate) async fn release_pull_outputs(
+        &self,
+        stream_id: &str,
+        subscription_id: &str,
+    ) -> Result<(), tonic::Status> {
+        let released = self.inner.lock().await.release_subscription_outputs(
+            ReleaseSubscriptionOutputsRequest {
+                operation: None,
+                stream_id: stream_id.to_owned(),
+                subscription_id: subscription_id.to_owned(),
+            },
+        );
+        if released.error.is_some() {
+            return Err(tonic::Status::unavailable(
+                "ONVIF subscription outputs are still closing",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn resource_snapshot(&self) -> NodeResourceSnapshot {
         self.inner.lock().await.resource_snapshot()
     }
@@ -1769,7 +1789,22 @@ impl StreamControlAdapter {
                 output: None,
             };
         };
-        self.prune_terminal_subscriptions(now_ms());
+        let now = now_ms();
+        self.prune_terminal_subscriptions(now);
+        if request.stream_id.starts_with("onvif-")
+            && (uuid::Uuid::parse_str(&request.subscription_id).is_err()
+                || request.subscription_expires_at_ms <= now)
+        {
+            return CreateOutputResponse {
+                output_id: String::new(),
+                endpoints: vec![],
+                error: Some(error(
+                    "subscription_terminal",
+                    "ONVIF subscription is missing or expired",
+                )),
+                output: None,
+            };
+        }
         if self.streams.get(&request.stream_id).is_some_and(|stream| {
             matches!(stream.state, StreamState::Stopping | StreamState::Stopped)
         }) {
@@ -2033,6 +2068,11 @@ impl StreamControlAdapter {
                 .outputs
                 .values()
                 .filter(|output| output.stream_id == request.stream_id)
+                .filter(|output| {
+                    !self
+                        .terminal_subscriptions
+                        .contains_key(&(output.stream_id.clone(), output.subscription_id.clone()))
+                })
                 .filter(|output| {
                     self.media_tx.is_none()
                         || Register::is_live_output_open(&output.stream_id, &output.output_type)
@@ -2895,6 +2935,7 @@ mod tests {
                 endpoint_mode: EndpointMode::Single as i32,
                 audio_codec: "aac".to_string(),
                 subscription_id: "subscription-1".to_string(),
+                subscription_expires_at_ms: 0,
             });
             assert!(output.error.is_none(), "failed to create {output_type}");
             output_ids.insert(output_type, output.output_id);
@@ -2908,6 +2949,7 @@ mod tests {
             endpoint_mode: EndpointMode::Single as i32,
             audio_codec: "aac".to_string(),
             subscription_id: "subscription-2".to_string(),
+            subscription_expires_at_ms: 0,
         });
         assert!(second_hls.error.is_none());
         assert_ne!(second_hls.output_id, output_ids["hls"]);
@@ -3006,6 +3048,7 @@ mod tests {
                 endpoint_mode: EndpointMode::Single as i32,
                 audio_codec: "aac".to_string(),
                 subscription_id: subscription_id.to_string(),
+                subscription_expires_at_ms: 0,
             });
             assert!(output.error.is_none());
         }
@@ -3037,6 +3080,7 @@ mod tests {
             endpoint_mode: EndpointMode::Single as i32,
             audio_codec: "aac".to_string(),
             subscription_id: "subscription-1".to_string(),
+            subscription_expires_at_ms: 0,
         });
         assert_eq!(
             late.error.as_ref().map(|error| error.code.as_str()),
@@ -3121,6 +3165,7 @@ mod tests {
             endpoint_mode: EndpointMode::Single as i32,
             audio_codec: "aac".to_string(),
             subscription_id: "subscription-1".to_string(),
+            subscription_expires_at_ms: 0,
         });
         assert!(output.error.is_none());
         assert_eq!(
@@ -3150,6 +3195,7 @@ mod tests {
                     endpoint_mode: EndpointMode::Multi as i32,
                     audio_codec: "aac".to_string(),
                     subscription_id: "subscription-1".to_string(),
+                    subscription_expires_at_ms: 0,
                 })
                 .error
                 .is_some()

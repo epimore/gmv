@@ -46,14 +46,14 @@ for (const width of [1280, 390]) {
       if (path === '/devices/device-1/refresh') {
         const body = request.postDataJSON();
         expect(body.expected_revision).toBe(revision);
-        const change = { profile_id: 'main', previous_channel_id: 'source-1', new_channel_id: 'source-2' };
-        if (revision === 2 && !body.confirm_rebind) {
+        const changes = ['main', 'sub'].map(profile_id => ({ profile_id, previous_channel_id: 'source-1', new_channel_id: 'source-2' }));
+        if (revision === 2 && !body.confirm_rebinds) {
           return route.fulfill({ status: 409, json: {
             code: 'onvif_profile_rebind_required', user_message: '档位的视频源已变更，需要管理员确认',
-            details: change,
+            details: { changes: JSON.stringify(changes) },
           } });
         }
-        if (revision === 2) expect(body.confirm_rebind).toEqual(change);
+        if (revision === 2) expect(body.confirm_rebinds).toEqual(changes);
         revision += 1;
       }
       return route.fulfill({ json: device() });

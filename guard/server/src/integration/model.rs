@@ -112,6 +112,7 @@ pub const MQTT_COMMAND_ACTIONS: &[&str] = &[
     "gb.stream.history",
     "gb.stream.stop",
     "stream.release",
+    "stream.renew",
     "stream.speed.set",
     "playback.seek",
     "playback.speed.set",
@@ -163,7 +164,7 @@ pub fn mqtt_action_scope(action: &str) -> Option<&'static str> {
         | "broadcast.get"
         | "broadcast.stop_target"
         | "broadcast.stop_all" => Some("audio:control"),
-        "stream.start" => Some("streams:preview"),
+        "stream.start" | "stream.renew" => Some("streams:preview"),
         "stream.playback"
         | "playback.seek"
         | "playback.speed.set"

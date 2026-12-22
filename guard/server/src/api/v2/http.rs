@@ -3179,6 +3179,113 @@ fn mqtt_action_payload_schemas() -> base::serde_json::Value {
             object.insert(result_name, mqtt_result_schema_from_http(action));
         }
     }
+    let subscription = base::serde_json::json!({
+        "type": "object",
+        "required": ["subscription_id", "stream_id", "state", "expires_at_ms", "codec"],
+        "properties": {
+            "subscription_id": {"type": "string", "format": "uuid"},
+            "stream_id": {"type": "string"},
+            "stream_node_id": {"type": "string"},
+            "state": {"enum": ["starting", "ready", "stopped", "failed"]},
+            "expires_at_ms": {"type": "integer", "format": "int64"},
+            "codec": {"type": "string"},
+            "device_teardown": {"enum": ["confirmed", "unconfirmed", null]},
+            "output": {"type": "null"}
+        }
+    });
+    object.insert("OnvifStreamSubscription".to_owned(), subscription.clone());
+    for (action, extra, required) in [
+        (
+            "stream.start",
+            base::serde_json::json!({
+                "subscription_id": {"type": "string", "format": "uuid"},
+                "channel_id": {"type": "string"},
+                "profile_id": {"type": "string"},
+                "catalog_revision": {"type": "integer", "format": "int64"}
+            }),
+            &[
+                "subscription_id",
+                "channel_id",
+                "profile_id",
+                "catalog_revision",
+            ][..],
+        ),
+        ("stream.renew", base::serde_json::json!({}), &[][..]),
+        ("stream.release", base::serde_json::json!({}), &[][..]),
+        ("stream.output.list", base::serde_json::json!({}), &[][..]),
+        (
+            "stream.output.create",
+            base::serde_json::json!({
+                "output_type": {"enum": ["flv", "fmp4", "hls", "ll_hls"]},
+                "audio_codec": {"type": "string"}
+            }),
+            &["output_type"][..],
+        ),
+        (
+            "stream.output.close",
+            base::serde_json::json!({
+                "output_id": {"type": "string"}
+            }),
+            &["output_id"][..],
+        ),
+    ] {
+        let name = mqtt_payload_schema_name(action);
+        let mut properties = base::serde_json::json!({
+            "protocol": {"const": "onvif"},
+            "session_node_id": {"type": "string", "minLength": 1}
+        });
+        properties
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let required = ["protocol", "session_node_id"]
+            .into_iter()
+            .chain(required.iter().copied())
+            .collect::<Vec<_>>();
+        let onvif = base::serde_json::json!({
+            "type": "object",
+            "description": if action == "stream.start" {
+                "ONVIF 输入订阅。target 为设备 ID，需传当前目录修订。"
+            } else {
+                "ONVIF 订阅操作。target 为 stream.start 返回的 subscription_id。"
+            },
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false
+        });
+        if action == "stream.renew" {
+            object.insert(name, onvif);
+            object.insert(mqtt_result_schema_name(action), subscription.clone());
+        } else {
+            let existing = object.get_mut(&name).unwrap();
+            let example = schema_example(existing);
+            let mut gb = existing.clone();
+            gb["not"] = base::serde_json::json!({"required": ["protocol"]});
+            existing["anyOf"] = base::serde_json::json!([gb, onvif]);
+            existing
+                .as_object_mut()
+                .unwrap()
+                .remove("additionalProperties");
+            existing.as_object_mut().unwrap().remove("required");
+            existing["example"] = example;
+        }
+    }
+    for (action, legacy) in [
+        ("stream.start", object["StreamCommandResult"].clone()),
+        (
+            "stream.release",
+            mqtt_result_schema_from_http("stream.release"),
+        ),
+    ] {
+        let example = schema_example(&legacy);
+        object.insert(
+            mqtt_result_schema_name(action),
+            base::serde_json::json!({
+                "example": example,
+                "anyOf": [legacy, {"$ref": "#/components/schemas/OnvifStreamSubscription"}]
+            }),
+        );
+    }
     schemas
 }
 
@@ -3199,8 +3306,9 @@ fn mqtt_payload_schema_name(action: &str) -> String {
 
 fn mqtt_result_schema_name(action: &str) -> String {
     match action {
-        "stream.start" | "stream.stop" | "stream.playback" | "stream.download"
-        | "device.broadcast" => "StreamCommandResult".to_string(),
+        "stream.stop" | "stream.playback" | "stream.download" | "device.broadcast" => {
+            "StreamCommandResult".to_string()
+        }
         "device.ptz" => "PtzCommandResult".to_string(),
         "ai.start" | "ai.cancel" => "AiCommandResult".to_string(),
         "playback.ticket.renew" => "PlaybackTicketRenewResult".to_string(),
@@ -3374,6 +3482,7 @@ fn mqtt_target_example(action: &str) -> &'static str {
     match mqtt_target_field(action) {
         "operation_id" => "operation-001",
         "output_id" => "output-001",
+        "subscription_id" => "01993cfd-85d6-76cf-9922-d05238ecaa01",
         "stream_id" => "stream-001",
         "playback_id" => "playback-001",
         "token" => "ticket-token",
@@ -3395,6 +3504,7 @@ fn mqtt_target_field(action: &str) -> &'static str {
             "operation_id"
         }
         "stream.output.close" => "output_id",
+        "stream.renew" => "subscription_id",
         "stream.stop"
         | "stream.release"
         | "stream.speed.set"
@@ -4047,6 +4157,17 @@ async fn authenticate_open_business_request_inner(
                     GuardError::Conflict("request is already in progress".to_string()),
                     &operation_id,
                 ));
+            }
+            HttpCommandClaim::Completed { status: 200, .. }
+                if parts
+                    .uri
+                    .path()
+                    .strip_prefix("/onvif/session-nodes/")
+                    .and_then(|path| path.split_once('/'))
+                    .is_some_and(|(_, operation)| operation == "live") =>
+            {
+                // Replay the subscription with its current deadline from Session.
+                None
             }
             HttpCommandClaim::Completed {
                 operation_id: _,
@@ -6741,7 +6862,7 @@ fn issue_playback_ticket(
     }
     let token = Uuid::new_v4().to_string();
     let now_ms = http_now_ms()?;
-    let ui_session_token = playback_session_token(state, ui_session_token, session)?;
+    let ui_session_token = playback_session_token(&state.auth, ui_session_token, session)?;
     let ticket = PlaybackTicketRecord {
         token: token.clone(),
         stream_id: stream.stream_id.clone(),
@@ -6782,30 +6903,28 @@ fn playback_ticket_absolute_expiry(username: &str, now_ms: i64) -> i64 {
 }
 
 fn issue_stream_output_ticket(
-    state: &HttpState,
+    store: &crate::store::InMemoryGuardStore,
+    auth: &AuthState,
     mut output: StreamOutputSummary,
     subscription_id: &str,
     ui_session_token: &str,
     session: &RequestPrincipal,
+    hold_expiry: Option<i64>,
 ) -> Result<StreamOutputSummary, HttpError> {
     if output.endpoint.is_empty() {
         return Ok(output);
     }
-    let route = state
-        .api
-        .store()
+    let route = store
         .routes()
         .into_iter()
         .find(|route| route.resource_id == output.stream_id);
-    let lease = state
-        .api
-        .store()
+    let lease = store
         .leases()
         .into_iter()
         .find(|lease| lease.resource_id == output.stream_id);
     let token = Uuid::new_v4().to_string();
     let now_ms = http_now_ms()?;
-    let ui_session_token = playback_session_token(state, ui_session_token, session)?;
+    let ui_session_token = playback_session_token(auth, ui_session_token, session)?;
     let ticket = PlaybackTicketRecord {
         token: token.clone(),
         stream_id: output.stream_id.clone(),
@@ -6820,32 +6939,38 @@ fn issue_stream_output_ticket(
         ui_session_token,
         required_role: Role::Viewer,
         issued_at_ms: now_ms,
-        expires_at_ms: now_ms + playback_ticket_ttl_ms(&session.username),
-        absolute_expires_at_ms: playback_ticket_absolute_expiry(&session.username, now_ms),
+        expires_at_ms: hold_expiry
+            .unwrap_or_else(|| now_ms + playback_ticket_ttl_ms(&session.username)),
+        absolute_expires_at_ms: hold_expiry
+            .unwrap_or_else(|| playback_ticket_absolute_expiry(&session.username, now_ms)),
         renewal_count: 0,
     };
-    state.api.store().upsert_playback_ticket(ticket);
+    if hold_expiry.is_some() {
+        if !store.insert_onvif_playback_ticket(ticket, now_ms) {
+            return Err(onvif::rpc_error(tonic::Code::FailedPrecondition));
+        }
+    } else {
+        store.upsert_playback_ticket(ticket);
+    }
     output.endpoint = endpoint_with_playback_token(&output.endpoint, &token);
     Ok(output)
 }
 
 fn playback_session_token(
-    state: &HttpState,
+    auth: &AuthState,
     candidate: &str,
     session: &RequestPrincipal,
 ) -> Result<String, HttpError> {
     if !candidate.is_empty() || !session.username.starts_with("integration:") {
         return Ok(candidate.to_string());
     }
-    state
-        .auth
-        .issue_service_session(
-            &session.username,
-            Role::Viewer,
-            Duration::from_millis(INTEGRATION_PLAYBACK_TOKEN_TTL_MS as u64),
-        )
-        .map(|(token, _)| token)
-        .map_err(Into::into)
+    auth.issue_service_session(
+        &session.username,
+        Role::Viewer,
+        Duration::from_millis(INTEGRATION_PLAYBACK_TOKEN_TTL_MS as u64),
+    )
+    .map(|(token, _)| token)
+    .map_err(Into::into)
 }
 
 fn endpoint_with_playback_token(endpoint: &str, token: &str) -> String {
@@ -9882,11 +10007,13 @@ async fn create_stream_output(
         let output_id = output.output_id.clone();
         let output_stream_id = output.stream_id.clone();
         let output = match issue_stream_output_ticket(
-            &task_state,
+            &task_state.api.store(),
+            &task_state.auth,
             output,
             &request.subscription_id,
             &ui_session_token,
             &session,
+            None,
         ) {
             Ok(output) => output,
             Err(error) => {
@@ -11680,6 +11807,43 @@ mod tests {
                 .map(base::serde_json::Map::len),
             Some(crate::integration::model::MQTT_COMMAND_ACTIONS.len())
         );
+    }
+
+    #[test]
+    fn onvif_mqtt_actions_use_the_subscription_contract_and_existing_scopes() {
+        use crate::mqttc::CommandAction;
+        let schemas = mqtt_action_payload_schemas();
+        let asyncapi = asyncapi_contract();
+        let usage = &asyncapi["x-gmv-action-usage"];
+        for (action, scope) in [
+            ("stream.start", "streams:preview"),
+            ("stream.renew", "streams:preview"),
+            ("stream.release", "streams:write"),
+            ("stream.output.create", "streams:write"),
+            ("stream.output.list", "streams:read"),
+            ("stream.output.close", "streams:write"),
+        ] {
+            assert_eq!(CommandAction::parse(action).unwrap().as_str(), action);
+            assert_eq!(usage[action]["required_scope"], scope);
+            let payload = &schemas[usage[action]["payload_schema"].as_str().unwrap()];
+            let onvif = if action == "stream.renew" {
+                payload
+            } else {
+                &payload["anyOf"][1]
+            };
+            assert_eq!(onvif["properties"]["protocol"]["const"], "onvif");
+            assert_eq!(onvif["required"][1], "session_node_id");
+            assert_eq!(onvif["additionalProperties"], false);
+        }
+        assert_eq!(
+            schemas["OnvifStreamSubscription"]["properties"]["expires_at_ms"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            schemas["StreamStartPayload"]["anyOf"][1]["properties"]["catalog_revision"]["type"],
+            "integer"
+        );
+        assert!(schemas["StreamStartPayload"]["anyOf"][0]["properties"]["trans_mode"].is_object());
     }
 
     #[test]

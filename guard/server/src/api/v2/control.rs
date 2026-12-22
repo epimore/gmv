@@ -2470,6 +2470,26 @@ impl BusinessControl {
         audio_codec: &str,
         subscription_id: &str,
     ) -> GuardResult<StreamOutputSummary> {
+        self.create_stream_output_until(
+            operation_id,
+            stream_id,
+            output_type,
+            audio_codec,
+            subscription_id,
+            0,
+        )
+        .await
+    }
+
+    pub(crate) async fn create_stream_output_until(
+        &self,
+        operation_id: &str,
+        stream_id: &str,
+        output_type: &str,
+        audio_codec: &str,
+        subscription_id: &str,
+        subscription_expires_at_ms: i64,
+    ) -> GuardResult<StreamOutputSummary> {
         let stream = self.stream_node_for_resource(stream_id)?;
         let stream_grpc = grpc_uri(&stream)?;
         let mut client = StreamControlClient::new(connect_rpc(&stream_grpc, "stream").await?);
@@ -2483,6 +2503,7 @@ impl BusinessControl {
             endpoint_mode: EndpointMode::Single as i32,
             audio_codec: audio_codec.to_string(),
             subscription_id: subscription_id.to_string(),
+            subscription_expires_at_ms,
         };
         let edge = RpcEdge::new(
             "stream",

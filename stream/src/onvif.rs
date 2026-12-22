@@ -12,7 +12,7 @@ use base::{
 use base_rpc::{RpcChannelConfig, RpcServerConfig, TlsFileConfig};
 use gmv_protocol::common::v1::{Endpoint, EndpointMode, NodeIdentity};
 use gmv_protocol::session::onvif::v1::{
-    LiveState, PullBinding, PullObservation,
+    LiveState, PullBinding, PullObservation, PullSubscriptionRelease, PullSubscriptionReleased,
     onvif_pull_server::{OnvifPull, OnvifPullServer},
 };
 use sha2::{Digest as _, Sha256};
@@ -211,7 +211,15 @@ impl PullServer {
         request: &Request<PullBinding>,
         require_instance: bool,
     ) -> Result<&Peer, Status> {
-        let binding = request.get_ref();
+        self.validate_peer(request, request.get_ref(), require_instance)
+    }
+
+    fn validate_peer<T>(
+        &self,
+        request: &Request<T>,
+        binding: &PullBinding,
+        require_instance: bool,
+    ) -> Result<&Peer, Status> {
         let deny = || Status::permission_denied("ONVIF pull identity or binding rejected");
         let peer = self
             .0
@@ -319,6 +327,35 @@ impl OnvifPull for PullServer {
             return Err(Status::permission_denied("ONVIF pull generation changed"));
         }
         Ok(Response::new(job.observation.borrow().clone()))
+    }
+
+    async fn release_pull_subscription(
+        &self,
+        request: Request<PullSubscriptionRelease>,
+    ) -> Result<Response<PullSubscriptionReleased>, Status> {
+        let release = request.get_ref();
+        let binding = release
+            .binding
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("ONVIF pull binding is required"))?;
+        self.validate_peer(&request, binding, false)?;
+        if uuid::Uuid::parse_str(&release.subscription_id).is_err() {
+            return Err(Status::invalid_argument(
+                "invalid ONVIF subscription identity",
+            ));
+        }
+        let inputs = self.0.inputs.lock().await;
+        if inputs
+            .get(&binding.stream_id)
+            .is_some_and(|job| job.binding != *binding)
+        {
+            return Err(Status::permission_denied("ONVIF pull generation changed"));
+        }
+        self.0
+            .control
+            .release_pull_outputs(&binding.stream_id, &release.subscription_id)
+            .await?;
+        Ok(Response::new(PullSubscriptionReleased {}))
     }
 
     async fn stop_pull(
