@@ -351,7 +351,7 @@ impl VisionAdapter {
             return Err(invalid());
         }
         let mut vehicles = Vec::new();
-        for row in data.chunks_exact(6) {
+        for row in data.as_chunks::<6>().0 {
             let mut values = [0.; 6];
             for (dst, src) in values.iter_mut().zip(row) {
                 *dst = src.as_f64().filter(|n| n.is_finite()).ok_or_else(invalid)?;

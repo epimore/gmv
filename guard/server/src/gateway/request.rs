@@ -244,7 +244,7 @@ fn stable_tie_breaker(resource_id: &str, node_id: &str) -> u64 {
     for byte in resource_id
         .as_bytes()
         .iter()
-        .chain([b':'].iter())
+        .chain(b":")
         .chain(node_id.as_bytes())
     {
         hash ^= u64::from(*byte);

@@ -65,14 +65,19 @@ fn tune_bias(model: &mut [u8], clean: &[f32], brighter: &[f32]) -> Result<Value,
     let before = loss(&initial);
     let mut probe = model.to_vec();
     let step = 0.001_f32;
-    for bytes in probe[start..end].chunks_exact_mut(4) {
-        let bias = f32::from_le_bytes(bytes.try_into()?);
+    for bytes in probe[start..end].as_chunks_mut::<4>().0 {
+        let bias = f32::from_le_bytes(*bytes);
         bytes.copy_from_slice(&(bias + step).to_le_bytes());
     }
     let perturbed = scores(&probe, brighter)?;
     let mut changed = 0;
-    for (channel, bytes) in model[start..end].chunks_exact_mut(4).enumerate() {
-        let bias = f32::from_le_bytes(bytes.try_into()?);
+    for (channel, bytes) in model[start..end]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let bias = f32::from_le_bytes(*bytes);
         let slope = (perturbed[channel] - initial[channel]) / step;
         let updated = bias - 0.5 * slope * (initial[channel] - target[channel]);
         if updated != bias {
@@ -200,7 +205,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let training = if args.len() == 4 {
         let mut brighter = data.clone();
-        for (plane, deviation) in brighter.chunks_exact_mut(224 * 224).zip(std) {
+        for (plane, deviation) in brighter
+            .as_chunks_mut::<{ 224 * 224 }>()
+            .0
+            .iter_mut()
+            .zip(std)
+        {
             for value in plane {
                 *value += 4.0 / (255.0 * deviation);
             }

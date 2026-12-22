@@ -210,7 +210,6 @@ dependencies = [
  "base_db",
  "base_rpc",
  "ed25519-dalek",
- "gmv-domain",
  "gmv-model-package",
  "gmv-nodec",
  "gmv-protocol",
@@ -399,7 +398,6 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 name = "base_db"
 version = "0.1.0"
 dependencies = [
- "base",
  "sqlx",
  "thiserror 2.0.18",
 ]
@@ -1156,7 +1154,6 @@ name = "exception"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "log",
  "thiserror 2.0.18",
 ]
 
@@ -1568,7 +1565,6 @@ dependencies = [
  "gmv-domain",
  "gmv-nodec",
  "gmv-protocol",
- "gmv-session-core",
  "gmv_pjsip",
  "parking_lot",
  "prost",
@@ -1631,7 +1627,6 @@ version = "0.1.0"
 dependencies = [
  "bindgen 0.70.1",
  "cc",
- "libc",
  "pkg-config",
 ]
 
