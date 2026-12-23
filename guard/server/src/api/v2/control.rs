@@ -43,8 +43,8 @@ use uuid::Uuid;
 
 use crate::api::v2::model::{
     AiTaskDetail, AiTaskSummary, AiTaskSummaryState, AiUploadTicketSummary,
-    BroadcastOperationSummary, BroadcastTargetSummary, StreamOutputState, StreamOutputSummary,
-    StreamSummary, StreamSummaryState,
+    BroadcastOperationSummary, BroadcastTargetSummary, DeviceSummary, StreamOutputState,
+    StreamOutputSummary, StreamSummary, StreamSummaryState,
 };
 use crate::core::{
     ConnectionState, GmvGuardErrorCode, GuardError, GuardResult, LeaseState, NodeIdentity,
@@ -717,9 +717,34 @@ impl BusinessControl {
             .ok_or_else(|| GuardError::NotFound("GB28181 session node with domain_id".to_string()))
     }
 
+    pub(crate) async fn device_summaries(&self) -> GuardResult<Vec<DeviceSummary>> {
+        let devices = self.list_gb_devices().await?;
+        let mut summaries = Vec::with_capacity(devices.len());
+        for device in devices {
+            let channels = self
+                .list_gb_channels_for_session(&device.session_node_id, &device.device_id)
+                .await?
+                .into_iter()
+                .map(|channel| channel.channel_id)
+                .collect();
+            summaries.push(DeviceSummary {
+                device_id: device.device_id,
+                name: if device.alias.is_empty() {
+                    device.domain
+                } else {
+                    device.alias
+                },
+                session_node_id: device.session_node_id,
+                channels,
+                online: device.status != 0 && device.del == 0,
+            });
+        }
+        Ok(summaries)
+    }
+
     pub async fn list_gb_devices(&self) -> GuardResult<Vec<GbDevice>> {
         let mut devices = Vec::new();
-        for session in self.session_nodes() {
+        for session in self.session_nodes().into_iter().filter(is_gb_session_node) {
             let mut client = self.session_client(&session).await?;
             let request = ListGbDevicesRequest {
                 page: 0,
@@ -746,6 +771,10 @@ impl BusinessControl {
             for device in &mut response.devices {
                 if device.session_node_id.is_empty() {
                     device.session_node_id = session.identity.node_id.clone();
+                } else if device.session_node_id != session.identity.node_id {
+                    return Err(GuardError::Conflict(
+                        "GB28181 device session mismatch".into(),
+                    ));
                 }
             }
             devices.extend(response.devices);
@@ -1018,31 +1047,17 @@ impl BusinessControl {
 
     pub async fn list_gb_channels(&self, device_id: &str) -> GuardResult<Vec<GbChannel>> {
         let mut channels = Vec::new();
-        for session in self.session_nodes() {
-            let mut client = self.session_client(&session).await?;
-            let request = ListGbChannelsRequest {
-                device_id: device_id.to_string(),
-            };
-            base::log::debug!(
-                "guard rpc client outbound: method=session_control.list_gb_channels, node={}, req:{request:?}",
-                session.identity.node_id
-            );
-            let edge = RpcEdge::new(
-                "session",
-                "list_gb_channels",
-                &session.identity.node_id,
-                "",
-                device_id,
-            );
-            let response = edge.response(client.list_gb_channels(request).await)?;
-            edge.success();
-            channels.extend(response.channels);
+        for session in self.session_nodes().into_iter().filter(is_gb_session_node) {
+            let found = self.gb_channels_on_node(&session, device_id).await?;
+            if !found.is_empty() {
+                if !channels.is_empty() {
+                    return Err(GuardError::Conflict(
+                        "GB28181 device has channels on multiple sessions".into(),
+                    ));
+                }
+                channels = found;
+            }
         }
-        channels.sort_by(|left, right| {
-            left.sort_no
-                .cmp(&right.sort_no)
-                .then_with(|| left.channel_id.cmp(&right.channel_id))
-        });
         Ok(channels)
     }
 
@@ -1071,7 +1086,15 @@ impl BusinessControl {
                 session_node_id,
             ));
         }
-        let mut client = self.session_client(&session).await?;
+        self.gb_channels_on_node(&session, device_id).await
+    }
+
+    async fn gb_channels_on_node(
+        &self,
+        session: &NodeRecord,
+        device_id: &str,
+    ) -> GuardResult<Vec<GbChannel>> {
+        let mut client = self.session_client(session).await?;
         let request = ListGbChannelsRequest {
             device_id: device_id.to_string(),
         };
@@ -1084,6 +1107,15 @@ impl BusinessControl {
         );
         let mut response = edge.response(client.list_gb_channels(request).await)?;
         edge.success();
+        if response
+            .channels
+            .iter()
+            .any(|channel| channel.device_id != device_id)
+        {
+            return Err(GuardError::Conflict(
+                "GB28181 channel device mismatch".into(),
+            ));
+        }
         response.channels.sort_by(|left, right| {
             left.sort_no
                 .cmp(&right.sort_no)

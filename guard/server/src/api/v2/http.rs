@@ -9183,28 +9183,7 @@ async fn devices(
     debug!("/api/v2/devices, req:<empty>");
     require_role(&state.auth, &headers, Role::Viewer)?;
     let control = BusinessControl::new(state.api.store());
-    let devices = control.list_gb_devices().await?;
-    let mut summaries = Vec::with_capacity(devices.len());
-    for device in devices {
-        let channels = control
-            .list_gb_channels(&device.device_id)
-            .await?
-            .into_iter()
-            .map(|channel| channel.channel_id)
-            .collect();
-        summaries.push(DeviceSummary {
-            device_id: device.device_id,
-            name: if device.alias.is_empty() {
-                device.domain
-            } else {
-                device.alias
-            },
-            session_node_id: device.session_node_id,
-            channels,
-            online: device.status != 0 && device.del == 0,
-        });
-    }
-    Ok(Json(summaries))
+    Ok(Json(control.device_summaries().await?))
 }
 
 async fn preview(

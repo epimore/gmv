@@ -128,7 +128,7 @@ impl<'a> Fixture<'a> {
             "live_video": {
                 "source": {"protocol": "onvif", "session_node_id": "camera-lab",
                     "device_id": self.device["device_id"], "channel_id": self.device["channels"][0]["channel_id"],
-                    "profile_id": "profile-1", "catalog_revision": self.device["revision"]},
+                    "profile_id": self.device["channels"][0]["profiles"][0]["profile_id"], "catalog_revision": self.device["revision"]},
                 "mode": mode, "model_id": "temporal-difference", "model_version": "1",
                 "model_revision": "r1", "avai_node_id": "avai-lab", "duration_ms": 105_000
             }
@@ -349,7 +349,7 @@ async fn guard_outage_preserves_existing_pull_and_both_tasks() -> Result<()> {
             guard: &run.client,
             device: run.device.clone(),
         };
-        video.start(&preview, 1, 1).await?;
+        video.start(&preview, 0, 0).await?;
         verify_preview(&video, &preview, &run.deployment.origin).await?;
 
         let connection = pull_connection(&run, &tasks[0]).await?;

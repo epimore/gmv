@@ -176,17 +176,19 @@ struct Live<'a> {
 }
 
 impl Live<'_> {
-    fn selection(&self, subscription: &str, source: u8, profile: u8) -> Value {
+    fn selection(&self, subscription: &str, channel: usize, profile: usize) -> Value {
+        let channel = &self.device["channels"][channel];
+        let profile = &channel["profiles"][profile];
         json!({"subscription_id": subscription, "device_id": self.device["device_id"],
-            "catalog_revision": self.device["revision"], "channel_id": format!("sensor-{source}"),
-            "profile_id": format!("profile-{profile}")})
+            "catalog_revision": self.device["revision"], "channel_id": field(channel, "channel_id"),
+            "profile_id": field(profile, "profile_id")})
     }
 
-    async fn start(&self, subscription: &str, source: u8, profile: u8) -> Result<Value> {
+    async fn start(&self, subscription: &str, channel: usize, profile: usize) -> Result<Value> {
         self.guard
             .post(
                 &format!("{PREFIX}/live"),
-                self.selection(subscription, source, profile),
+                self.selection(subscription, channel, profile),
             )
             .await
     }
@@ -331,10 +333,10 @@ async fn verify_playback(
     extras: Option<&(Camera, Camera)>,
 ) -> Result<()> {
     let (first, second) = (id(), id());
-    let (one, two) = tokio::try_join!(live.start(&first, 1, 1), live.start(&second, 1, 1))?;
+    let (one, two) = tokio::try_join!(live.start(&first, 0, 0), live.start(&second, 0, 0))?;
     assert_eq!(one["stream_id"], two["stream_id"]);
     assert_eq!(
-        live.start(&first, 1, 1).await?["stream_id"],
+        live.start(&first, 0, 0).await?["stream_id"],
         one["stream_id"]
     );
     let main = field(&one, "stream_id");
@@ -350,7 +352,7 @@ async fn verify_playback(
     }
     if let Some((camera, _)) = extras {
         let side = id();
-        assert_ne!(live.start(&side, 2, 2).await?["stream_id"], main);
+        assert_ne!(live.start(&side, 1, 0).await?["stream_id"], main);
         let side_ready = live.ready(&side, |_| true, false).await?;
         assert!(field(&side_ready, "codec").eq_ignore_ascii_case("h264"));
         assert_eq!(camera.count("PLAY"), 1);
@@ -375,7 +377,7 @@ async fn verify_playback(
     assert_eq!(live.renew(&second, false).await?["state"], "ready");
     let alternate = if extras.is_some() {
         let subscription = id();
-        assert_ne!(live.start(&subscription, 1, 3).await?["stream_id"], main);
+        assert_ne!(live.start(&subscription, 0, 1).await?["stream_id"], main);
         live.ready(&subscription, |_| true, false).await?;
         Some(subscription)
     } else {
@@ -431,6 +433,21 @@ async fn verify_profile_changes(live: &Live<'_>, fixture: &Soap) -> Result<()> {
         )
         .await?;
     assert_eq!(reordered["channels"], live.device["channels"]);
+    assert_eq!(reordered["revision"], live.device["revision"]);
+    let path = format!("{PREFIX}/live");
+    let mut wrong_channel = live.selection(&id(), 0, 0);
+    wrong_channel["channel_id"] = reordered["channels"][1]["channel_id"].clone();
+    assert_eq!(
+        live.guard.post_status(&path, wrong_channel).await?,
+        StatusCode::NOT_FOUND
+    );
+    fixture.set_encoding(2, "H265");
+    assert_eq!(
+        live.guard
+            .post_status(&path, live.selection(&id(), 1, 0))
+            .await?,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     fixture.remove_profile(2);
     let changed = live
         .guard
@@ -441,7 +458,13 @@ async fn verify_profile_changes(live: &Live<'_>, fixture: &Soap) -> Result<()> {
         .await?;
     assert_eq!(changed["channels"].as_array().unwrap().len(), 1);
     assert_eq!(changed["channels"][0]["channel_id"], "sensor-1");
-    let mut selection = live.selection(&id(), 2, 2);
+    assert_eq!(
+        live.guard
+            .post_status(&path, live.selection(&id(), 0, 0))
+            .await?,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let mut selection = live.selection(&id(), 1, 0);
     selection["catalog_revision"] = changed["revision"].clone();
     assert_eq!(
         live.guard
@@ -640,7 +663,7 @@ async fn signed_routes(live: &Live<'_>, stream: &str) -> Result<()> {
     let secret = field(&credential, "secret");
     let path = PREFIX.replacen("/api/v2", "/openapi/v1", 1) + "/live";
     let subscription = id();
-    let selection = live.selection(&subscription, 1, 1);
+    let selection = live.selection(&subscription, 0, 0);
     let operation = id();
     let signed = |path: String, body, operation: String| {
         signed_request(live.guard, key, secret, path, body, operation)
@@ -752,7 +775,7 @@ async fn recovery(
     mut stream: Daemon,
 ) -> Result<(Daemon, Daemon)> {
     let subscription = id();
-    let old = live.start(&subscription, 1, 1).await?;
+    let old = live.start(&subscription, 0, 0).await?;
     let old_id = field(&old, "stream_id");
     live.ready(&subscription, |_| true, false).await?;
     let connection = verify_authority(deployment, old_id).await?;
@@ -798,7 +821,7 @@ async fn recovery(
     verify_wrong_password(live, camera, &deployment.device_password).await?;
     camera.lose_teardown(false);
     let subscription = id();
-    live.start(&subscription, 1, 1).await?;
+    live.start(&subscription, 0, 0).await?;
     let old = live.ready(&subscription, |_| true, false).await?;
     stream.stop().await?;
     stream = deployment.start_stream()?;
@@ -831,7 +854,7 @@ async fn verify_wrong_password(live: &Live<'_>, camera: &Camera, password: &str)
     camera.set_password(&id());
     let wrong = id();
     let challenges = camera.count("401:DESCRIBE");
-    let denied = live.start(&wrong, 1, 1).await?;
+    let denied = live.start(&wrong, 0, 0).await?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while live
         .guard
@@ -944,7 +967,7 @@ async fn expired_hold(
     };
     let mut stream = StreamControlClient::connect(deployment.stream_rpc.clone()).await?;
     let (expired, held) = (id(), id());
-    live.start(&expired, 1, 1).await?;
+    live.start(&expired, 0, 0).await?;
     live.ready(&expired, |_| true, false).await?;
     let owner = live.renew(&expired, true).await?;
     let db = open_live_db(deployment).await?;
@@ -954,11 +977,11 @@ async fn expired_hold(
     let stream_id = field(&owner, "stream_id");
 
     sleep(Duration::from_secs(10)).await;
-    let other = live.start(&held, 1, 1).await?;
+    let other = live.start(&held, 0, 0).await?;
     assert_eq!(other["stream_id"], stream_id);
     assert!(other["expires_at_ms"].as_i64().unwrap() - old_deadline >= 9_000);
     assert_eq!(
-        live.start(&expired, 1, 1).await?["expires_at_ms"],
+        live.start(&expired, 0, 0).await?["expires_at_ms"],
         old_deadline
     );
     verify_subscription_deadlines(deployment, live, &expired, &held, old_deadline).await?;
@@ -1004,7 +1027,7 @@ async fn expired_hold(
     );
     let reopened = live.renew(&held, true).await?;
     let next = id();
-    live.start(&next, 1, 1).await?;
+    live.start(&next, 0, 0).await?;
     live.renew(&next, true).await?;
     assert_eq!(
         stream
@@ -1091,11 +1114,11 @@ async fn verify_subscription_deadlines(
     let (renewed_a, renewed_b) =
         tokio::try_join!(live.renew(expired, false), live.renew(held, false))?;
     assert_eq!(
-        live.start(expired, 1, 1).await?["expires_at_ms"],
+        live.start(expired, 0, 0).await?["expires_at_ms"],
         renewed_a["expires_at_ms"]
     );
     assert_eq!(
-        live.start(held, 1, 1).await?["expires_at_ms"],
+        live.start(held, 0, 0).await?["expires_at_ms"],
         renewed_b["expires_at_ms"]
     );
     Ok(())
@@ -1240,22 +1263,22 @@ async fn independent_devices(
     });
     let (hold_a, hold_b, hold_c, hold_d, expiring_d, remaining_d) =
         (id(), id(), id(), id(), id(), id());
-    let d_input = d.start(&hold_d, 1, 1).await?;
+    let d_input = d.start(&hold_d, 0, 0).await?;
     d.ready(&hold_d, |_| true, false).await?;
     assert_eq!(
-        d.start(&expiring_d, 1, 1).await?["stream_id"],
+        d.start(&expiring_d, 0, 0).await?["stream_id"],
         d_input["stream_id"]
     );
     assert_eq!(
-        d.start(&remaining_d, 1, 1).await?["stream_id"],
+        d.start(&remaining_d, 0, 0).await?["stream_id"],
         d_input["stream_id"]
     );
-    live.start(&hold_c, 1, 1).await?;
+    live.start(&hold_c, 0, 0).await?;
     live.ready(&hold_c, |_| true, false).await?;
 
     let db = open_live_db(deployment).await?;
     soap_a.block_stream_uri();
-    let start_a = a.start(&hold_a, 1, 1);
+    let start_a = a.start(&hold_a, 0, 0);
     tokio::pin!(start_a);
     timeout(Duration::from_secs(5), async {
         tokio::select! {
@@ -1268,7 +1291,7 @@ async fn independent_devices(
         sqlx::query("UPDATE onvif_hold SET expires = CAST(unixepoch('subsec') * 1000 AS INTEGER) + 100 WHERE id = ?")
             .bind(&expiring_d).execute(&db).await?;
         let (started, renewed, stopped) = tokio::try_join!(
-            b.start(&hold_b, 1, 1),
+            b.start(&hold_b, 0, 0),
             live.renew(&hold_c, false),
             d.stop(&hold_d),
         )?;

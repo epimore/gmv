@@ -107,6 +107,17 @@ impl Soap {
         self.device.profiles.lock().unwrap().reverse();
     }
 
+    pub fn set_encoding(&self, id: u8, codec: &'static str) {
+        self.device
+            .profiles
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|p| p.id == id)
+            .unwrap()
+            .codec = codec;
+    }
+
     pub fn remove_profile(&self, id: u8) {
         self.device
             .profiles

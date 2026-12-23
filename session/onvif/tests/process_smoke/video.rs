@@ -208,7 +208,7 @@ async fn run_analysis(
         json!({
             "source": {"protocol": "onvif", "session_node_id": "camera-lab",
                 "device_id": device["device_id"], "channel_id": device["channels"][0]["channel_id"],
-                "profile_id": "profile-1", "catalog_revision": device["revision"]},
+                "profile_id": device["channels"][0]["profiles"][0]["profile_id"], "catalog_revision": device["revision"]},
             "mode": mode, "model_id": "temporal-difference", "model_version": "1",
             "model_revision": "r1", "avai_node_id": "avai-lab", "duration_ms": 45_000, "max_windows": limit
         })
@@ -480,7 +480,7 @@ async fn run_analysis(
     };
     let preview = id();
     video
-        .start(&preview, 1, 1)
+        .start(&preview, 0, 0)
         .await
         .context("start shared preview")?;
     let playback = video.renew(&preview, true).await?["output"].clone();

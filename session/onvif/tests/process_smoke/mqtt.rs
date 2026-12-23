@@ -262,7 +262,8 @@ async fn establish_subscription(
         "stream.start",
         field(device, "device_id"),
         json!({
-            "subscription_id": subscription, "channel_id": "sensor-1", "profile_id": "profile-1",
+            "subscription_id": subscription, "channel_id": device["channels"][0]["channel_id"],
+            "profile_id": device["channels"][0]["profiles"][0]["profile_id"],
             "catalog_revision": device["revision"],
         }),
         false,
@@ -275,7 +276,8 @@ async fn establish_subscription(
         "stream.start",
         field(device, "device_id"),
         json!({
-            "subscription_id": subscription, "channel_id": "sensor-1", "profile_id": "profile-1",
+            "subscription_id": subscription, "channel_id": device["channels"][0]["channel_id"],
+            "profile_id": device["channels"][0]["profiles"][0]["profile_id"],
             "catalog_revision": device["revision"],
         }),
         false,
@@ -432,7 +434,8 @@ async fn start_hold(client: &mut Client, device: &Value) -> Result<Value> {
         "stream.start",
         field(device, "device_id"),
         json!({
-            "subscription_id": id(), "channel_id": "sensor-1", "profile_id": "profile-1",
+            "subscription_id": id(), "channel_id": device["channels"][0]["channel_id"],
+            "profile_id": device["channels"][0]["profiles"][0]["profile_id"],
             "catalog_revision": device["revision"],
         }),
         false,

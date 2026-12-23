@@ -65,6 +65,92 @@ use gmv_protocol::stream::v1::{
 };
 
 #[test]
+fn device_list_keeps_same_named_devices_on_their_own_session() {
+    base::tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(async {
+            let store = InMemoryGuardStore::default();
+            let registry = RegistryService::new(store.clone());
+            for (node, channel) in [
+                ("session-a", "entrance"),
+                ("session-b", "exit"),
+                ("onvif", ""),
+            ] {
+                let addr = free_loopback_addr();
+                let protocol = if channel.is_empty() {
+                    "onvif"
+                } else {
+                    "gb28181"
+                };
+                if !channel.is_empty() {
+                    base::tokio::spawn(async move {
+                        tonic::transport::Server::builder()
+                            .add_service(SessionControlServer::new(FakeSession { channel }))
+                            .serve(addr)
+                            .await
+                            .unwrap();
+                    });
+                }
+                registry
+                    .register(RegisterRequest {
+                        identity: NodeIdentity::new(node, node, NodeKind::Session),
+                        capabilities: vec![format!("protocol.{protocol}")],
+                        endpoints: vec![grpc_endpoint(addr)],
+                        host_metrics: Default::default(),
+                        zone: None,
+                        now_ms: 1_000,
+                        takeover: false,
+                        config: HashMap::from([
+                            ("protocol".into(), protocol.into()),
+                            ("domain_id".into(), node.into()),
+                        ]),
+                    })
+                    .unwrap();
+            }
+            base::tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let control = BusinessControl::new(store.clone());
+            assert!(matches!(
+                control.list_gb_channels_for_session("", "shared").await,
+                Err(GuardError::Conflict(_))
+            ));
+            assert!(matches!(
+                control
+                    .list_gb_channels_for_session("session-a", "foreign")
+                    .await,
+                Err(GuardError::Conflict(_))
+            ));
+            let mqtt = MqttCommandExecutor::new(OperationService::default(), store.clone())
+                .with_result_outbox(
+                    OutboxRepository::from(store.clone()),
+                    HashMap::from([("app".into(), "gmv-test/catalog".into())]),
+                );
+            mqtt.execute(RoutedCommand {
+                integration_id: "app".into(),
+                expires_at_ms: i64::MAX,
+                command_id: "catalog".into(),
+                action: CommandAction::parse("device.list").unwrap(),
+                target: String::new(),
+                payload: base::serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+            let record = store.outbox_records(1).pop().unwrap();
+            let response: base::serde_json::Value =
+                base::serde_json::from_slice(&record.payload).unwrap();
+            let devices = response["result"].as_array().unwrap();
+            assert_eq!(devices.len(), 2);
+            for (node, channel) in [("session-a", "entrance"), ("session-b", "exit")] {
+                let device = devices
+                    .iter()
+                    .find(|d| d["session_node_id"] == node)
+                    .unwrap();
+                assert_eq!(device["device_id"], "shared");
+                assert_eq!(device["channels"], base::serde_json::json!([channel]));
+            }
+        });
+}
+
+#[test]
 fn gb28181_create_device_uses_selected_session_rpc() {
     base::tokio::runtime::Runtime::new()
         .unwrap()
@@ -72,7 +158,7 @@ fn gb28181_create_device_uses_selected_session_rpc() {
             let session_addr = free_loopback_addr();
             let _session = base::tokio::spawn(async move {
                 tonic::transport::Server::builder()
-                    .add_service(SessionControlServer::new(FakeSession))
+                    .add_service(SessionControlServer::new(FakeSession::default()))
                     .serve(session_addr)
                     .await
                     .unwrap();
@@ -128,7 +214,7 @@ fn gb28181_session_node_config_uses_rpc_and_skips_offline_nodes() {
             let session_addr = free_loopback_addr();
             let _session = base::tokio::spawn(async move {
                 tonic::transport::Server::builder()
-                    .add_service(SessionControlServer::new(FakeSession))
+                    .add_service(SessionControlServer::new(FakeSession::default()))
                     .serve(session_addr)
                     .await
                     .unwrap();
@@ -201,7 +287,7 @@ fn gb28181_snapshot_image_uses_session_rpc() {
             let session_addr = free_loopback_addr();
             let _session = base::tokio::spawn(async move {
                 tonic::transport::Server::builder()
-                    .add_service(SessionControlServer::new(FakeSession))
+                    .add_service(SessionControlServer::new(FakeSession::default()))
                     .serve(session_addr)
                     .await
                     .unwrap();
@@ -375,7 +461,7 @@ fn gb28181_record_query_uses_selected_session_rpc() {
             let session_addr = free_loopback_addr();
             let _session = base::tokio::spawn(async move {
                 tonic::transport::Server::builder()
-                    .add_service(SessionControlServer::new(FakeSession))
+                    .add_service(SessionControlServer::new(FakeSession::default()))
                     .serve(session_addr)
                     .await
                     .unwrap();
@@ -447,7 +533,7 @@ fn gb28181_update_channel_uses_session_rpc() {
             let session_addr = free_loopback_addr();
             let _session = base::tokio::spawn(async move {
                 tonic::transport::Server::builder()
-                    .add_service(SessionControlServer::new(FakeSession))
+                    .add_service(SessionControlServer::new(FakeSession::default()))
                     .serve(session_addr)
                     .await
                     .unwrap();
@@ -510,7 +596,7 @@ fn guard_business_control_uses_registered_rpc_endpoints_for_live_ptz_and_stop() 
             let avai_addr = free_loopback_addr();
             let _session = base::tokio::spawn(async move {
                 tonic::transport::Server::builder()
-                    .add_service(SessionControlServer::new(FakeSession))
+                    .add_service(SessionControlServer::new(FakeSession::default()))
                     .serve(session_addr)
                     .await
                     .unwrap();
@@ -1251,8 +1337,10 @@ fn grpc_endpoint(addr: SocketAddr) -> EndpointRecord {
     }
 }
 
-#[derive(Debug, Clone)]
-struct FakeSession;
+#[derive(Debug, Clone, Default)]
+struct FakeSession {
+    channel: &'static str,
+}
 
 #[tonic::async_trait]
 impl SessionControl for FakeSession {
@@ -1524,8 +1612,11 @@ impl SessionControl for FakeSession {
         _request: tonic::Request<ListGbDevicesRequest>,
     ) -> Result<tonic::Response<ListGbDevicesResponse>, tonic::Status> {
         Ok(tonic::Response::new(ListGbDevicesResponse {
-            devices: vec![],
-            total: 0,
+            devices: vec![GbDevice {
+                device_id: "shared".into(),
+                ..Default::default()
+            }],
+            total: 1,
             page: 1,
             page_size: 0,
         }))
@@ -1584,7 +1675,11 @@ impl SessionControl for FakeSession {
         _request: tonic::Request<ListGbChannelsRequest>,
     ) -> Result<tonic::Response<ListGbChannelsResponse>, tonic::Status> {
         Ok(tonic::Response::new(ListGbChannelsResponse {
-            channels: vec![],
+            channels: vec![GbChannel {
+                device_id: "shared".into(),
+                channel_id: self.channel.into(),
+                ..Default::default()
+            }],
         }))
     }
 

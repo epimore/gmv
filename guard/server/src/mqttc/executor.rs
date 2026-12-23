@@ -389,27 +389,7 @@ impl MqttCommandExecutor {
                     })
                     .collect(),
             )),
-            "device.list" => {
-                let devices = self.control.list_gb_devices().await?;
-                let mut result = Vec::with_capacity(devices.len());
-                for device in devices {
-                    let channels = self
-                        .control
-                        .list_gb_channels(&device.device_id)
-                        .await?
-                        .into_iter()
-                        .map(|channel| channel.channel_id)
-                        .collect::<Vec<_>>();
-                    result.push(base::serde_json::json!({
-                        "device_id": device.device_id,
-                        "name": if device.alias.is_empty() { device.domain } else { device.alias },
-                        "session_node_id": device.session_node_id,
-                        "channels": channels,
-                        "online": device.status != 0 && device.del == 0
-                    }));
-                }
-                Ok(Value::Array(result))
-            }
+            "device.list" => command_result_value(self.control.device_summaries().await?),
             "stream.list" => command_result_value(stream_summaries(&self.store)),
             "ai.get" => {
                 let id = command_target_or_payload(command, "task_id")?;

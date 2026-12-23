@@ -46,7 +46,7 @@ impl Fixture {
         (fixture, server)
     }
 
-    async fn inspect(&self) -> Result<Inventory, Status> {
+    async fn inspect(&self) -> Result<(OnvifClient, Url, Inventory), Status> {
         let policy = Policy {
             networks: vec!["127.0.0.1/32".parse().unwrap()],
             device_ca: None,
@@ -60,7 +60,7 @@ impl Fixture {
             device_ips: vec!["127.0.0.1".parse().unwrap()],
             authentication: self.auth,
         };
-        inspect(&policy, &endpoint, &credential).await
+        inspect_catalog(&policy, &endpoint, &credential).await
     }
 }
 
@@ -127,13 +127,25 @@ async fn soap(
                 .map(|(token, cfg, source)| {
                     if media2 {
                         assert!(payload.contains("<tr2:Type>All</tr2:Type>"));
-                        format!(r#"<Profiles token="{token}"><Name>{token}</Name><Configurations><VideoSource token="{cfg}"><SourceToken>{source}</SourceToken></VideoSource><VideoEncoder token="E1"/></Configurations></Profiles>"#)
+                        let audio = if token == "main1" {
+                            r#"<AudioSource token="AS1"/><AudioEncoder token="AE1"/><AudioOutput token="AO1"/><AudioDecoder token="AD1"/>"#
+                        } else {
+                            ""
+                        };
+                        format!(r#"<Profiles token="{token}"><Name>{token}</Name><Configurations><VideoSource token="{cfg}"><SourceToken>{source}</SourceToken></VideoSource><VideoEncoder token="E1"/>{audio}</Configurations></Profiles>"#)
                     } else {
                         format!(r#"<Profiles token="{token}"><Name>{token}</Name><VideoSourceConfiguration token="{cfg}"><SourceToken>{source}</SourceToken></VideoSourceConfiguration><VideoEncoderConfiguration token="E1"/></Profiles>"#)
                     }
                 }).collect::<String>();
             format!("<GetProfilesResponse>{profiles}</GetProfilesResponse>")
         }
+        "GetAudioSourceConfigurations" if media2 => r#"<GetAudioSourceConfigurationsResponse><Configurations token="AS1"><SourceToken>mic-1</SourceToken></Configurations></GetAudioSourceConfigurationsResponse>"#.to_owned(),
+        "GetAudioEncoderConfigurations" if media2 => r#"<GetAudioEncoderConfigurationsResponse><Configurations token="AE1"><Encoding>G711</Encoding><Bitrate>64</Bitrate><SampleRate>8</SampleRate></Configurations></GetAudioEncoderConfigurationsResponse>"#.to_owned(),
+        "GetAudioOutputConfigurations" if media2 => r#"<GetAudioOutputConfigurationsResponse>
+            <Configurations token="AO2"><OutputToken>speaker-2</OutputToken></Configurations>
+            <Configurations token="AO1"><OutputToken>speaker-1</OutputToken><SendPrimacy>www.onvif.org/ver20/HalfDuplex/Server</SendPrimacy></Configurations>
+            </GetAudioOutputConfigurationsResponse>"#.to_owned(),
+        "GetAudioDecoderConfigurations" if media2 => r#"<GetAudioDecoderConfigurationsResponse><Configurations token="AD1"/></GetAudioDecoderConfigurationsResponse>"#.to_owned(),
         "GetVideoSourceConfigurations" => r#"<GetVideoSourceConfigurationsResponse><Configurations token="C1"><SourceToken>S1</SourceToken></Configurations><Configurations token="C1b"><SourceToken>S1</SourceToken></Configurations><Configurations token="C2"><SourceToken>S2</SourceToken></Configurations></GetVideoSourceConfigurationsResponse>"#.to_owned(),
         "GetVideoEncoderConfigurations" => {
             let encoding = if media2 { "H265" } else { "H264" };
@@ -180,7 +192,7 @@ async fn maps_media1_and_prefers_media2_with_distinct_authentication() {
         ),
     ] {
         let (fixture, server) = Fixture::run(mode, auth).await;
-        let inventory = fixture.inspect().await.unwrap();
+        let (_, _, inventory) = fixture.inspect().await.unwrap();
         assert_eq!(inventory.media_version, version);
         assert_eq!(
             inventory
@@ -215,6 +227,55 @@ async fn maps_media1_and_prefers_media2_with_distinct_authentication() {
         );
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn media2_audio_references_are_profile_specific_and_outputs_are_device_wide() {
+    let (fixture, server) = Fixture::run(Mode::Media2, AuthMode::WsSecurity).await;
+    let (client, url, _) = fixture.inspect().await.unwrap();
+    let url = url.as_str();
+    let profiles = client.get_profiles_media2(url).await.unwrap();
+    let main = profiles.iter().find(|p| p.token == "main1").unwrap();
+    let sub = profiles.iter().find(|p| p.token == "sub1").unwrap();
+    assert_eq!(main.video_source_token, sub.video_source_token);
+    assert!(sub.audio_source_token.is_none() && sub.audio_encoder_token.is_none());
+
+    let sources = client
+        .get_audio_source_configurations_media2(url)
+        .await
+        .unwrap();
+    let encoders = client
+        .get_audio_encoder_configurations_media2(url)
+        .await
+        .unwrap();
+    assert_eq!(main.audio_source_token.as_ref(), Some(&sources[0].token));
+    assert_eq!(sources[0].source_token, "mic-1");
+    assert_eq!(main.audio_encoder_token.as_ref(), Some(&encoders[0].token));
+    assert_eq!(encoders[0].encoding, oxvif::AudioEncoding::G711);
+    assert_eq!((encoders[0].bitrate, encoders[0].sample_rate), (64, 8));
+    assert_eq!(encoders[0].channels, None);
+
+    let outputs = client
+        .get_audio_output_configurations_media2(url)
+        .await
+        .unwrap();
+    let decoders = client
+        .get_audio_decoder_configurations_media2(url)
+        .await
+        .unwrap();
+    assert_eq!(outputs.len(), 2);
+    let output = outputs.iter().find(|o| o.token == "AO1").unwrap();
+    assert_eq!(output.output_token, "speaker-1");
+    assert_eq!(decoders[0].token, "AD1");
+    assert!(
+        fixture
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(action, _, _)| action.rsplit('/').next().unwrap().starts_with("Get"))
+    );
+    server.abort();
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gmv_protocol::session::onvif::v1::{Channel, MediaVersion, Profile};
+use gmv_protocol::session::onvif::v1::{Channel, MediaVersion, Profile, SourceSelection};
 use ipnet::IpNet;
 use oxvif::client::AuthenticationMode;
 use oxvif::soap::SoapError;
@@ -238,11 +238,23 @@ fn verify_device_identity(info: &DeviceInfo) -> Result<(), Status> {
     Ok(())
 }
 
+pub(crate) fn selected_profile<'a>(
+    channels: &'a [Channel],
+    source: &SourceSelection,
+) -> Option<&'a Profile> {
+    channels
+        .iter()
+        .find(|channel| channel.channel_id == source.channel_id)?
+        .profiles
+        .iter()
+        .find(|profile| profile.profile_id == source.profile_id)
+}
+
 pub(crate) async fn stream_uri(
     policy: &Policy,
     record: &crate::catalog::Record,
     credential: &Credential,
-    source: &gmv_protocol::session::onvif::v1::SourceSelection,
+    source: &SourceSelection,
 ) -> Result<Url, Status> {
     let endpoint = policy.device_address(&record.address)?;
     let host = match endpoint.host() {
@@ -261,14 +273,10 @@ pub(crate) async fn stream_uri(
     }
     let (client, media, observed) = inspect_catalog(policy, &endpoint, credential).await?;
     record.verify_identity(&observed.info)?;
+    let expected = selected_profile(&record.snapshot.channels, source);
     if observed.media_version as i32 != record.snapshot.media_version
-        || !observed.channels.iter().any(|channel| {
-            channel.channel_id == source.channel_id
-                && channel
-                    .profiles
-                    .iter()
-                    .any(|profile| profile.profile_id == source.profile_id)
-        })
+        || expected.is_none()
+        || selected_profile(&observed.channels, source) != expected
     {
         return Err(Status::failed_precondition(
             "ONVIF profile mapping changed; refresh the directory",

@@ -290,18 +290,8 @@ impl Live {
                 "ONVIF source revision changed or is stale",
             ));
         }
-        record
-            .snapshot
-            .channels
-            .into_iter()
-            .find(|channel| channel.channel_id == source.channel_id)
-            .and_then(|channel| {
-                channel
-                    .profiles
-                    .into_iter()
-                    .find(|profile| profile.profile_id == source.profile_id)
-            })
-            .map(|profile| profile.encoding)
+        device::selected_profile(&record.snapshot.channels, source)
+            .map(|profile| profile.encoding.clone())
             .ok_or_else(|| Status::not_found("ONVIF channel profile does not exist"))
     }
 

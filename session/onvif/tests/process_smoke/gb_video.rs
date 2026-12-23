@@ -59,6 +59,108 @@ struct MediaCounts {
 }
 
 #[tokio::test]
+#[ignore = "requires built Guard, both Sessions, Stream and FFmpeg"]
+async fn mixed_catalog_preview_profiles() -> Result<()> {
+    let network = Network::new().await?;
+    let mut deployment = Deployment::new(&network, true)?;
+    let (sip_port, config) = gb_config(&mut deployment);
+    let mut guard = deployment.start_guard()?;
+    let mut onvif = deployment.start_session()?;
+    let mut gb = deployment.start("gmv-session-gb28181", &config)?;
+    let mut stream = deployment.start_stream()?;
+    let client = Guard::connect(
+        &deployment,
+        true,
+        vec![&mut guard, &mut onvif, &mut gb, &mut stream],
+    )
+    .await?;
+    let camera = Camera::start(network.camera, Codec::H264, &deployment.device_password).await?;
+    let soap = Soap::start(
+        network.camera,
+        &deployment.device_password,
+        true,
+        vec![
+            Profile {
+                id: 9,
+                source: 7,
+                codec: "H264",
+                uri: camera.uri().into(),
+            },
+            Profile {
+                id: 4,
+                source: 3,
+                codec: "H265",
+                uri: String::new(),
+            },
+        ],
+    )
+    .await?;
+    let enrolled = enroll(&client, &soap.address).await?;
+    let device = client
+        .get(&format!(
+            "{PREFIX}/devices/{}",
+            field(&enrolled, "device_id")
+        ))
+        .await?;
+    let channel = device["channels"]
+        .as_array()
+        .context("NVR channels")?
+        .iter()
+        .position(|ch| ch["profiles"][0]["encoding"] == "H264")
+        .context("H264 channel")?;
+    let profile = &device["channels"][channel]["profiles"][0];
+    assert_eq!(profile.get("bitrate_kbps"), Some(&Value::Null));
+    assert_eq!(profile.get("frame_rate"), Some(&Value::Null));
+    let live = Live {
+        guard: &client,
+        device,
+    };
+    let subscription = id();
+    live.start(&subscription, channel, 0).await?;
+    live.ready(&subscription, |_| true, false).await?;
+    assert_eq!(camera.count("PLAY"), 1);
+    assert_eq!(
+        live.stop(&subscription).await?["device_teardown"],
+        "confirmed"
+    );
+
+    let (stats, mut device) =
+        register_camera(&client, &deployment, sip_port, Codec::H264, &[]).await?;
+    let contract = client.get("/api-docs/openapi.json").await?;
+    let preview = &contract["paths"]["/openapi/v1/gb28181/devices/{device_id}/channels/{channel_id}/preview"]
+        ["post"];
+    let profiles = &preview["requestBody"]["content"]["application/json"]["schema"]["properties"]["stream_profile"];
+    assert_eq!(profiles["default"], "main");
+    let sub = profiles["enum"]
+        .as_array()
+        .context("preview profiles")?
+        .iter()
+        .find(|v| *v == "sub")
+        .and_then(Value::as_str)
+        .context("sub profile")?;
+    let mut streams = Vec::new();
+    for profile in [None, Some(sub)] {
+        streams.push(check_preview(&client, &deployment.origin, profile).await?);
+        timeout(Duration::from_secs(25), async {
+            while stats.byes.load(Ordering::Relaxed) < streams.len() {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .context("released preview did not close its dialog")?;
+    }
+    assert_ne!(streams[0], streams[1]);
+    assert_eq!(stats.invites.load(Ordering::Relaxed), 2);
+    assert_eq!(stats.byes.load(Ordering::Relaxed), 2);
+    device.shutdown().await;
+    stream.stop().await?;
+    gb.stop().await?;
+    onvif.stop().await?;
+    guard.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires built Guard, GB28181 Session, Stream, AVAI, FFmpeg and ONNX Runtime"]
 async fn gb_live_video_analysis() -> Result<()> {
     let network = Network::new().await?;
@@ -87,7 +189,11 @@ async fn gb_expired_analysis_hold_cleanup() -> Result<()> {
     .await
 }
 
-fn gb_config(deployment: &Deployment<'_>) -> (u16, Value) {
+fn gb_config(deployment: &mut Deployment<'_>) -> (u16, Value) {
+    deployment.guard["guard"]["registry"]["allowed_nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": PLATFORM, "kind": "session-gb28181"}));
     let [sip, http, grpc] = support::ports();
     let session_config = json!({
         "log": {"file": false, "level": "warn"},
@@ -106,31 +212,13 @@ fn gb_config(deployment: &Deployment<'_>) -> (u16, Value) {
     (sip, session_config)
 }
 
-async fn run_gb(
-    network: &Network,
+async fn register_camera(
+    client: &Guard,
+    deployment: &Deployment<'_>,
+    sip_port: u16,
     codec: Codec,
     startup_faults: &'static [StartupFault],
-) -> Result<()> {
-    let mut deployment = Deployment::new(network, false)?;
-    deployment.guard["guard"]["registry"]["allowed_nodes"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"id": PLATFORM, "kind": "session-gb28181"}));
-    let avai_config = prepare_avai(&mut deployment, codec == Codec::H264)?;
-    let (sip_port, session_config) = gb_config(&deployment);
-    let (mut guard, mut gb, mut stream, mut avai) = (
-        deployment.start_guard()?,
-        deployment.start("gmv-session-gb28181", &session_config)?,
-        deployment.start_stream()?,
-        deployment.start("avai", &avai_config)?,
-    );
-    install_temporal_model(deployment.directory.path()).await?;
-    let client = Guard::connect_gb(
-        &deployment,
-        PLATFORM,
-        vec![&mut guard, &mut gb, &mut stream, &mut avai],
-    )
-    .await?;
+) -> Result<(Arc<MediaCounts>, JoinSet<Result<()>>)> {
     client
         .post(
             "/api/v2/gb28181/devices",
@@ -148,7 +236,33 @@ async fn run_gb(
     });
     let mut device = JoinSet::new();
     device.spawn(serve_device(sip_port, Arc::new(fixture), stats.clone()));
-    await_gb_catalog(&client, &mut device).await?;
+    await_gb_catalog(client, &mut device).await?;
+    Ok((stats, device))
+}
+
+async fn run_gb(
+    network: &Network,
+    codec: Codec,
+    startup_faults: &'static [StartupFault],
+) -> Result<()> {
+    let mut deployment = Deployment::new(network, false)?;
+    let (sip_port, session_config) = gb_config(&mut deployment);
+    let avai_config = prepare_avai(&mut deployment, codec == Codec::H264)?;
+    let (mut guard, mut gb, mut stream, mut avai) = (
+        deployment.start_guard()?,
+        deployment.start("gmv-session-gb28181", &session_config)?,
+        deployment.start_stream()?,
+        deployment.start("avai", &avai_config)?,
+    );
+    install_temporal_model(deployment.directory.path()).await?;
+    let client = Guard::connect_gb(
+        &deployment,
+        PLATFORM,
+        vec![&mut guard, &mut gb, &mut stream, &mut avai],
+    )
+    .await?;
+    let (stats, mut device) =
+        register_camera(&client, &deployment, sip_port, codec, startup_faults).await?;
     if !startup_faults.is_empty() {
         check_start_cleanup(&deployment, &client, &session_config, &stats).await?;
     }
@@ -160,7 +274,7 @@ async fn run_gb(
     if startup_faults.contains(&StartupFault::AuthorizationExpired) {
         check_reused_hold_failure(&client, &session_config, &stats, a_id, b_id).await?;
     }
-    check_preview(&client, &deployment.origin).await?;
+    check_preview(&client, &deployment.origin, Some("main")).await?;
     let before = await_window(&client, b_id, "decoded_frames", false).await?;
     assert_eq!(
         stats.invites.load(Ordering::Relaxed),
@@ -680,7 +794,10 @@ async fn await_gb_catalog(client: &Guard, device: &mut JoinSet<Result<()>>) -> R
                     "/api/v2/gb28181/devices/{DEVICE}/channels?session_node_id={PLATFORM}"
                 ))
                 .await?;
-            if channels.to_string().contains(CHANNEL) {
+            if channels.as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row["device_id"] == DEVICE && row["channel_id"] == CHANNEL)
+            }) {
                 break Ok::<(), anyhow::Error>(());
             }
             if let Some(result) = device.try_join_next() {
@@ -695,10 +812,29 @@ async fn await_gb_catalog(client: &Guard, device: &mut JoinSet<Result<()>>) -> R
     Ok(())
 }
 
-async fn check_preview(client: &Guard, origin: &str) -> Result<()> {
-    let accepted = client.post(&format!("/api/v2/gb28181/devices/{DEVICE}/channels/{CHANNEL}/preview"), json!({
-        "request_id": id(), "session_node_id": PLATFORM, "stream_profile": "main", "output_type": "fmp4",
-    })).await?;
+async fn check_preview(client: &Guard, origin: &str, profile: Option<&str>) -> Result<String> {
+    let devices = client.get("/api/v2/devices").await?;
+    let device = devices
+        .as_array()
+        .context("device list")?
+        .iter()
+        .find(|d| d["session_node_id"] == PLATFORM && d["device_id"] == DEVICE)
+        .context("GB28181 device")?;
+    let device_id = field(device, "device_id");
+    let channel_id = device["channels"][0].as_str().context("GB28181 channel")?;
+    assert_eq!(channel_id, CHANNEL);
+    let mut request = json!({
+        "request_id": id(), "session_node_id": device["session_node_id"], "output_type": "fmp4",
+    });
+    if let Some(profile) = profile {
+        request["stream_profile"] = json!(profile);
+    }
+    let accepted = client
+        .post(
+            &format!("/api/v2/gb28181/devices/{device_id}/channels/{channel_id}/preview"),
+            request,
+        )
+        .await?;
     let operation = field(&accepted, "operation_id");
     let preview = timeout(Duration::from_secs(15), async {
         loop {
@@ -719,6 +855,20 @@ async fn check_preview(client: &Guard, origin: &str) -> Result<()> {
     })
     .await
     .context("GB28181 preview did not become ready")??;
+    let expected = profile.unwrap_or("main");
+    assert_eq!(preview["session_node_id"], device["session_node_id"]);
+    assert_eq!(preview["device_id"], device_id);
+    assert_eq!(preview["channel_id"], channel_id);
+    assert_eq!(preview["requested_stream_profile"], expected);
+    assert_eq!(preview["effective_stream_profile"], expected);
+    assert_eq!(
+        preview["stream_profile_verification"],
+        if expected == "sub" {
+            "confirmed"
+        } else {
+            "unverified"
+        }
+    );
     decode_media(client, field(&preview, "endpoint"), origin).await?;
     let stream_id = field(&preview, "stream_id");
     client
@@ -729,7 +879,7 @@ async fn check_preview(client: &Guard, origin: &str) -> Result<()> {
             }),
         )
         .await?;
-    Ok(())
+    Ok(stream_id.to_owned())
 }
 
 struct AccessUnit {
@@ -1008,8 +1158,15 @@ async fn serve_device(port: u16, fixture: Arc<Program>, stats: Arc<MediaCounts>)
                         if fault.is_some_and(StartupFault::early_registration) {
                             stats.startup_gate.notified().await;
                         }
+                        let stream_number = message.lines().find_map(|line| line.strip_prefix("a=streamnumber:"))
+                            .context("missing live profile")?;
+                        let echo = match stream_number {
+                            "0" => "",
+                            "1" => "a=streamnumber:1\r\n",
+                            _ => bail!("unexpected live profile"),
+                        };
                         let answer_ssrc = if fault == Some(StartupFault::InvalidAnswer) { ssrc + 1 } else { ssrc };
-                        let sdp = format!("v=0\r\no={DEVICE} 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 30000 RTP/AVP 96\r\na=sendonly\r\na=rtpmap:96 PS/90000\r\ny={answer_ssrc:010}\r\n");
+                        let sdp = format!("v=0\r\no={DEVICE} 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 30000 RTP/AVP 96\r\na=sendonly\r\na=rtpmap:96 PS/90000\r\n{echo}y={answer_ssrc:010}\r\n");
                         respond(&sip, remote, message, &format!("Contact: {contact}\r\nContent-Type: application/sdp\r\n"), &sdp).await?;
                         if matches!(fault, Some(StartupFault::EarlyRegistration | StartupFault::AuthorizationExpired)) {
                             stats.startup_gate.notified().await;
