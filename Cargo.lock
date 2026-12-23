@@ -392,7 +392,6 @@ dependencies = [
 [[package]]
 name = "base"
 version = "0.2.0"
-source = "git+https://github.com/epimore/pigs.git?rev=5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc#5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc"
 dependencies = [
  "aes 0.7.5",
  "aes-gcm",
@@ -466,7 +465,6 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 [[package]]
 name = "base_db"
 version = "0.1.0"
-source = "git+https://github.com/epimore/pigs.git?rev=5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc#5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc"
 dependencies = [
  "sqlx",
  "thiserror 2.0.18",
@@ -475,7 +473,6 @@ dependencies = [
 [[package]]
 name = "base_mqtt"
 version = "0.1.0"
-source = "git+https://github.com/epimore/pigs.git?rev=5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc#5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc"
 dependencies = [
  "base",
  "rumqttc",
@@ -485,7 +482,6 @@ dependencies = [
 [[package]]
 name = "base_rpc"
 version = "0.1.0"
-source = "git+https://github.com/epimore/pigs.git?rev=5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc#5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc"
 dependencies = [
  "base",
  "rustls 0.23.41",
@@ -700,7 +696,6 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 [[package]]
 name = "cfg_lib"
 version = "0.1.0"
-source = "git+https://github.com/epimore/pigs.git?rev=5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc#5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc"
 dependencies = [
  "cfg_macro",
  "clap",
@@ -710,7 +705,6 @@ dependencies = [
 [[package]]
 name = "cfg_macro"
 version = "0.1.0"
-source = "git+https://github.com/epimore/pigs.git?rev=5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc#5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -855,7 +849,6 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 [[package]]
 name = "constructor"
 version = "0.2.0"
-source = "git+https://github.com/epimore/pigs.git?rev=5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc#5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1289,7 +1282,6 @@ dependencies = [
 [[package]]
 name = "exception"
 version = "0.1.0"
-source = "git+https://github.com/epimore/pigs.git?rev=5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc#5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc"
 dependencies = [
  "anyhow",
  "thiserror 2.0.18",
@@ -1805,7 +1797,6 @@ dependencies = [
 [[package]]
 name = "gmv_pjsip"
 version = "0.1.0"
-source = "git+https://github.com/epimore/gmv_pjsip.git?rev=5fbb1555f7a55f8f0dc8a0b3da0abf7179788faf#5fbb1555f7a55f8f0dc8a0b3da0abf7179788faf"
 dependencies = [
  "base",
  "encoding_rs",
@@ -1816,7 +1807,6 @@ dependencies = [
 [[package]]
 name = "gmv_pjsip_sys"
 version = "0.1.0"
-source = "git+https://github.com/epimore/gmv_pjsip.git?rev=5fbb1555f7a55f8f0dc8a0b3da0abf7179788faf#5fbb1555f7a55f8f0dc8a0b3da0abf7179788faf"
 dependencies = [
  "bindgen 0.70.1",
  "cc",
@@ -4532,7 +4522,6 @@ dependencies = [
 [[package]]
 name = "sys_metrics"
 version = "0.1.0"
-source = "git+https://github.com/epimore/pigs.git?rev=5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc#5a82a0e8b9d14a74ba8b7c33a4f0a6ab156ae9bc"
 dependencies = [
  "sysinfo",
 ]
