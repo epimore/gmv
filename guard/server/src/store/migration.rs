@@ -100,7 +100,10 @@ pub const MYSQL_0004_INDEXES: &[(&str, &str, &str)] = &[(
     "CREATE INDEX idx_guard_command_integration_created ON guard_command(integration_id, created_at_ms)",
 )];
 
-pub fn migration_pairs() -> [(&'static str, &'static str); 9] {
+pub const MYSQL_0011: &str = include_str!("../../migrations/mysql/0011_guard_live_analysis.sql");
+pub const SQLITE_0011: &str = include_str!("../../migrations/sqlite/0011_guard_live_analysis.sql");
+
+pub fn migration_pairs() -> [(&'static str, &'static str); 10] {
     [
         (MYSQL_0001, SQLITE_0001),
         (MYSQL_0003, SQLITE_0003),
@@ -111,6 +114,7 @@ pub fn migration_pairs() -> [(&'static str, &'static str); 9] {
         (MYSQL_0008, SQLITE_0008),
         (MYSQL_0009, SQLITE_0009),
         (MYSQL_0010, SQLITE_0010),
+        (MYSQL_0011, SQLITE_0011),
     ]
 }
 
@@ -160,6 +164,11 @@ pub const MIGRATIONS: &[base_db::migration::Migration] = &[
         name: "guard_capture",
         sql: SQLITE_0010,
     },
+    base_db::migration::Migration {
+        version: 11,
+        name: "guard_live_analysis",
+        sql: SQLITE_0011,
+    },
 ];
 
 pub const MYSQL_MIGRATIONS: &[base_db::migration::Migration] = &[
@@ -207,5 +216,10 @@ pub const MYSQL_MIGRATIONS: &[base_db::migration::Migration] = &[
         version: 10,
         name: "guard_capture",
         sql: MYSQL_0010,
+    },
+    base_db::migration::Migration {
+        version: 11,
+        name: "guard_live_analysis",
+        sql: MYSQL_0011,
     },
 ];

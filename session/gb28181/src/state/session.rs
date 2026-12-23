@@ -11,6 +11,8 @@ use crate::state;
 use base::dashmap::DashMap;
 use base::dashmap::mapref::entry::Entry;
 
+use base::err::BaseErrorCode;
+use base::exception::{GlobalError, GlobalResult};
 use base::log::warn;
 use base::once_cell::sync::Lazy;
 use base::tokio::sync::Mutex as AsyncMutex;
@@ -183,6 +185,78 @@ impl Cache {
         }
     }
 
+    pub(crate) fn analysis_hold(stream_id: &str, token: &str) -> Option<(String, i64)> {
+        let now = base::chrono::Utc::now().timestamp_millis();
+        if stream_id.is_empty() {
+            GENERAL_CACHE.shared.stream_map.iter().find_map(|entry| {
+                let expires = *entry.analysis_holds.get(token)?;
+                (expires > now && !entry.is_closing()).then(|| (entry.key().clone(), expires))
+            })
+        } else {
+            let entry = GENERAL_CACHE.shared.stream_map.get(stream_id)?;
+            let expires = *entry.analysis_holds.get(token)?;
+            (expires > now && !entry.is_closing()).then(|| (stream_id.into(), expires))
+        }
+    }
+
+    pub(crate) fn has_analysis_hold(stream_id: &str) -> bool {
+        let now = base::chrono::Utc::now().timestamp_millis();
+        GENERAL_CACHE
+            .shared
+            .stream_map
+            .get(stream_id)
+            .is_some_and(|stream| stream.analysis_holds.values().any(|expiry| *expiry > now))
+    }
+
+    pub(crate) fn set_analysis_hold(
+        stream_id: &str,
+        token: &str,
+        expiry: i64,
+        renew: bool,
+    ) -> GlobalResult<()> {
+        use crate::register::core::{Register, TimeScheduleKey};
+        let now = base::chrono::Utc::now().timestamp_millis();
+        let unavailable = || {
+            GlobalError::new_biz_error(
+                BaseErrorCode::InvalidState.code(),
+                "live analysis input hold is unavailable",
+                |_| {},
+            )
+        };
+        let mut stream = GENERAL_CACHE
+            .shared
+            .stream_map
+            .get_mut(stream_id)
+            .ok_or_else(unavailable)?;
+        if stream.is_closing() || expiry <= now || expiry > now + 60_000 {
+            return Err(unavailable());
+        }
+        match stream.analysis_holds.get(token) {
+            Some(current) if *current <= now => return Err(unavailable()),
+            Some(current) if *current >= expiry => return Ok(()),
+            None if renew || stream.analysis_holds.len() >= 16 => return Err(unavailable()),
+            _ => {}
+        }
+        let key =
+            TimeScheduleKey::AnalysisHoldExpiry(Arc::from(stream_id), Arc::from(token), expiry);
+        Register::scheduler().insert_register(key, Duration::from_millis((expiry - now) as u64))?;
+        stream.analysis_holds.insert(token.into(), expiry);
+        stream.gmv_token_sets.insert(token.into());
+        Ok(())
+    }
+
+    pub(crate) fn expire_analysis_hold(stream_id: &str, token: &str, expiry: i64) -> bool {
+        let Some(mut stream) = GENERAL_CACHE.shared.stream_map.get_mut(stream_id) else {
+            return false;
+        };
+        if stream.analysis_holds.get(token) != Some(&expiry) {
+            return false;
+        }
+        stream.analysis_holds.remove(token);
+        stream.gmv_token_sets.remove(token);
+        stream.gmv_token_sets.is_empty()
+    }
+
     pub fn stream_map_insert_info(
         stream_id: String,
         device_id: String,
@@ -280,6 +354,7 @@ impl Cache {
             Entry::Vacant(vac) => {
                 vac.insert(StreamTable {
                     gmv_token_sets: HashSet::new(),
+                    analysis_holds: HashMap::new(),
                     device_id,
                     channel_id,
                     proxy_addr,
@@ -459,6 +534,7 @@ impl Cache {
             Some(token) => match GENERAL_CACHE.shared.stream_map.entry(stream_id.to_string()) {
                 Entry::Occupied(mut occ) => {
                     occ.get_mut().gmv_token_sets.remove(token);
+                    occ.get_mut().analysis_holds.remove(token);
                 }
                 Entry::Vacant(_) => {}
             },
@@ -472,6 +548,7 @@ impl Cache {
             .get_mut(stream_id)
             .map(|mut stream| {
                 stream.gmv_token_sets.remove(token);
+                stream.analysis_holds.remove(token);
                 stream.gmv_token_sets.len()
             })
     }
@@ -1590,6 +1667,7 @@ struct StateEntry {
 
 struct StreamTable {
     gmv_token_sets: HashSet<String>,
+    analysis_holds: HashMap<String, i64>,
     device_id: String,
     channel_id: String,
     proxy_addr: String,
@@ -1841,6 +1919,7 @@ mod tests {
     fn stream_table() -> StreamTable {
         StreamTable {
             gmv_token_sets: Default::default(),
+            analysis_holds: Default::default(),
             device_id: "device-id".to_string(),
             channel_id: "channel-id".to_string(),
             proxy_addr: "".to_string(),
@@ -1854,6 +1933,37 @@ mod tests {
             lifecycle: StreamLifecycle::Playing,
             close_notify: Arc::new(Notify::new()),
         }
+    }
+
+    #[test]
+    fn analysis_hold_expiry_cannot_release_a_renewed_hold_or_another_consumer() {
+        let id = format!("analysis-hold-{}", uuid::Uuid::new_v4());
+        assert!(Cache::stream_map_insert_info(
+            id.clone(),
+            "device-a".into(),
+            "channel-a".into(),
+            19,
+            "proxy".into(),
+            "stream".into(),
+            "dialog".into(),
+            1,
+            AccessMode::Live,
+        ));
+        let expires = base::chrono::Utc::now().timestamp_millis() + 30_000;
+        {
+            let mut stream = GENERAL_CACHE.shared.stream_map.get_mut(&id).unwrap();
+            stream
+                .gmv_token_sets
+                .extend(["preview".into(), "analysis".into()]);
+            stream.analysis_holds.insert("analysis".into(), expires);
+        }
+        assert!(Cache::has_analysis_hold(&id));
+        assert!(!Cache::expire_analysis_hold(&id, "analysis", expires - 1));
+        assert!(Cache::analysis_hold(&id, "analysis").is_some());
+        assert!(!Cache::expire_analysis_hold(&id, "analysis", expires));
+        assert!(!Cache::has_analysis_hold(&id));
+        assert!(Cache::stream_map_contains_token(&id, &"preview".into()));
+        Cache::stream_map_remove(&id, None);
     }
 
     #[test]

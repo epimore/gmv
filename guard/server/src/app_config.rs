@@ -221,6 +221,8 @@ fn parse_allowed_node_kind(kind: &str) -> Option<(crate::core::NodeKind, &'stati
 pub struct HttpConfig {
     #[serde(default)]
     pub onvif_catalog: Option<crate::api::v2::http::onvif::OnvifCatalogConfig>,
+    #[serde(default)]
+    pub analysis: Option<gmv_nodec::frame_transport::Config>,
     #[serde(default = "default_bind_addr")]
     pub bind_addr: SocketAddr,
     #[serde(default = "default_origins")]
@@ -245,6 +247,7 @@ impl Default for HttpConfig {
     fn default() -> Self {
         Self {
             onvif_catalog: None,
+            analysis: None,
             bind_addr: default_bind_addr(),
             origins: default_origins(),
             ui_dist_dir: default_ui_dist_dir(),

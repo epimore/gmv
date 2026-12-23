@@ -61,6 +61,13 @@ pub struct RuntimeInput {
     pub height: u32,
 }
 
+#[derive(Debug, Clone)]
+pub struct RuntimeVideoFrame {
+    pub rgb24: Bytes,
+    pub width: u32,
+    pub height: u32,
+}
+
 pub trait RuntimeProvider: Send + Sync {
     fn descriptor(&self) -> RuntimeDescriptor;
 
@@ -77,6 +84,23 @@ pub trait ModelInstance: Send + Sync {
     fn identity(&self) -> &ModelIdentity;
     fn runtime(&self) -> &str;
     fn capabilities(&self) -> &[String];
+
+    fn temporal_input(&self) -> Option<&gmv_model_package::TemporalInputContract> {
+        None
+    }
+
+    fn infer_video<'a>(
+        &'a self,
+        _frames: &'a [RuntimeVideoFrame],
+        _context: RuntimeCallContext,
+    ) -> RuntimeFuture<'a, InferenceResult> {
+        Box::pin(async {
+            Err(ModelError::new(
+                "model_input_contract_mismatch",
+                "model does not accept a continuous video window",
+            ))
+        })
+    }
 
     fn unload<'a>(&'a self, context: RuntimeCallContext) -> RuntimeFuture<'a, ()>;
 

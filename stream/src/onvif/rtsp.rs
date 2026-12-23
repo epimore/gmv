@@ -495,81 +495,119 @@ impl Connection {
             .try_send(crate::media::MediaDispatch::Pull(key, receiver))
             .map_err(|_| Status::resource_exhausted("Stream media dispatcher busy"))?;
         let mut keepalive = tokio::time::interval(Duration::from_secs(5));
-        let mut validate = tokio::time::interval(Duration::from_secs(2));
-        let mut last_packet = Instant::now();
-        let mut seen_ssrc = None;
-        let mut ready = false;
-        let startup_deadline = Instant::now() + Duration::from_secs(16);
-        let receiver_ssrc = u32::from_be_bytes(
-            uuid::Uuid::new_v4().as_bytes()[..4]
-                .try_into()
-                .expect("four UUID bytes"),
-        );
-        loop {
-            let frame = if let Some(frame) = self.frames.pop_front() {
-                frame
-            } else {
-                tokio::select! {
-                    biased;
-                    _ = validate.tick() => {
-                        self.authority.acquire_target(self.grant.clone()).await?;
-                        if !ready && Register::actual_media_profile(stream_id).is_some_and(|profile| {
-                            match codec {
-                                "h264" => profile.video_codec.starts_with("avc1."),
-                                "h265" => profile.video_codec.starts_with("hev1.") || profile.video_codec.starts_with("hvc1."),
-                                _ => false,
+        let authority = Self::maintain_authorization(self.authority.clone(), self.grant.clone());
+        let media = async {
+            let mut profile_check = tokio::time::interval(Duration::from_millis(200));
+            let mut last_packet = Instant::now();
+            let mut seen_ssrc = None;
+            let mut ready = false;
+            let startup_deadline = Instant::now() + Duration::from_secs(16);
+            let receiver_ssrc = u32::from_be_bytes(
+                uuid::Uuid::new_v4().as_bytes()[..4]
+                    .try_into()
+                    .expect("four UUID bytes"),
+            );
+            loop {
+                let frame = if let Some(frame) = self.frames.pop_front() {
+                    frame
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = profile_check.tick(), if !ready => {
+                            if Register::actual_media_profile(stream_id).is_some_and(|profile| {
+                                match codec {
+                                    "h264" => profile.video_codec.starts_with("avc1."),
+                                    "h265" => profile.video_codec.starts_with("hev1.") || profile.video_codec.starts_with("hvc1."),
+                                    _ => false,
+                                }
+                            }) {
+                                ready = true;
+                                status.send_replace(PullObservation { state: LiveState::Ready as i32, codec: codec.to_owned(), device_teardown_confirmed: false });
                             }
-                        }) {
-                            ready = true;
-                            status.send_replace(PullObservation { state: LiveState::Ready as i32, codec: codec.to_owned(), device_teardown_confirmed: false });
+                            if !ready && Instant::now() > startup_deadline { return Err(Status::failed_precondition("ONVIF media never became decodable")); }
+                            continue;
                         }
-                        if !ready && Instant::now() > startup_deadline { return Err(Status::failed_precondition("ONVIF media never became decodable")); }
-                        continue;
+                        _ = keepalive.tick() => {
+                            let reply = self.exchange(Method::GetParameter, &target, &[]).await?;
+                            if matches!(reply.status(), StatusCode::MethodNotAllowed | StatusCode::NotImplemented) {
+                                success(self.exchange(Method::Options, &target, &[]).await?)?;
+                            } else { success(reply)?; }
+                            if seen_ssrc.is_some() { self.receiver_report(receiver_ssrc).await?; }
+                            continue;
+                        }
+                        () = tokio::time::sleep_until(last_packet + PACKET_IDLE) => return Err(network()),
+                        message = self.read_message() => match message? {
+                            Message::Data(frame) => frame,
+                            _ => return Err(Status::failed_precondition("unexpected RTSP control message")),
+                        }
                     }
-                    _ = keepalive.tick() => {
-                        let reply = self.exchange(Method::GetParameter, &target, &[]).await?;
-                        if matches!(reply.status(), StatusCode::MethodNotAllowed | StatusCode::NotImplemented) {
-                            success(self.exchange(Method::Options, &target, &[]).await?)?;
-                        } else { success(reply)?; }
-                        if seen_ssrc.is_some() { self.receiver_report(receiver_ssrc).await?; }
-                        continue;
+                };
+                if frame.channel_id() == 1 {
+                    if rtcp_bye(&frame.into_body()) {
+                        return Err(network());
                     }
-                    () = tokio::time::sleep_until(last_packet + PACKET_IDLE) => return Err(network()),
-                    message = self.read_message() => match message? {
-                        Message::Data(frame) => frame,
-                        _ => return Err(Status::failed_precondition("unexpected RTSP control message")),
-                    }
+                    continue;
                 }
-            };
-            if frame.channel_id() == 1 {
-                if rtcp_bye(&frame.into_body()) {
+                if frame.channel_id() != 0 {
+                    continue;
+                }
+                let data = Bytes::from(frame.into_body());
+                let packet = match rtp_types::RtpPacket::parse(data.as_ref()) {
+                    Ok(packet) if packet.payload_type() == payload => packet,
+                    _ => continue,
+                };
+                if seen_ssrc.is_some_and(|ssrc| ssrc != packet.ssrc()) {
                     return Err(network());
                 }
-                continue;
+                seen_ssrc = Some(packet.ssrc());
+                let payload_start = packet.payload_offset();
+                let packet = RtpPacket {
+                    ssrc: packet.ssrc(),
+                    timestamp: packet.timestamp(),
+                    marker: packet.marker_bit(),
+                    seq: packet.sequence_number(),
+                    payload: data.slice(payload_start..payload_start + packet.payload_len()),
+                };
+                last_packet = Instant::now();
+                Register::push_pull_packet(key, stream_id, payload, self.peer, packet)
+                    .map_err(|_| network())?;
             }
-            if frame.channel_id() != 0 {
-                continue;
+        };
+        tokio::select! {
+            biased;
+            error = authority => Err(error),
+            outcome = media => outcome,
+        }
+    }
+
+    async fn maintain_authorization(
+        mut authority: PullAuthorityClient<Channel>,
+        connection: PullConnection,
+    ) -> Status {
+        let binding = connection.binding.as_ref().expect("validated pull binding");
+        let mut expires = binding.deadline_epoch_ms;
+        let mut check = tokio::time::interval(Duration::from_secs(2));
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let remaining =
+                Duration::from_millis(expires.saturating_sub(now_ms()).max(0).cast_unsigned());
+            let result = tokio::time::timeout(remaining, async {
+                check.tick().await;
+                tokio::time::timeout(CONTROL_TIMEOUT, authority.validate_pull(connection.clone()))
+                    .await
+            })
+            .await;
+            match result {
+                Ok(Ok(Ok(reply))) => {
+                    expires = reply
+                        .into_inner()
+                        .expires_at_epoch_ms
+                        .min(binding.deadline_epoch_ms);
+                }
+                Ok(Ok(Err(error))) => return error,
+                Ok(Err(_)) => return network(),
+                Err(_) => return Status::failed_precondition("ONVIF pull authorization expired"),
             }
-            let data = Bytes::from(frame.into_body());
-            let packet = match rtp_types::RtpPacket::parse(data.as_ref()) {
-                Ok(packet) if packet.payload_type() == payload => packet,
-                _ => continue,
-            };
-            if seen_ssrc.is_some_and(|ssrc| ssrc != packet.ssrc()) {
-                return Err(network());
-            }
-            seen_ssrc = Some(packet.ssrc());
-            let payload_start = packet.payload_offset();
-            let packet = RtpPacket {
-                ssrc: packet.ssrc(),
-                timestamp: packet.timestamp(),
-                marker: packet.marker_bit(),
-                seq: packet.sequence_number(),
-                payload: data.slice(payload_start..payload_start + packet.payload_len()),
-            };
-            last_packet = Instant::now();
-            Register::push_pull_packet(key, stream_id, payload, self.peer, packet)
-                .map_err(|_| network())?;
         }
     }
 

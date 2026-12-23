@@ -11,6 +11,7 @@ pub(super) struct WorkerContext {
     pub(super) task_cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
     pub(super) event_sender: Arc<RwLock<Option<NodeEventSender>>>,
     pub(super) running: Arc<AtomicUsize>,
+    pub(super) video_slots: Arc<base::tokio::sync::Semaphore>,
 }
 
 pub(super) async fn worker_loop(context: WorkerContext) {
@@ -109,6 +110,24 @@ async fn process_task(
                 .await;
         }
     };
+    if let Some(gmv_protocol::avai::v1::source_spec::Source::LiveStream(live)) = request
+        .source
+        .as_ref()
+        .and_then(|source| source.source.as_ref())
+    {
+        let Ok(_video_slot) = context.video_slots.try_acquire() else {
+            return context
+                .repository
+                .fail_pending(
+                    task_id,
+                    "video_execution_capacity",
+                    "AVAI temporal execution capacity is exhausted",
+                    now_epoch_ms(),
+                )
+                .await;
+        };
+        return super::video::execute(context, &record, &request, live, captured).await;
+    }
     let binding = captured.binding().encode()?;
     let Some(_claimed) = context
         .repository
@@ -317,7 +336,7 @@ fn log_identifier(value: &str) -> &str {
     }
 }
 
-async fn task_deadline(deadline_epoch_ms: i64) {
+pub(super) async fn task_deadline(deadline_epoch_ms: i64) {
     if deadline_epoch_ms == 0 {
         std::future::pending::<()>().await;
     } else {
@@ -329,7 +348,7 @@ async fn task_deadline(deadline_epoch_ms: i64) {
     }
 }
 
-fn runtime_deadline(deadline_epoch_ms: i64) -> Instant {
+pub(super) fn runtime_deadline(deadline_epoch_ms: i64) -> Instant {
     let local = Instant::now() + MANAGED_INFERENCE_TIMEOUT;
     if deadline_epoch_ms == 0 {
         return local;

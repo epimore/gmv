@@ -44,6 +44,7 @@ tower = { workspace = true, features = ["util"] }
 tokio = { version = "1.52", features = ["macros", "rt-multi-thread"] }
 
 [features]
+live-video-fault-tests = []
 default = ["db-all"]
 db-all = ["db-mysql", "db-sqlite"]
 db-mysql = ["base_db/mysql"]

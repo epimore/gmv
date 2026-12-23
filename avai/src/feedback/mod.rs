@@ -233,7 +233,7 @@ pub fn safe_source_ref(source: &SourceSpec) -> Option<String> {
                 resource.resource_type, resource.resource_id
             )
         }
-        Source::StreamFrame(_) => return None,
+        Source::StreamFrame(_) | Source::LiveStream(_) => return None,
     };
     (value.len() <= SOURCE_REF_MAX).then_some(value)
 }

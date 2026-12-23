@@ -129,6 +129,7 @@ pub async fn start_guard(
     ));
     let mut store = InMemoryGuardStore::default();
     store.captures.repository = Some(persistent.command_repository());
+    store.live_analysis = Some(crate::store::live_analysis::Repository::new(&persistent));
     let auth = AuthState::new(
         users,
         SessionPolicy {
@@ -183,16 +184,27 @@ pub async fn start_guard(
         #[cfg(feature = "db-sqlite")]
         PersistentStore::Sqlite(store) => CommandIdRepository::from(store.clone()),
     };
+    let catalog = config
+        .http
+        .onvif_catalog
+        .as_ref()
+        .map(|config| config.layer_state())
+        .transpose()?;
+    let analysis = config
+        .http
+        .analysis
+        .as_ref()
+        .map(|analysis| crate::api::v2::control::VideoDispatch::new(analysis, catalog.clone()))
+        .transpose()?;
+    if let Some(dispatch) = &analysis {
+        crate::api::v2::control::BusinessControl::new(api_store.clone())
+            .recover_live_ai(&runtime, dispatch)
+            .await?;
+    }
     let mqtt_executor = MqttCommandExecutor::new(operations.clone(), api_store.clone())
         .with_auth(auth.clone())
-        .with_onvif(
-            config
-                .http
-                .onvif_catalog
-                .as_ref()
-                .map(|config| config.layer_state())
-                .transpose()?,
-        )
+        .with_onvif(catalog)
+        .with_analysis(analysis)
         .with_media_https_http2_verified(config.http.media_https_http2_verified)
         .with_dynamic_result_outbox(
             persistent.outbox_repository(),

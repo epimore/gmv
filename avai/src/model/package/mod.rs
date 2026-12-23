@@ -564,20 +564,19 @@ pub(crate) fn validate_execution_contract(
     resource_memory_mb: u64,
 ) -> ModelResult<()> {
     let input = &execution.input;
-    if execution.version != 1
-        || input.kind != "encoded_image_tensor_v1"
+    gmv_model_package::validate_temporal_execution(execution)
+        .map_err(|error| ModelError::new(error.code, error.message))?;
+    let image_contract = execution.version == 1
+        && input.kind == "encoded_image_tensor_v1"
+        && input.tensor.layout == "nchw"
+        && matches!(input.tensor.shape.as_slice(), [1, 3, height, width] if *height > 0 && *width > 0);
+    if (!image_contract && input.temporal.is_none())
         || input.accepted_media_types.is_empty()
         || input.max_bytes == 0
         || input.max_width == 0
         || input.max_height == 0
         || input.tensor.name.trim().is_empty()
         || input.tensor.dtype != "f32"
-        || input.tensor.layout != "nchw"
-        || input.tensor.shape.len() != 4
-        || input.tensor.shape[0] != 1
-        || input.tensor.shape[1] != 3
-        || input.tensor.shape[2] == 0
-        || input.tensor.shape[3] == 0
         || input.preprocess.resize != "exact"
         || input.preprocess.interpolation != "bilinear"
         || input.preprocess.color != "rgb"
@@ -597,10 +596,11 @@ pub(crate) fn validate_execution_contract(
         ));
     }
     let supported_media = ["image/jpeg", "image/png", "image/webp"];
-    if input
-        .accepted_media_types
-        .iter()
-        .any(|media| !supported_media.contains(&media.as_str()))
+    if image_contract
+        && input
+            .accepted_media_types
+            .iter()
+            .any(|media| !supported_media.contains(&media.as_str()))
     {
         return Err(ModelError::new(
             "invalid_model_execution_contract",
@@ -673,9 +673,21 @@ pub(crate) fn validate_execution_contract(
                 "declared model memory does not fit this platform",
             )
         })?;
+    let total_bytes = if let Some(temporal) = &input.temporal {
+        let frame_bytes = u64::from(input.max_width)
+            .checked_mul(u64::from(input.max_height))
+            .and_then(|pixels| pixels.checked_mul(3))
+            .filter(|bytes| *bytes <= input.max_bytes)
+            .and_then(|bytes| bytes.checked_mul(u64::from(temporal.window_frames)))
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .and_then(|bytes| contract_bytes.checked_add(bytes));
+        frame_bytes.unwrap_or(usize::MAX)
+    } else {
+        contract_bytes
+    };
     if output_elements > limits.max_output_elements
         || output_bytes > limits.max_output_bytes
-        || contract_bytes > resource_bytes
+        || total_bytes > resource_bytes
     {
         return Err(ModelError::new(
             "model_execution_resource_limit_exceeded",

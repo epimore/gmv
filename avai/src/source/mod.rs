@@ -31,6 +31,7 @@ const MAX_REDIRECTS: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct SourcePolicy {
+    pub analysis: Option<gmv_nodec::frame_transport::Config>,
     pub max_image_bytes: usize,
     pub request_timeout: Duration,
     pub allow_private_image_urls: bool,
@@ -42,6 +43,7 @@ pub struct SourcePolicy {
 impl Default for SourcePolicy {
     fn default() -> Self {
         Self {
+            analysis: None,
             max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             request_timeout: Duration::from_secs(10),
             allow_private_image_urls: false,
@@ -81,10 +83,18 @@ impl SourceError {
 pub struct SourceResolver {
     identity: NodeIdentity,
     policy: SourcePolicy,
+    pub(crate) video: Option<gmv_nodec::frame_transport::FrameTransport>,
     runtime: GlobalRuntime,
 }
 
 impl SourceResolver {
+    pub(crate) async fn connect_video_local(
+        &self,
+        endpoint: &gmv_nodec::frame_transport::LocalConfig,
+    ) -> Result<ManagedLocalStream, base::net::transport::TransportError> {
+        endpoint.connect(&self.runtime).await
+    }
+
     pub fn new(
         identity: NodeIdentity,
         policy: SourcePolicy,
@@ -102,6 +112,12 @@ impl SourceResolver {
                 "Avai object root cannot be created",
             )
         })?;
+        let video = policy
+            .analysis
+            .as_ref()
+            .map(gmv_nodec::frame_transport::FrameTransport::from_config)
+            .transpose()
+            .map_err(|message| SourceError::new("invalid_source_policy", message))?;
         let mut policy = policy;
         policy.object_root = policy.object_root.canonicalize().map_err(|_| {
             SourceError::new(
@@ -127,6 +143,7 @@ impl SourceResolver {
         Ok(Self {
             identity,
             policy,
+            video,
             runtime: runtime.clone(),
         })
     }
@@ -298,6 +315,10 @@ impl SourceResolver {
                     ),
                 )
             }
+            Some(source_spec::Source::LiveStream(_)) => Err(SourceError::new(
+                "model_input_contract_mismatch",
+                "continuous video requires the temporal execution path",
+            )),
             Some(source_spec::Source::StreamFrame(_)) => Err(SourceError::new(
                 "source_transport_unsupported",
                 "stream frame source is not enabled in this release",

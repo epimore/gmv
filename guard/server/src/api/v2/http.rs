@@ -335,6 +335,7 @@ pub fn router(state: HttpState) -> Router {
             post(close_stream_output),
         )
         .route("/ai/tasks", get(ai_tasks).post(start_ai_task))
+        .route("/ai/video-models", get(ai_video_models))
         .route("/ai/uploads", post(prepare_ai_upload))
         .route("/ai/tasks/{task_id}", get(ai_task))
         .route("/ai/tasks/{task_id}/cancel", post(cancel_ai_task))
@@ -1454,6 +1455,7 @@ fn openapi_request_fields(method: &str, path: &str) -> &'static [(&'static str, 
         ],
         "/ai/tasks" => &[
             ("request_id", true),
+            ("live_video", false),
             ("capability", true),
             ("model", false),
             ("image_url", false),
@@ -1694,6 +1696,10 @@ fn openapi_field_schema(name: &str) -> base::serde_json::Value {
 }
 
 fn openapi_request_field_schema(path: &str, name: &str) -> base::serde_json::Value {
+    if name == "live_video" {
+        return live_video_request_schema();
+    }
+
     let mut schema = openapi_field_schema(name);
     let object = schema
         .as_object_mut()
@@ -2262,6 +2268,9 @@ fn openapi_success_schema(method: &str, path: &str, summary: &str) -> base::serd
             "elapsed_ms",
             "result",
             "semantic_result",
+            "video_window",
+            "live_video",
+            "resource_release",
             "error_code",
             "error_message",
         ],
@@ -2434,11 +2443,17 @@ fn openapi_response_object_schema(
 
 fn openapi_response_field_schema(path: &str, field: &str) -> base::serde_json::Value {
     let description = openapi_response_field_description(field);
+    if path == "/ai/tasks/{task_id}" && matches!(field, "video_window" | "live_video") {
+        return base::serde_json::json!({"type":["object","null"]});
+    }
+    if path == "/ai/tasks/{task_id}" && field == "resource_release" {
+        return base::serde_json::json!({"type":["string","null"]});
+    }
     if path == "/ai/tasks/{task_id}" && field == "elapsed_ms" {
         return base::serde_json::json!({"type":["integer","null"],"minimum":0,"description":"从 AVAI 受理到终态的毫秒数，未完成时为空。"});
     }
     if path == "/ai/tasks/{task_id}" && matches!(field, "semantic_result" | "result") {
-        return base::serde_json::json!({"description":if field=="result"{"原始输出。MQTT 查询固定返回 null。"}else{"分类或车辆检测结构化结果，无可用映射时为 null。"}});
+        return base::serde_json::json!({"description":if field=="result"{"模型输出。MQTT 对单图任务返回 null。"}else{"分类或车辆检测结构化结果，无可用映射时为 null。"}});
     }
     if field == "result_schema_version" {
         return base::serde_json::json!({"type":"integer","description":"模型结果版本"});
@@ -3008,6 +3023,39 @@ fn stream_history_response_fields() -> &'static [&'static str] {
     ]
 }
 
+fn live_video_request_schema() -> base::serde_json::Value {
+    base::serde_json::json!({
+        "type": "object",
+        "description": "使用授权的逻辑视频源及活动时序模型启动任务。",
+        "required": ["source", "mode", "model_id", "model_version", "model_revision", "duration_ms"],
+        "additionalProperties": false,
+        "properties": {
+            "source": {
+                "type": "object",
+                "required": ["protocol", "session_node_id", "device_id", "channel_id"],
+                "properties": {
+                    "protocol": {"enum": ["onvif", "gb28181"]},
+                    "session_node_id": {"type": "string"},
+                    "device_id": {"type": "string"},
+                    "channel_id": {"type": "string"},
+                    "profile_id": {"type": "string"},
+                    "catalog_revision": {"type": "integer", "minimum": 1},
+                    "profile": {"type": "string"}
+                },
+                "if": {"properties": {"protocol": {"const": "onvif"}}},
+                "then": {"required": ["profile_id", "catalog_revision"]}
+            },
+            "mode": {"enum": ["encoded_access_units", "decoded_frames"]},
+            "model_id": {"type": "string"},
+            "model_version": {"type": "string"},
+            "model_revision": {"type": "string"},
+            "avai_node_id": {"type": "string"},
+            "duration_ms": {"type": "integer", "minimum": 1000, "maximum": 3600000},
+            "max_windows": {"type": "integer", "minimum": 0, "default": 0}
+        }
+    })
+}
+
 fn mqtt_action_payload_schemas() -> base::serde_json::Value {
     let mut schemas = base::serde_json::json!({
         "StreamStartPayload": {
@@ -3096,9 +3144,14 @@ fn mqtt_action_payload_schemas() -> base::serde_json::Value {
         },
         "AiStartPayload": {
             "type": "object",
-            "oneOf":[{"required":["model"],"not":{"required":["image_id"]}},{"required":["image_id","device_id","channel_id","session_node_id","capability"],"not":{"required":["stream_id"]}}],
+             "oneOf":[
+                {"required":["model"],"not":{"anyOf":[{"required":["image_id"]},{"required":["live_video"]}]}},
+                {"required":["image_id","device_id","channel_id","session_node_id","capability"],"not":{"anyOf":[{"required":["stream_id"]},{"required":["live_video"]}]}},
+                {"required":["live_video","capability"],"not":{"anyOf":[{"required":["image_id"]},{"required":["stream_id"]}]}}
+            ],
             "properties": {
-                "capability":{"type":"string","minLength":1,"description":"图片任务能力，例如 vehicle.detect。"},
+                "capability":{"type":"string","minLength":1,"description":"模型能力，例如 vehicle.detect。"},
+                "live_video": live_video_request_schema(),
                 "image_id":{"type":"string","minLength":1,"description":"抓拍返回的单张图片标识。"},
                 "device_id":{"type":"string","minLength":1},
                 "channel_id":{"type":"string","minLength":1},
@@ -6831,6 +6884,7 @@ fn default_broadcast_frame_duration_ms() -> u32 {
 
 fn device_stream_options(request: &PreviewRequest) -> DeviceStreamOptions {
     DeviceStreamOptions {
+        analysis_input_expires_at_ms: 0,
         session_node_id: request.session_node_id.clone(),
         token: request.token.clone(),
         start_time_sec: request.start_time_sec,
@@ -7089,6 +7143,8 @@ struct GbPtzRequest {
 #[serde(crate = "base::serde")]
 struct StartAiRequest {
     request_id: String,
+    #[serde(default)]
+    live_video: Option<crate::api::v2::control::LiveAiRequest>,
     #[serde(default)]
     capability: String,
     #[serde(default)]
@@ -10715,6 +10771,16 @@ async fn renew_integration_playback_ticket(
     }))
 }
 
+async fn ai_video_models(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<base::serde_json::Value>>, HttpError> {
+    require_role(&state.auth, &headers, Role::Viewer)?;
+    Ok(Json(
+        BusinessControl::new(state.api.store()).video_models().await,
+    ))
+}
+
 async fn ai_tasks(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -10773,6 +10839,7 @@ async fn prepare_ai_upload(
 async fn start_ai_task(
     State(state): State<HttpState>,
     headers: HeaderMap,
+    analysis: Option<axum::Extension<crate::api::v2::control::VideoDispatch>>,
     Json(request): Json<StartAiRequest>,
 ) -> Result<(StatusCode, Json<AiTaskSummary>), HttpError> {
     let source_type = if request.snapshot {
@@ -10793,7 +10860,18 @@ async fn start_ai_task(
     let session = require_write(&state.auth, &headers, Role::Operator)?;
     let capability = request.capability()?;
     let domain_config = request.domain_config()?;
-    let source = if request.snapshot {
+    let source = if request.live_video.is_some() {
+        if request.snapshot
+            || !request.image_url.is_empty()
+            || !request.image_id.is_empty()
+            || !request.upload_id.is_empty()
+            || !request.stream_id.is_empty()
+            || domain_config.is_some()
+        {
+            return Err(HttpError::bad_request("select one AI source"));
+        }
+        None
+    } else if request.snapshot {
         None
     } else {
         Some(request.source()?)
@@ -10806,14 +10884,24 @@ async fn start_ai_task(
         ));
     }
     let operation_id = request.request_id.clone();
-    state.api.start_operation(operation_request(
+    let (operation, _) = state.api.start_operation_once(operation_request(
         operation_id.clone(),
         "ai.start",
         &session,
         Role::Operator,
     ))?;
     let control = BusinessControl::new(state.api.store());
-    let start_result = if request.snapshot {
+    let start_result = if let Some(live) = request.live_video {
+        if let Some(axum::Extension(dispatch)) = analysis {
+            control
+                .start_live_ai(&dispatch, &operation_id, &capability, live)
+                .await
+        } else {
+            Err(GuardError::InvalidConfig(
+                "live analysis is disabled".into(),
+            ))
+        }
+    } else if request.snapshot {
         control
             .start_ai_after_snapshot_with_config(
                 &request.request_id,
@@ -10841,9 +10929,11 @@ async fn start_ai_task(
     };
     match start_result {
         Ok(task) => {
-            state
-                .api
-                .succeed_operation(&operation_id, "ai task started")?;
+            if !operation.status.is_terminal() {
+                state
+                    .api
+                    .succeed_operation(&operation_id, "ai task accepted")?;
+            }
             Ok((StatusCode::ACCEPTED, Json(task)))
         }
         Err(error) => {
@@ -10895,10 +10985,12 @@ async fn cancel_ai_task(
         Ok(task) => {
             state.api.succeed_operation(
                 &operation_id,
-                if task.state == AiTaskSummaryState::Cancelled {
-                    "ai task cancelled"
-                } else {
-                    "ai task already terminal"
+                match task.state {
+                    AiTaskSummaryState::Cancelled => "ai task cancelled",
+                    AiTaskSummaryState::Cancelling | AiTaskSummaryState::Releasing => {
+                        "ai cancellation intent accepted"
+                    }
+                    _ => "ai task already terminal",
                 },
             )?;
             Ok(Json(task))
@@ -10998,7 +11090,10 @@ pub(crate) fn ai_task_summaries(store: &InMemoryGuardStore) -> Vec<AiTaskSummary
             let mut state = AiTaskSummaryState::from(observed);
             if matches!(
                 state,
-                AiTaskSummaryState::Pending | AiTaskSummaryState::Running
+                AiTaskSummaryState::Pending
+                    | AiTaskSummaryState::Running
+                    | AiTaskSummaryState::Cancelling
+                    | AiTaskSummaryState::Releasing
             ) && store.get_node(&route.node_id).is_none_or(|node| {
                 node.identity.instance_id != route.instance_id
                     || node.connection != crate::core::ConnectionState::Connected
@@ -11006,12 +11101,19 @@ pub(crate) fn ai_task_summaries(store: &InMemoryGuardStore) -> Vec<AiTaskSummary
                 state = AiTaskSummaryState::Unknown;
             }
             AiTaskSummary {
-                task_id: route.resource_id,
+                task_id: route.resource_id.clone(),
                 capability: lease
                     .map(|lease| lease.stream_type.clone())
                     .unwrap_or(capability),
-                model: String::new(),
-                source_type: String::new(),
+                model: store
+                    .live_ai_request(&route.resource_id)
+                    .map(|request| request.model_id)
+                    .unwrap_or_default(),
+                source_type: if store.live_ai_request(&route.resource_id).is_some() {
+                    "live_video".into()
+                } else {
+                    String::new()
+                },
                 stream_id: String::new(),
                 node_id: route.node_id,
                 instance_id: route.instance_id,

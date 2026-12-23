@@ -162,6 +162,31 @@ async fn on_time_schedule(
             )) => {
                 crate::service::playback_presence::expire(playback_id, generation).await;
             }
+            ScheduleKey::Register(TimeScheduleKey::AnalysisHoldExpiry(
+                stream,
+                subscription,
+                expiry,
+            )) => {
+                use crate::state::session::{AccessMode, Cache};
+                if let Some((device, channel, AccessMode::Live)) =
+                    Cache::stream_map_query_input(&stream)
+                {
+                    let profile = Cache::stream_live_profile(&stream).unwrap_or_default();
+                    let lock = Cache::stream_setup_lock_with_discriminator(
+                        &device,
+                        &channel,
+                        AccessMode::Live,
+                        profile.as_str(),
+                    );
+                    let _guard = lock.lock().await;
+                    if Cache::expire_analysis_hold(&stream, &subscription, expiry) {
+                        crate::service::stream_close::begin_with_reason(
+                            stream.to_string(),
+                            "analysis_hold_expired",
+                        );
+                    }
+                }
+            }
             ScheduleKey::Register(TimeScheduleKey::OutSession(_)) => {}
             ScheduleKey::GeneralCache(key) => cache_keys.push(key),
         }

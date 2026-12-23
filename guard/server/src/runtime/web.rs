@@ -24,6 +24,7 @@ pub struct WebServerConfig {
     pub allowed_origins: Vec<String>,
     pub ui_dist_dir: PathBuf,
     pub onvif_catalog: Option<crate::api::v2::http::onvif::OnvifCatalogConfig>,
+    pub analysis: Option<gmv_nodec::frame_transport::Config>,
     pub tls: Option<WebTlsConfig>,
     pub media_https_http2_verified: bool,
     pub session_cookie_secure: bool,
@@ -43,6 +44,7 @@ impl WebServerConfig {
             allowed_origins: http.origins(),
             ui_dist_dir: http.ui_dist_dir.clone(),
             onvif_catalog: http.onvif_catalog.clone(),
+            analysis: http.analysis.clone(),
             tls: http.tls.enabled.then(|| WebTlsConfig {
                 certificate_path: http.tls.certificate_path.clone(),
                 private_key_path: http.tls.private_key_path.clone(),
@@ -135,6 +137,18 @@ pub async fn serve(
     } else {
         app
     };
+    let app = if let Some(analysis) = &config.analysis {
+        let catalog = config
+            .onvif_catalog
+            .as_ref()
+            .map(|config| config.layer_state())
+            .transpose()?;
+        app.layer(axum::Extension(
+            crate::api::v2::control::VideoDispatch::new(analysis, catalog)?,
+        ))
+    } else {
+        app
+    };
     listener.set_nonblocking(true)?;
     let handle = axum_server::Handle::new();
     let shutdown = handle.clone();
@@ -175,6 +189,7 @@ mod tests {
             allowed_origins: vec!["http://127.0.0.1:8080".to_string()],
             ui_dist_dir: PathBuf::from("guard/ui/dist"),
             onvif_catalog: None,
+            analysis: None,
             tls: tls.then(|| WebTlsConfig {
                 certificate_path: PathBuf::from("server.pem"),
                 private_key_path: PathBuf::from("server-key.pem"),

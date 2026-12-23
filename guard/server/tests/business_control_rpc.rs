@@ -1371,6 +1371,13 @@ impl SessionControl for FakeSession {
         )))
     }
 
+    async fn renew_analysis_input(
+        &self,
+        _: tonic::Request<gmv_protocol::session::v1::RenewAnalysisInputRequest>,
+    ) -> Result<tonic::Response<DeviceStreamResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("analysis hold"))
+    }
+
     async fn start_playback(
         &self,
         request: tonic::Request<StartDeviceStreamRequest>,
@@ -1406,6 +1413,7 @@ impl SessionControl for FakeSession {
         request: tonic::Request<StopDeviceStreamRequest>,
     ) -> Result<tonic::Response<DeviceStreamResponse>, tonic::Status> {
         Ok(tonic::Response::new(DeviceStreamResponse {
+            analysis_input_expires_at_ms: 0,
             stream_id: request.into_inner().stream_id,
             state: DeviceStreamState::Stopping as i32,
             error: None,
@@ -2041,6 +2049,7 @@ fn fake_device_response(request: StartDeviceStreamRequest, prefix: &str) -> Devi
     };
     let video_stream_profile = request.video_stream_profile;
     DeviceStreamResponse {
+        analysis_input_expires_at_ms: 0,
         stream_id,
         state: DeviceStreamState::Running as i32,
         error: None,
@@ -2095,6 +2104,20 @@ impl AvaiControl for FakeAvai {
         }))
     }
 
+    async fn fence_video_task_submission(
+        &self,
+        _: tonic::Request<gmv_protocol::avai::v1::VideoTaskCoordinationRequest>,
+    ) -> Result<tonic::Response<QueryTaskResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("fixture supports image tasks"))
+    }
+
+    async fn confirm_video_task_release(
+        &self,
+        _: tonic::Request<gmv_protocol::avai::v1::VideoTaskCoordinationRequest>,
+    ) -> Result<tonic::Response<CancelTaskResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("fixture supports image tasks"))
+    }
+
     async fn cancel_task(
         &self,
         _request: tonic::Request<CancelTaskRequest>,
@@ -2133,6 +2156,7 @@ impl AvaiControl for FakeAvai {
         _request: tonic::Request<QueryCapabilitiesRequest>,
     ) -> Result<tonic::Response<QueryCapabilitiesResponse>, tonic::Status> {
         Ok(tonic::Response::new(QueryCapabilitiesResponse {
+            video_inputs: Vec::new(),
             image_inputs: vec![],
             capabilities: vec!["ai.vehicle".to_string()],
             page: Some(PageResponse {

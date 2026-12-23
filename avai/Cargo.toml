@@ -9,6 +9,7 @@ authors.workspace = true
 native-onnx-tests = []
 
 [dependencies]
+gmv-video-decode = { path = "../shared/video-decode" }
 base_rpc.workspace = true
 base_db = { workspace = true, features = ["sqlite"] }
 gmv-protocol = { path = "../shared/protocol" }

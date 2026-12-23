@@ -23,6 +23,7 @@ use tokio_stream::wrappers::ReceiverStream;
 pub mod component_management;
 pub mod error;
 pub mod error_code;
+pub mod frame_transport;
 
 pub type BusinessMetrics = Arc<dyn Fn() -> HashMap<String, String> + Send + Sync>;
 pub type ResourceSnapshotFuture = Pin<Box<dyn Future<Output = NodeResourceSnapshot> + Send>>;

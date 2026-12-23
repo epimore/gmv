@@ -30,6 +30,9 @@ use gmv_protocol::{
 };
 use tonic::Request;
 
+#[path = "fixtures/onnx_cpu/temporal_package.rs"]
+mod temporal_package;
+
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/onnx_cpu");
 
 struct TestRoot(PathBuf);
@@ -889,7 +892,7 @@ async fn vehicle_detection_real_image() {
 #[ignore = "requires both signed vehicle and OCR bundles and ORT library"]
 async fn single_node_discovers_both_real_image_models_after_startup() {
     let provider = OnnxCpuProvider::initialize_for_test(
-        &std::env::var("AVAI_TEST_ORT_LIBRARY").unwrap(),
+        std::env::var("AVAI_TEST_ORT_LIBRARY").unwrap(),
         Default::default(),
     )
     .unwrap();
@@ -1099,4 +1102,68 @@ async fn task_manager(
     .await
     .unwrap();
     (tasks, node, task_runtime)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ONNX Runtime 1.28.0"]
+async fn signed_temporal_model_infers_over_four_frames() {
+    use avai::model::RuntimeVideoFrame;
+    let library = std::env::var("AVAI_TEST_ORT_LIBRARY").unwrap();
+    let provider = OnnxCpuProvider::initialize_for_test(&library, Default::default()).unwrap();
+    let root = TestRoot::new("temporal");
+    let staged = root.0.join("stage");
+    let manifest = temporal_package::write_temporal_package(&staged, 25, 1, 1);
+    let pixels = [10_u8, 1, 2, 20, 1, 2, 30, 1, 2, 40, 1, 2];
+    assert_eq!(
+        policy().trusted_signing_keys["test-key"],
+        temporal_package::public_key()
+    );
+    let package = verify_package(&staged, &policy()).unwrap();
+    let repository = ModelRepository::open(&root.0.join("temporal.db"), &root.0.join("models"))
+        .await
+        .unwrap();
+    let installed = repository.install(&package, 1).await.unwrap();
+    let instance = provider
+        .preload(&installed, context(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    instance
+        .self_test(&manifest.self_test, context(Duration::from_secs(10)))
+        .await
+        .unwrap();
+
+    let mut frames = pixels
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|rgb| RuntimeVideoFrame {
+            rgb24: base::bytes::Bytes::copy_from_slice(rgb),
+            width: 1,
+            height: 1,
+        })
+        .collect::<Vec<_>>();
+    let moment = Instant::now();
+    let forward = instance
+        .infer_video(&frames, context(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    let actual: base::serde_json::Value = base::serde_json::from_slice(&forward.output).unwrap();
+    assert_eq!(actual["outputs"][0]["data"][0].as_f64(), Some(100.0));
+    frames.reverse();
+    let backward = instance
+        .infer_video(&frames, context(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    let reversed: base::serde_json::Value = base::serde_json::from_slice(&backward.output).unwrap();
+    assert_eq!(reversed["outputs"][0]["data"][0].as_f64(), Some(-100.0));
+    assert!(
+        instance
+            .infer(runtime_input(), context(Duration::from_secs(10)))
+            .await
+            .is_err()
+    );
+    println!(
+        "temporal-difference 1/r1 output [100, -100], elapsed {:?}",
+        moment.elapsed()
+    );
 }

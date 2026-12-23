@@ -108,6 +108,7 @@ guard:
                     "guard_integration_http",
                     "guard_integration_mapping",
                     "guard_integration_master_key",
+                    "guard_live_analysis",
                     "guard_mqtt_runtime_revision",
                     "guard_mqtt_runtime_state",
                     "guard_outbox",
@@ -131,7 +132,8 @@ guard:
                     (7, "guard_integration_master_key".to_string()),
                     (8, "guard_mqtt_runtime_schema_cleanup".to_string()),
                     (9, "guard_integration_schema_consolidation".to_string()),
-                    (10, "guard_capture".to_string())
+                    (10, "guard_capture".to_string()),
+                    (11, "guard_live_analysis".to_string())
                 ]
             );
             let master_key = base_db::sqlx::query_as::<_, (i64, i64)>(
@@ -227,7 +229,8 @@ fn sqlite_preserves_reserved_user_expiration_v2_and_applies_integrations_v3() {
                     (7, "guard_integration_master_key".to_string()),
                     (8, "guard_mqtt_runtime_schema_cleanup".to_string()),
                     (9, "guard_integration_schema_consolidation".to_string()),
-                    (10, "guard_capture".to_string())
+                    (10, "guard_capture".to_string()),
+                    (11, "guard_live_analysis".to_string())
                 ]
             );
             let integration_table = base_db::sqlx::query_scalar::<_, String>(

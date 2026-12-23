@@ -6,11 +6,11 @@ use base_mqtt::{
 };
 use tokio::{process::Child, sync::mpsc};
 
-struct Client {
+pub(super) struct Client {
     publisher: MqttPublisher,
     events: mpsc::Receiver<MqttEvent>,
-    cancel: CancellationToken,
-    integration: String,
+    pub(super) cancel: CancellationToken,
+    pub(super) integration: String,
 }
 
 impl Drop for Client {
@@ -20,7 +20,10 @@ impl Drop for Client {
 }
 
 impl Client {
-    async fn wait(&mut self, predicate: impl Fn(&MqttEvent) -> bool) -> Result<MqttEvent> {
+    pub(super) async fn wait(
+        &mut self,
+        predicate: impl Fn(&MqttEvent) -> bool,
+    ) -> Result<MqttEvent> {
         timeout(Duration::from_secs(15), async {
             while let Some(event) = self.events.recv().await {
                 if predicate(&event) {
@@ -32,7 +35,13 @@ impl Client {
         .await?
     }
 
-    fn command(&self, action: &str, target: &str, mut payload: Value, expired: bool) -> Value {
+    pub(super) fn command(
+        &self,
+        action: &str,
+        target: &str,
+        mut payload: Value,
+        expired: bool,
+    ) -> Value {
         payload["protocol"] = json!("onvif");
         payload["session_node_id"] = json!("camera-lab");
         let now = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
@@ -43,7 +52,7 @@ impl Client {
         })
     }
 
-    async fn publish(&self, command: &Value) -> Result<()> {
+    pub(super) async fn publish(&self, command: &Value) -> Result<()> {
         self.publisher
             .publish(
                 format!("gmv/commands/{}", self.integration),
@@ -55,7 +64,7 @@ impl Client {
         Ok(())
     }
 
-    async fn call(&mut self, command: &Value) -> Result<Value> {
+    pub(super) async fn call(&mut self, command: &Value) -> Result<Value> {
         self.publish(command).await?;
         let event = self.wait(|event| matches!(event, MqttEvent::Publish { payload, .. }
             if serde_json::from_slice::<Value>(payload).is_ok_and(|result| result["command_id"] == command["command_id"]))).await.with_context(|| format!("waiting for MQTT result for {}", command["action"]))?;
@@ -73,7 +82,7 @@ impl Client {
     }
 }
 
-fn broker(directory: &std::path::Path) -> Result<Child> {
+pub(super) fn broker(directory: &std::path::Path) -> Result<Child> {
     let log = fs::File::create(directory.join("mosquitto.log"))?;
     Ok(Command::new("mosquitto")
         .args(["-v", "-c"])
@@ -169,7 +178,7 @@ async fn onvif_mqtt() -> Result<()> {
     Ok(())
 }
 
-fn connect_client(
+pub(super) fn connect_client(
     port: u16,
     integration: String,
 ) -> Result<(
@@ -306,7 +315,7 @@ async fn establish_subscription(
     Ok((subscription, output))
 }
 
-async fn broker_ready(
+pub(super) async fn broker_ready(
     guard: &Guard,
     path: &str,
     directory: &std::path::Path,

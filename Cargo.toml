@@ -7,6 +7,7 @@ members = [
     "session/onvif",
     "shared/domain",
     "shared/model-package",
+    "shared/video-decode",
     "shared/protocol",
     "shared/nodec",
     "stream",

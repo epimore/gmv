@@ -12,7 +12,12 @@ impl ActiveModel {
         &self,
         capability: &str,
     ) -> Option<gmv_protocol::avai::v1::ImageInputContract> {
-        let input = self.generation.loaded.input.as_ref()?;
+        let input = self
+            .generation
+            .loaded
+            .input
+            .as_ref()
+            .filter(|input| input.temporal.is_none())?;
         Some(gmv_protocol::avai::v1::ImageInputContract {
             capability: capability.to_owned(),
             active_model: Some(super::super::package::actual_model(
@@ -25,6 +30,24 @@ impl ActiveModel {
             max_height: input.max_height,
         })
     }
+    pub(crate) fn temporal_input(&self) -> Option<&gmv_model_package::ExecutionInput> {
+        self.generation.loaded.input.as_ref().filter(|input| {
+            input.temporal.is_some() && self.generation.loaded.instance.temporal_input().is_some()
+        })
+    }
+
+    pub(crate) async fn infer_video(
+        &self,
+        frames: &[super::super::RuntimeVideoFrame],
+        context: RuntimeCallContext,
+    ) -> ModelResult<InferenceResult> {
+        self.generation
+            .loaded
+            .instance
+            .infer_video(frames, context)
+            .await
+    }
+
     pub fn identity(&self) -> &ModelIdentity {
         &self.generation.loaded.model.identity
     }

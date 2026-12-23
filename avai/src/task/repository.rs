@@ -1,6 +1,18 @@
 use super::*;
 
 impl TaskRecord {
+    pub(super) fn is_video(&self) -> bool {
+        CreateTaskRequest::decode(self.request.as_slice())
+            .ok()
+            .and_then(|request| request.source)
+            .is_some_and(|source| {
+                matches!(
+                    source.source,
+                    Some(gmv_protocol::avai::v1::source_spec::Source::LiveStream(_))
+                )
+            })
+    }
+
     pub(super) fn error_detail(&self) -> Option<ErrorDetail> {
         self.error_code.as_deref().map(|code| {
             error_detail(
@@ -106,6 +118,12 @@ impl TaskRepository {
         .execute(&pool)
         .await
         .map_err(|error| TaskError::internal("initialize_schema", error))?;
+        base_db::sqlx::query(
+            "CREATE TABLE IF NOT EXISTS avai_video_submission_fence (task_id TEXT PRIMARY KEY NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .map_err(|error| TaskError::internal("initialize_video_fence", error))?;
         Ok(Self {
             pool,
             observability,
@@ -120,6 +138,13 @@ impl TaskRepository {
             .execute(&self.pool)
             .await
             .map_err(|error| TaskError::internal("recover_interrupted", error))?;
+        base_db::sqlx::query("UPDATE avai_task SET state=?, updated_at_ms=? WHERE state=?")
+            .bind(AiTaskState::Releasing as i32)
+            .bind(now_epoch_ms())
+            .bind(AiTaskState::Cancelling as i32)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| TaskError::internal("recover_video_cancellation", error))?;
         Ok(())
     }
 
@@ -140,13 +165,16 @@ impl TaskRepository {
     }
 
     pub(super) async fn nonterminal_task_count(&self) -> Result<usize, TaskError> {
-        let count: i64 =
-            base_db::sqlx::query_scalar("SELECT COUNT(*) FROM avai_task WHERE state IN (?, ?)")
-                .bind(AiTaskState::Pending as i32)
-                .bind(AiTaskState::Running as i32)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|error| TaskError::internal("count_nonterminal", error))?;
+        let count: i64 = base_db::sqlx::query_scalar(
+            "SELECT COUNT(*) FROM avai_task WHERE state IN (?, ?, ?, ?)",
+        )
+        .bind(AiTaskState::Pending as i32)
+        .bind(AiTaskState::Running as i32)
+        .bind(AiTaskState::Cancelling as i32)
+        .bind(AiTaskState::Releasing as i32)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| TaskError::internal("count_nonterminal", error))?;
         usize::try_from(count).map_err(|error| TaskError::internal("decode_nonterminal", error))
     }
 
@@ -159,7 +187,7 @@ impl TaskRepository {
         let operation = request.operation.as_ref().expect("validated operation");
         let encoded = request.encode_to_vec();
         let inserted = base_db::sqlx::query(
-            "INSERT OR IGNORE INTO avai_task(task_id,idempotency_key,request_hash,request,capability,route_id,state,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO avai_task(task_id,idempotency_key,request_hash,request,capability,route_id,state,created_at_ms,updated_at_ms) SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM avai_video_submission_fence WHERE task_id=?)",
         )
         .bind(&request.task_id)
         .bind(&operation.idempotency_key)
@@ -170,6 +198,7 @@ impl TaskRepository {
         .bind(AiTaskState::Pending as i32)
         .bind(now_epoch_ms)
         .bind(now_epoch_ms)
+        .bind(&request.task_id)
         .execute(&self.pool)
         .await
         .map_err(|error| TaskError::internal("insert_task", error))?;
@@ -188,9 +217,9 @@ impl TaskRepository {
             return existing
                 .map(|existing| existing_outcome(existing, operation, request_hash))
                 .unwrap_or_else(|| {
-                    Err(TaskError::internal(
-                        "resolve_insert_conflict",
-                        "ignored task insert has no conflicting row",
+                    Err(TaskError::new(
+                        "task_submission_fenced",
+                        "task submission was fenced by Guard",
                     ))
                 });
         }
@@ -254,6 +283,25 @@ impl TaskRepository {
             return Ok(None);
         }
         self.get(task_id).await
+    }
+
+    pub(super) async fn record_video_window(
+        &self,
+        task_id: &str,
+        result: &AiTaskResult,
+        now_ms: i64,
+    ) -> Result<bool, TaskError> {
+        let updated = base_db::sqlx::query(
+            "UPDATE avai_task SET result=?, updated_at_ms=? WHERE task_id=? AND state=?",
+        )
+        .bind(result.encode_to_vec())
+        .bind(now_ms)
+        .bind(task_id)
+        .bind(AiTaskState::Running as i32)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| TaskError::internal("record_video_window", error))?;
+        Ok(updated.rows_affected() == 1)
     }
 
     pub(super) async fn succeed(
@@ -336,6 +384,84 @@ impl TaskRepository {
             self.observe_terminal(record, TaskTerminalOutcome::Failed);
         }
         Ok(record)
+    }
+
+    pub(super) async fn fence_video_submission(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<TaskRecord>, TaskError> {
+        base_db::sqlx::query(
+            "INSERT OR IGNORE INTO avai_video_submission_fence(task_id) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM avai_task WHERE task_id=?)",
+        )
+        .bind(task_id)
+        .bind(task_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| TaskError::internal("fence_video_submission", error))?;
+        self.get(task_id).await
+    }
+
+    pub(super) async fn stop_video_task(
+        &self,
+        task_id: &str,
+        executing: bool,
+    ) -> Result<Option<TaskRecord>, TaskError> {
+        base_db::sqlx::query(
+            "UPDATE avai_task SET state=?, updated_at_ms=? WHERE task_id=? AND state IN (?,?)",
+        )
+        .bind(if executing {
+            AiTaskState::Cancelling
+        } else {
+            AiTaskState::Releasing
+        } as i32)
+        .bind(now_epoch_ms())
+        .bind(task_id)
+        .bind(AiTaskState::Pending as i32)
+        .bind(AiTaskState::Running as i32)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| TaskError::internal("stop_video_task", error))?;
+        self.get(task_id).await
+    }
+
+    pub(super) async fn video_execution_stopped(&self, task_id: &str) -> Result<(), TaskError> {
+        base_db::sqlx::query(
+            "UPDATE avai_task SET state=?, updated_at_ms=? WHERE task_id=? AND state=?",
+        )
+        .bind(AiTaskState::Releasing as i32)
+        .bind(now_epoch_ms())
+        .bind(task_id)
+        .bind(AiTaskState::Cancelling as i32)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| TaskError::internal("stop_video_execution", error))?;
+        Ok(())
+    }
+
+    pub(super) async fn confirm_video_release(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<TaskRecord>, TaskError> {
+        let now = now_epoch_ms();
+        let changed = base_db::sqlx::query(
+            "UPDATE avai_task SET state=?, updated_at_ms=?, terminal_at_ms=? WHERE task_id=? AND state=?",
+        )
+        .bind(AiTaskState::Cancelled as i32)
+        .bind(now)
+        .bind(now)
+        .bind(task_id)
+        .bind(AiTaskState::Releasing as i32)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| TaskError::internal("confirm_video_release", error))?;
+        let record = self.get(task_id).await?;
+        if changed.rows_affected() == 1 {
+            if let Some(record) = &record {
+                self.observe_terminal(record, TaskTerminalOutcome::Cancelled);
+            }
+            return Ok(record);
+        }
+        Ok(None)
     }
 
     pub(super) async fn cancel(

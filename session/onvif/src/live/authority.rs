@@ -1,11 +1,12 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Duration};
 
 use digest_auth::{
     Algorithm, AlgorithmType, AuthContext, Charset, HttpMethod, Qop, WwwAuthenticateHeader,
 };
 use gmv_protocol::session::onvif::v1::{
     BindVideoTrackRequest, DigestAlgorithm, DigestChallenge, DigestRequest, DigestResponse,
-    PullConnection, PullTarget, RtspMethod, pull_authority_server::PullAuthority,
+    PullAuthorization, PullConnection, PullTarget, RtspMethod,
+    pull_authority_server::PullAuthority,
 };
 use sha2::{Digest as _, Sha256};
 use tonic::{Request, Response, Status};
@@ -14,7 +15,7 @@ use url::Url;
 #[cfg(test)]
 mod tests;
 
-use super::{Input, Live, credentials, device, now_ms};
+use super::{Input, Live, PullRoute, credentials, device, now_ms};
 
 pub(super) struct Grant {
     target: Url,
@@ -78,17 +79,20 @@ impl Live {
             .unwrap_or(false);
         if !certified
             || self.0.catalog.cancel.is_cancelled()
-            || binding.deadline_epoch_ms <= now_ms()
             || binding.session_instance_id != self.0.catalog.instance_id
         {
             return Err(deny());
         }
         let input = self.input(&binding.stream_id).await?;
         if input.binding.as_ref() != Some(binding)
-            || !(matches!(input.state, 1 | 2) && input.shared_expires > now_ms()
-                || closing && input.state == 5)
+            || !(matches!(input.state, 1 | 2) || closing && input.state == 5)
         {
             return Err(deny());
+        }
+        if !closing && binding.deadline_epoch_ms.min(input.shared_expires) <= now_ms() {
+            return Err(Status::failed_precondition(
+                "ONVIF pull authorization expired",
+            ));
         }
         if !closing {
             self.profile(&input.source).await?;
@@ -111,10 +115,23 @@ impl PullAuthority for Live {
             .binding
             .as_ref()
             .ok_or_else(|| Status::permission_denied("missing pull binding"))?;
-        if !self.route_active(binding).await? {
-            return Err(Status::permission_denied("pull route is no longer active"));
-        }
         let generation = connection.connection_generation;
+        match self.pull_route(binding).await? {
+            PullRoute::Active => {}
+            PullRoute::Pending => {
+                return Err(Status::unavailable(
+                    "pull route is awaiting Guard reconciliation",
+                ));
+            }
+            PullRoute::Revoked => return Err(Status::permission_denied("pull route was revoked")),
+            PullRoute::Stale => {
+                return Err(Status::permission_denied(
+                    "pull route instance or resource changed",
+                ));
+            }
+        }
+        self.authorize_peer(&request, Some(connection), false)
+            .await?;
         let mut grants = self.0.contexts.lock().await;
         let grant = grants
             .get_mut(&input.id)
@@ -129,6 +146,55 @@ impl PullAuthority for Live {
         grant.assert_generation(generation)?;
         Ok(Response::new(PullTarget {
             uri: grant.target.to_string(),
+        }))
+    }
+
+    async fn validate_pull(
+        &self,
+        request: Request<PullConnection>,
+    ) -> Result<Response<PullAuthorization>, Status> {
+        let connection = request.get_ref();
+        self.authorize_peer(&request, Some(connection), false)
+            .await?;
+        let binding = connection.binding.as_ref().expect("validated pull binding");
+        // Guard may be absent or rebuilding its projection. Only a known invalid route
+        // can revoke the existing Session grant before its local expiry.
+        match base::tokio::time::timeout(Duration::from_millis(750), self.pull_route(binding)).await
+        {
+            Ok(Ok(PullRoute::Revoked)) => {
+                return Err(Status::permission_denied("pull route was revoked"));
+            }
+            Ok(Ok(PullRoute::Stale)) => {
+                return Err(Status::permission_denied(
+                    "pull route instance or resource changed",
+                ));
+            }
+            Ok(Err(error))
+                if !matches!(
+                    error.code(),
+                    tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
+                ) =>
+            {
+                return Err(error);
+            }
+            _ => {}
+        }
+
+        let input = self
+            .authorize_peer(&request, Some(connection), false)
+            .await?;
+        let grants = self.0.contexts.lock().await;
+        let grant = grants
+            .get(&input.id)
+            .ok_or_else(|| Status::permission_denied("pull grant is no longer available"))?;
+        grant.assert_generation(connection.connection_generation)?;
+        if grant.revoking || grant.connection.track.is_none() {
+            return Err(Status::permission_denied(
+                "pull connection is not authorized",
+            ));
+        }
+        Ok(Response::new(PullAuthorization {
+            expires_at_epoch_ms: binding.deadline_epoch_ms.min(input.shared_expires),
         }))
     }
 

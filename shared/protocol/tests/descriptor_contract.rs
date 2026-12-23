@@ -129,6 +129,29 @@ fn onvif_subscription_cleanup_has_bound_wire_contracts() {
         .iter()
         .find(|file| file.name.as_deref() == Some("session/onvif/v1/live.proto"))
         .unwrap();
+    let authority = live
+        .service
+        .iter()
+        .find(|service| service.name.as_deref() == Some("PullAuthority"))
+        .unwrap();
+    let validate = authority
+        .method
+        .iter()
+        .find(|method| method.name.as_deref() == Some("ValidatePull"))
+        .unwrap();
+    assert_eq!(
+        validate.input_type.as_deref(),
+        Some(".gmv.session.onvif.v1.PullConnection")
+    );
+    assert_eq!(
+        validate.output_type.as_deref(),
+        Some(".gmv.session.onvif.v1.PullAuthorization")
+    );
+    let authorization = descriptor_message(live, "PullAuthorization");
+    assert_eq!(
+        descriptor_field_number(authorization, "expires_at_epoch_ms"),
+        Some(1)
+    );
     let release = descriptor_message(live, "PullSubscriptionRelease");
     assert_eq!(descriptor_field_number(release, "binding"), Some(1));
     assert_eq!(descriptor_field_number(release, "subscription_id"), Some(2));
@@ -2361,4 +2384,86 @@ fn capability_preview_and_task_evidence_use_distinct_wire_fields() {
             Some(tag)
         );
     }
+}
+
+#[test]
+fn live_video_wire_keeps_single_frame_and_video_modes_separate() {
+    use gmv_protocol::{
+        avai::v1::{SourceSpec, StreamFrameRef, source_spec::Source},
+        stream::v1::{FrameDemand, LiveStreamRef, VideoInputMode},
+    };
+
+    let descriptors = descriptor();
+    let avai = descriptor_file(&descriptors, "gmv.avai.v1");
+    let task_state = avai
+        .enum_type
+        .iter()
+        .find(|node| node.name.as_deref() == Some("AiTaskState"))
+        .unwrap();
+    for (suffix, tag) in [("CANCELLED", 5), ("CANCELLING", 6), ("RELEASING", 7)] {
+        let name = format!("AI_TASK_STATE_{suffix}");
+        assert!(
+            task_state
+                .value
+                .iter()
+                .any(|value| value.name.as_deref() == Some(&name) && value.number == Some(tag))
+        );
+    }
+    let service = avai
+        .service
+        .iter()
+        .find(|service| service.name.as_deref() == Some("AvaiControl"))
+        .unwrap();
+    for name in ["FenceVideoTaskSubmission", "ConfirmVideoTaskRelease"] {
+        assert!(service.method.iter().any(|method| {
+            method.name.as_deref() == Some(name)
+                && method.input_type.as_deref() == Some(".gmv.avai.v1.VideoTaskCoordinationRequest")
+        }));
+    }
+    let source = descriptor_message(avai, "SourceSpec");
+    assert_eq!(descriptor_field_number(source, "stream_frame"), Some(3));
+    assert_eq!(descriptor_field_number(source, "live_stream"), Some(4));
+    let stream = descriptors
+        .file
+        .iter()
+        .find(|file| file.name.as_deref() == Some("stream/v1/analysis.proto"))
+        .unwrap();
+    let subscription = descriptor_message(stream, "FrameSubscription");
+    assert_eq!(descriptor_field_number(subscription, "revoked"), Some(7));
+    let rpc = stream
+        .service
+        .iter()
+        .find(|service| service.name.as_deref() == Some("FrameConsumer"))
+        .unwrap();
+    assert!(rpc.method.iter().any(|method| {
+        method.name.as_deref() == Some("RevokeFrameAuthorization")
+            && method.input_type.as_deref() == Some(".gmv.stream.v1.AuthorizeFramesRequest")
+    }));
+    assert!(rpc.method.iter().any(|method| {
+        method.name.as_deref() == Some("WatchFrames") && method.server_streaming == Some(true)
+    }));
+
+    let single = SourceSpec {
+        source: Some(Source::StreamFrame(StreamFrameRef::default())),
+    };
+    assert_eq!(single.encode_to_vec(), [0x1a, 0]);
+    for value in [1, 2, 71] {
+        let live = SourceSpec {
+            source: Some(Source::LiveStream(LiveStreamRef {
+                version: 1,
+                demand: Some(FrameDemand {
+                    mode: value,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        };
+        assert_eq!(
+            SourceSpec::decode(live.encode_to_vec().as_slice()).unwrap(),
+            live
+        );
+    }
+    assert_eq!(VideoInputMode::EncodedAccessUnits as i32, 1);
+    assert_eq!(VideoInputMode::DecodedFrames as i32, 2);
+    assert!(VideoInputMode::try_from(71).is_err());
 }

@@ -1,0 +1,9 @@
+[package]
+name = "gmv-video-decode"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+base.workspace = true
+gmv-protocol = { path = "../protocol" }
+rsmpeg = { version = "0.14.2", default-features = false, features = ["link_system_ffmpeg"] }

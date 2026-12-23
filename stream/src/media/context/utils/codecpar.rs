@@ -258,7 +258,7 @@ fn find_annexb_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
     None
 }
 
-fn for_each_nalu_annexb(data: &[u8], mut f: impl FnMut(&[u8])) {
+pub(crate) fn for_each_nalu_annexb(data: &[u8], mut f: impl FnMut(&[u8])) {
     let Some((start_pos, start_len)) = find_annexb_start_code(data, 0) else {
         return;
     };

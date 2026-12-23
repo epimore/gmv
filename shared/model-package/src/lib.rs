@@ -105,6 +105,26 @@ pub struct ExecutionInput {
     pub max_height: u32,
     pub tensor: TensorContract,
     pub preprocess: PreprocessContract,
+    // Omit the field for image contracts to preserve their signed representation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporal: Option<TemporalInputContract>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(crate = "base::serde", deny_unknown_fields)]
+pub struct TemporalInputContract {
+    pub modes: Vec<TemporalInputMode>,
+    pub frames_per_second: u32,
+    pub window_frames: u32,
+    pub stride_frames: u32,
+    pub max_frame_interval_ms: u32,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(crate = "base::serde", rename_all = "snake_case")]
+pub enum TemporalInputMode {
+    EncodedAccessUnits,
+    DecodedFrames,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -332,6 +352,22 @@ pub fn validate_model_package_manifest(manifest: &ModelPackageManifest) -> Model
         safe_relative_path(&variant.artifact, &BundleLimits::default())?;
     }
     safe_relative_path(&manifest.result_schema.path, &BundleLimits::default())?;
+    if let Some(execution) = &manifest.execution {
+        validate_temporal_execution(execution)?;
+        if execution.input.temporal.is_some()
+            && (manifest.self_test.is_empty()
+                || manifest
+                    .self_test
+                    .iter()
+                    .any(|case| !case.input.ends_with(".rgb24") || case.oracle.is_none()))
+        {
+            return Err(ModelPackageError::new(
+                "invalid_model_execution_contract",
+                "temporal execution requires packed RGB24 window self-tests with numeric oracles",
+            ));
+        }
+    }
+
     for case in &manifest.self_test {
         safe_relative_path(&case.input, &BundleLimits::default())?;
         safe_relative_path(&case.expected, &BundleLimits::default())?;
@@ -347,6 +383,49 @@ pub fn validate_model_package_manifest(manifest: &ModelPackageManifest) -> Model
                 "self-test oracle is unsupported or invalid",
             ));
         }
+    }
+    Ok(())
+}
+
+/// Validate the shape and cadence shared by the model registry and the runtime.
+pub fn validate_temporal_execution(execution: &ExecutionContract) -> ModelPackageResult<()> {
+    let input = &execution.input;
+    let Some(temporal) = &input.temporal else {
+        if execution.version == 2 || input.kind == "rgb24_video_tensor_v2" {
+            return Err(ModelPackageError::new(
+                "invalid_model_execution_contract",
+                "temporal execution input settings are missing",
+            ));
+        }
+        return Ok(());
+    };
+    let valid_shape = matches!(
+        input.tensor.shape.as_slice(),
+        [1, time, 3, height, width]
+            if *time == u64::from(temporal.window_frames)
+                && (1..=u64::from(input.max_height)).contains(height)
+                && (1..=u64::from(input.max_width)).contains(width)
+    );
+    if execution.version != 2
+        || input.kind != "rgb24_video_tensor_v2"
+        || input.tensor.layout != "ntchw"
+        || input.tensor.dtype != "f32"
+        || input.accepted_media_types.as_slice() != ["video/x-rgb24"]
+        || !valid_shape
+        || temporal.modes.is_empty()
+        || temporal.modes.len() > 2
+        || (temporal.modes.len() == 2 && temporal.modes[0] == temporal.modes[1])
+        || !(1..=60).contains(&temporal.frames_per_second)
+        || !(2..=64).contains(&temporal.window_frames)
+        || !(1..=temporal.window_frames).contains(&temporal.stride_frames)
+        || !(1000_u32.div_ceil(temporal.frames_per_second)..=5_000)
+            .contains(&temporal.max_frame_interval_ms)
+        || input.max_bytes == 0
+    {
+        return Err(ModelPackageError::new(
+            "invalid_model_execution_contract",
+            "invalid temporal mode, RGB24 tensor shape or window cadence",
+        ));
     }
     Ok(())
 }

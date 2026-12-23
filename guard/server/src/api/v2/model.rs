@@ -306,6 +306,8 @@ pub enum AiTaskSummaryState {
     Pending,
     Running,
     Succeeded,
+    Cancelling,
+    Releasing,
     Cancelled,
     Failed,
 }
@@ -315,6 +317,8 @@ impl From<gmv_protocol::avai::v1::AiTaskState> for AiTaskSummaryState {
         match value {
             Pending => Self::Pending,
             Running => Self::Running,
+            Cancelling => Self::Cancelling,
+            Releasing => Self::Releasing,
             Succeeded => Self::Succeeded,
             Cancelled => Self::Cancelled,
             Failed => Self::Failed,
@@ -352,6 +356,9 @@ pub struct AiTaskDetail {
     pub actual_model_runtime: String,
     pub result: Option<base::serde_json::Value>,
     pub semantic_result: Option<base::serde_json::Value>,
+    pub video_window: Option<base::serde_json::Value>,
+    pub live_video: Option<base::serde_json::Value>,
+    pub resource_release: Option<&'static str>,
     pub error_code: String,
     pub error_message: String,
 }

@@ -304,6 +304,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         execution: Some(ExecutionContract {
             version: 1,
             input: ExecutionInput {
+                temporal: None,
                 kind: "encoded_image_tensor_v1".into(),
                 accepted_media_types: if vehicle || ocr {
                     vec!["image/jpeg".into(), "image/png".into(), "image/webp".into()]

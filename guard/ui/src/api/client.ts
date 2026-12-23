@@ -76,7 +76,7 @@ export interface MediaOperationSummary<T = unknown> {
   error: MediaOperationError | null;
 }
 export interface MediaTransportCapability { scheme: 'http' | 'https'; http_version: 'http/1.1' | 'h2'; multi_view_limit: number }
-export interface AiTaskSummary { task_id: string; capability: string; model: string; stream_id: string; node_id: string; state: 'unknown' | 'pending' | 'running' | 'succeeded' | 'cancelled' | 'failed' }
+export interface AiTaskSummary { source_type?: string; task_id: string; capability: string; model: string; stream_id: string; node_id: string; state: 'unknown' | 'pending' | 'running' | 'succeeded' | 'cancelling' | 'releasing' | 'cancelled' | 'failed' }
 export interface AiTaskDetail extends AiTaskSummary {
   result_schema: string;
   result_schema_version: number;
@@ -86,10 +86,39 @@ export interface AiTaskDetail extends AiTaskSummary {
   actual_model_runtime: string;
   result: unknown;
   semantic_result?: unknown;
+  live_video?: LiveVideoInput & { stream_node_id?: string };
+  resource_release?: string;
+  video_window?: VideoWindow;
   error_code: string;
   error_message: string;
   elapsed_ms?: number;
 }
+export type LiveVideoMode = 'encoded_access_units' | 'decoded_frames';
+export type LiveVideoSource = {
+  protocol: 'onvif'; session_node_id: string; device_id: string; channel_id: string;
+  profile_id: string; catalog_revision: number;
+} | {
+  protocol: 'gb28181'; session_node_id: string; device_id: string; channel_id: string; profile: string;
+};
+export interface LiveVideoInput {
+  source: LiveVideoSource; mode: LiveVideoMode; model_id: string; model_version: string;
+  model_revision: string; avai_node_id: string; duration_ms: number; max_windows: number;
+}
+export interface VideoWindow {
+  mode: LiveVideoMode; source_id: string; input_generation: number; subscription_generation: number;
+  task_generation: number; windows_completed: number; start_pts_us: number; end_pts_us: number;
+  frame_count: number; gaps: number; lost_samples: number; inference_ms: number;
+  frame_width: number; frame_height: number; frame_rate: number; codec: string; pixel_format: string;
+}
+export interface VideoModel {
+  node_id: string; capability: string; model_id: string; version: string; revision: string;
+  modes: LiveVideoMode[];
+}
+export const listVideoModels = () => request<VideoModel[]>('/ai/video-models');
+export const startLiveAiTask = (request_id: string, capability: string, live_video: LiveVideoInput) =>
+  request<AiTaskSummary>('/ai/tasks', {
+    method: 'POST', body: JSON.stringify({ request_id, capability, live_video }),
+  }, true, 45_000);
 interface AiUploadTicket {
   upload_id: string;
   node_id: string;

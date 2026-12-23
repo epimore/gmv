@@ -5,7 +5,7 @@ use gmv_domain::info::media_info_ext::MediaExt;
 use std::collections::VecDeque;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub struct RtpPacket {
@@ -96,6 +96,7 @@ pub struct RtpReadControl {
     cancel: CancellationToken,
     startup_deadline: Instant,
     startup_complete: AtomicBool,
+    pub(crate) video_loss_epoch: AtomicU64,
 }
 
 impl RtpReadControl {
@@ -105,6 +106,7 @@ impl RtpReadControl {
             cancel,
             startup_deadline,
             startup_complete: AtomicBool::new(false),
+            video_loss_epoch: AtomicU64::new(0),
         }
     }
 
@@ -522,6 +524,9 @@ impl RtpPacketBuffer {
     }
 
     fn mark_packet_loss(&mut self, next_timestamp: u32) {
+        self.control
+            .video_loss_epoch
+            .fetch_add(1, Ordering::Relaxed);
         let had_fragment = self.h264_fu.is_some() || self.h265_fu.is_some();
         self.reset_fragment_state();
 

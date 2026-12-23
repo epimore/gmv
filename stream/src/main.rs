@@ -1,4 +1,5 @@
 #![allow(warnings)]
+mod analysis;
 use base::daemon;
 
 mod app;

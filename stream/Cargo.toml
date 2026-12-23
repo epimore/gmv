@@ -4,10 +4,12 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+gmv-video-decode = { path = "../shared/video-decode" }
 base_rpc.workspace = true
 gmv-protocol = { path = "../shared/protocol" }
 gmv-nodec = { path = "../shared/nodec" }
 tonic = "0.14"
+prost = "0.14"
 base = { workspace = true, features = ["net"] }
 gmv-domain = { path = "../shared/domain" }
 

@@ -7,6 +7,7 @@ import "common/v1/types.proto";
 service SessionControl {
   rpc GetSessionConfig(GetSessionConfigRequest) returns (GetSessionConfigResponse);
   rpc StartLive(StartDeviceStreamRequest) returns (DeviceStreamResponse);
+  rpc RenewAnalysisInput(RenewAnalysisInputRequest) returns (DeviceStreamResponse);
   rpc StartPlayback(StartDeviceStreamRequest) returns (DeviceStreamResponse);
   rpc StartDownload(StartDeviceStreamRequest) returns (DeviceStreamResponse);
   rpc StartBroadcast(StartDeviceStreamRequest) returns (DeviceStreamResponse);
@@ -84,6 +85,15 @@ message StartDeviceStreamRequest {
   string broadcast_leg_id = 19;
   string expected_stream_node_id = 20;
   VideoStreamProfile video_stream_profile = 21;
+  int64 analysis_input_expires_at_ms = 22;
+}
+
+message RenewAnalysisInputRequest {
+  gmv.common.v1.NodeIdentity expected_session = 1;
+  string subscription_id = 2;
+  string stream_id = 3;
+  // Zero queries an existing hold by subscription ID without changing its deadline.
+  int64 expires_at_epoch_ms = 4;
 }
 
 enum VideoStreamProfile {
@@ -343,6 +353,7 @@ message DeviceStreamResponse {
   VideoStreamProfile effective_stream_profile = 14;
   StreamProfileVerification stream_profile_verification = 15;
   string mime_codec = 16;
+  int64 analysis_input_expires_at_ms = 22;
 }
 
 enum DeviceStreamState {

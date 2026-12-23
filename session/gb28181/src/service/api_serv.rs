@@ -43,7 +43,11 @@ use crate::utils::id_builder;
 
 const LIVE_RESTART_CLOSE_WAIT: Duration = Duration::from_secs(12);
 
-pub async fn play_live(play_live_model: PlayLiveModel, token: String) -> GlobalResult<StreamInfo> {
+pub async fn play_live(
+    play_live_model: PlayLiveModel,
+    token: String,
+    expiry: i64,
+) -> GlobalResult<StreamInfo> {
     let device_id = &play_live_model.device_id;
     if !Register::has_session(device_id) {
         return Err(GlobalError::new_biz_error(
@@ -98,7 +102,7 @@ pub async fn play_live(play_live_model: PlayLiveModel, token: String) -> GlobalR
         info.requested_stream_profile = Some(stream_profile);
         info.effective_stream_profile = Some(stream_profile);
         info.stream_profile_verified = profile_verified;
-        state::session::Cache::stream_map_insert_token(stream_id, token.clone());
+        register_live_hold(&stream_id, &token, expiry)?;
         return Ok(with_play_token(info, &token));
     }
 
@@ -125,8 +129,16 @@ pub async fn play_live(play_live_model: PlayLiveModel, token: String) -> GlobalR
     info.requested_stream_profile = Some(stream_profile);
     info.effective_stream_profile = Some(stream_profile);
     info.stream_profile_verified = profile_verified;
-    state::session::Cache::stream_map_insert_token(stream_id, token.clone());
+    register_live_hold(&stream_id, &token, expiry)?;
     Ok(with_play_token(info, &token))
+}
+
+fn register_live_hold(stream_id: &str, token: &str, expiry: i64) -> GlobalResult<()> {
+    if expiry == 0 {
+        state::session::Cache::stream_map_insert_token(stream_id.into(), token.into());
+        return Ok(());
+    }
+    state::session::Cache::set_analysis_hold(stream_id, token, expiry, false)
 }
 
 pub async fn download_info_by_stream_id(

@@ -101,6 +101,22 @@ impl std::fmt::Debug for CatalogConnection {
 }
 
 impl CatalogConnection {
+    pub(in crate::api::v2) async fn connect_live_analysis(
+        &self,
+        store: &crate::store::InMemoryGuardStore,
+        node_id: &str,
+    ) -> GuardResult<(Channel, String)> {
+        self.connect(store, node_id).await.map_err(|error| {
+            GuardError::user_visible(
+                error.code,
+                error.message.clone(),
+                error.user_message.unwrap_or(error.message),
+                error.retryable.unwrap_or(false),
+                error.details,
+            )
+        })
+    }
+
     async fn connect(
         &self,
         store: &crate::store::InMemoryGuardStore,
@@ -207,6 +223,14 @@ async fn connect(
         ))
     })?;
     connection.connect(&state.api.store(), node_id).await
+}
+
+pub(in crate::api::v2) fn live_analysis_request<T>(
+    message: T,
+    instance: &str,
+) -> GuardResult<Request<T>> {
+    request(message, instance)
+        .map_err(|_| GuardError::InvalidIdentity("invalid ONVIF Session instance".into()))
 }
 
 fn request<T>(message: T, instance: &str) -> Result<Request<T>, HttpError> {

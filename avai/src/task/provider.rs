@@ -54,6 +54,50 @@ impl ProviderRegistry {
         inputs
     }
 
+    pub(crate) async fn video_inputs(
+        &self,
+        capabilities: &[String],
+    ) -> Vec<gmv_protocol::avai::v1::VideoInputContract> {
+        use gmv_model_package::TemporalInputMode;
+        use gmv_protocol::{avai::v1::VideoInputContract, stream::v1::VideoInputMode};
+        let mut inputs = Vec::new();
+        if let Some(manager) = &self.model_manager {
+            for capability in capabilities {
+                if let Ok(model) = manager.capture(capability).await
+                    && let Some(input) = model.temporal_input()
+                    && let Some(temporal) = &input.temporal
+                {
+                    inputs.push(VideoInputContract {
+                        capability: capability.clone(),
+                        active_model: Some(ModelRef {
+                            model_id: model.identity().model_id.clone(),
+                            version: model.identity().version.clone(),
+                            revision: model.identity().revision.clone(),
+                            runtime: model.runtime().into(),
+                        }),
+                        modes: temporal
+                            .modes
+                            .iter()
+                            .map(|mode| match mode {
+                                TemporalInputMode::EncodedAccessUnits => {
+                                    VideoInputMode::EncodedAccessUnits as i32
+                                }
+                                TemporalInputMode::DecodedFrames => {
+                                    VideoInputMode::DecodedFrames as i32
+                                }
+                            })
+                            .collect(),
+                        max_bytes: input.max_bytes,
+                        max_width: input.max_width,
+                        max_height: input.max_height,
+                        frames_per_second: temporal.frames_per_second,
+                    });
+                }
+            }
+        }
+        inputs
+    }
+
     pub(crate) async fn capabilities(&self) -> Vec<String> {
         let mut names = self
             .providers
@@ -269,6 +313,7 @@ impl ImageInferenceProvider for BuiltinImageMetadataProvider {
                     }),
                     evidence: Vec::new(),
                     completed_at_epoch_ms: now_epoch_ms(),
+                    video_window: None,
                 },
             })
         })
@@ -404,6 +449,7 @@ impl CapturedExecution {
                         actual_model: Some(expected),
                         evidence: Vec::new(),
                         completed_at_epoch_ms: now_epoch_ms(),
+                        video_window: None,
                     },
                 })
             }

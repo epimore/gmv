@@ -1,5 +1,10 @@
 #![cfg(target_os = "linux")]
 
+#[path = "../../../avai/tests/fixtures/onnx_cpu/temporal_package.rs"]
+mod temporal_package;
+#[path = "process_smoke/video.rs"]
+mod video;
+
 #[path = "process_smoke/mqtt.rs"]
 mod mqtt;
 #[path = "process_smoke/rtsp.rs"]

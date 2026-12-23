@@ -1,6 +1,7 @@
 pub mod capture;
 pub mod command;
 pub mod integration;
+pub(crate) mod live_analysis;
 pub mod migration;
 pub mod model;
 #[cfg(feature = "db-mysql")]
@@ -24,12 +25,15 @@ use model::{
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryGuardStore {
     pub(crate) captures: capture::CaptureService,
+    pub(crate) live_analysis: Option<live_analysis::Repository>,
     inner: Arc<RwLock<StoreInner>>,
 }
 
 #[derive(Debug, Default)]
 struct StoreInner {
     ai_states: HashMap<String, (AiTaskState, String)>,
+    live_ai_requests: HashMap<String, crate::api::v2::control::LiveAiRequest>,
+    live_ai_release: HashMap<String, &'static str>,
     nodes: HashMap<String, NodeRecord>,
     leases: HashMap<String, LeaseRecord>,
     routes: HashMap<String, RouteRecord>,
@@ -46,6 +50,35 @@ struct StoreInner {
 }
 
 impl InMemoryGuardStore {
+    pub(crate) fn live_ai_request(
+        &self,
+        task_id: &str,
+    ) -> Option<crate::api::v2::control::LiveAiRequest> {
+        self.inner.read().live_ai_requests.get(task_id).cloned()
+    }
+
+    pub(crate) fn project_live_ai_request(
+        &self,
+        task_id: &str,
+        request: crate::api::v2::control::LiveAiRequest,
+    ) {
+        self.inner
+            .write()
+            .live_ai_requests
+            .insert(task_id.into(), request);
+    }
+
+    pub(crate) fn observe_live_ai_release(&self, task_id: &str, release: &'static str) {
+        self.inner
+            .write()
+            .live_ai_release
+            .insert(task_id.into(), release);
+    }
+
+    pub(crate) fn live_ai_release(&self, task_id: &str) -> Option<&'static str> {
+        self.inner.read().live_ai_release.get(task_id).copied()
+    }
+
     // A terminal AVAI observation closes the matching allocation under the same lock.
     pub(crate) fn observe_ai(
         &self,
@@ -81,7 +114,15 @@ impl InMemoryGuardStore {
         {
             return false;
         }
-        if *previous == AiTaskState::Running && state == AiTaskState::Pending {
+        if matches!(
+            (*previous, state),
+            (AiTaskState::Running, AiTaskState::Pending)
+                | (
+                    AiTaskState::Cancelling | AiTaskState::Releasing,
+                    AiTaskState::Pending | AiTaskState::Running
+                )
+                | (AiTaskState::Releasing, AiTaskState::Cancelling)
+        ) {
             return false;
         }
         *previous = state;

@@ -1,4 +1,5 @@
 use std::{
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
@@ -28,7 +29,7 @@ use super::{
         actual_model, checked_element_count, load_installed_execution_contract,
         validate_execution_contract,
     },
-    runtime::{RuntimeFuture, compare_json_numeric},
+    runtime::{RuntimeFuture, RuntimeVideoFrame, compare_json_numeric},
 };
 
 pub const ONNX_CPU_RUNTIME: &str = "onnx-cpu";
@@ -225,7 +226,7 @@ impl RuntimeProvider for OnnxCpuProvider {
             let execution = installed.execution.ok_or_else(|| {
                 ModelError::new(
                     "model_execution_contract_missing",
-                    "onnx-cpu requires execution contract v1",
+                    "onnx-cpu requires an execution contract",
                 )
             })?;
             validate_execution_contract(
@@ -326,8 +327,7 @@ impl ModelInstance for OnnxCpuInstance {
                 ));
             }
             for case in &self.self_tests {
-                let input = self.read_self_test_input(case)?;
-                let actual = self.run(input, context.clone()).await?;
+                let actual = self.run_self_test(case, context.clone()).await?;
                 let expected = std::fs::read(self.installed_path.join(&case.expected))
                     .map_err(|error| ModelError::io("read model self-test oracle", error))?;
                 compare_json_numeric(
@@ -350,7 +350,7 @@ impl ModelInstance for OnnxCpuInstance {
             let case = self.self_tests.first().ok_or_else(|| {
                 ModelError::new("model_health_failed", "model has no bounded health case")
             })?;
-            let actual = self.run(self.read_self_test_input(case)?, context).await?;
+            let actual = self.run_self_test(case, context).await?;
             let expected = std::fs::read(self.installed_path.join(&case.expected))
                 .map_err(|error| ModelError::io("read model health oracle", error))?;
             compare_json_numeric(
@@ -361,6 +361,26 @@ impl ModelInstance for OnnxCpuInstance {
                 })?,
             )
             .map_err(|_| ModelError::new("model_health_failed", "model health inference failed"))
+        })
+    }
+
+    fn temporal_input(&self) -> Option<&gmv_model_package::TemporalInputContract> {
+        self.execution.input.temporal.as_ref()
+    }
+
+    fn infer_video<'a>(
+        &'a self,
+        frames: &'a [RuntimeVideoFrame],
+        context: RuntimeCallContext,
+    ) -> RuntimeFuture<'a, InferenceResult> {
+        Box::pin(async move {
+            context.ensure_active()?;
+            let tensor = preprocess_video(&self.execution, frames)?;
+            let output = self.run_tensor(tensor, context).await?;
+            Ok(InferenceResult {
+                output,
+                actual_model: actual_model(&self.identity, ONNX_CPU_RUNTIME),
+            })
         })
     }
 
@@ -394,9 +414,54 @@ impl OnnxCpuInstance {
         })
     }
 
+    async fn run_self_test(
+        &self,
+        case: &SelfTestCase,
+        context: RuntimeCallContext,
+    ) -> ModelResult<Vec<u8>> {
+        let Some(temporal) = &self.execution.input.temporal else {
+            return self.run(self.read_self_test_input(case)?, context).await;
+        };
+        context.ensure_active()?;
+        // Installation validates the fixed tensor shape and its memory budget.
+        let shape = &self.execution.input.tensor.shape;
+        let height = shape[3] as u32;
+        let width = shape[4] as u32;
+        let frame_len = checked_element_count(&[3, u64::from(height), u64::from(width)])?;
+        let clip_len = frame_len * temporal.window_frames as usize;
+        let mut packed = Vec::with_capacity(clip_len);
+        std::fs::File::open(self.installed_path.join(&case.input))
+            .and_then(|file| file.take(clip_len as u64 + 1).read_to_end(&mut packed))
+            .map_err(|error| ModelError::io("read packed RGB24 self-test window", error))?;
+        if packed.len() != clip_len {
+            return Err(ModelError::new(
+                "model_self_test_failed",
+                "packed RGB24 self-test window has an unexpected length",
+            ));
+        }
+        let packed = base::bytes::Bytes::from(packed);
+        let frames = (0..temporal.window_frames as usize)
+            .map(|index| RuntimeVideoFrame {
+                rgb24: packed.slice(index * frame_len..(index + 1) * frame_len),
+                width,
+                height,
+            })
+            .collect::<Vec<_>>();
+        Ok(self.infer_video(&frames, context).await?.output)
+    }
+
     async fn run(&self, input: RuntimeInput, context: RuntimeCallContext) -> ModelResult<Vec<u8>> {
         context.ensure_active()?;
-        let tensor_data = preprocess(&self.execution, &input)?;
+        self.run_tensor(preprocess(&self.execution, &input)?, context)
+            .await
+    }
+
+    async fn run_tensor(
+        &self,
+        tensor_data: Vec<f32>,
+        context: RuntimeCallContext,
+    ) -> ModelResult<Vec<u8>> {
+        context.ensure_active()?;
         let tensor_shape = self
             .execution
             .input
@@ -441,7 +506,8 @@ impl OnnxCpuInstance {
 
 fn preprocess(contract: &ExecutionContract, input: &RuntimeInput) -> ModelResult<Vec<f32>> {
     let declared = &contract.input;
-    if input.encoded.len() as u64 > declared.max_bytes
+    if declared.temporal.is_some()
+        || input.encoded.len() as u64 > declared.max_bytes
         || input.width > declared.max_width
         || input.height > declared.max_height
         || !declared.accepted_media_types.contains(&input.media_type)
@@ -467,27 +533,68 @@ fn preprocess(contract: &ExecutionContract, input: &RuntimeInput) -> ModelResult
     let pixels = decoded
         .resize_exact(width, height, FilterType::Triangle)
         .to_rgb8();
-    let plane = usize::try_from(u64::from(width) * u64::from(height)).map_err(|_| {
-        ModelError::new("model_input_contract_mismatch", "input tensor is too large")
-    })?;
-    let mut values = vec![
-        0_f32;
-        plane.checked_mul(3).ok_or_else(|| {
-            ModelError::new(
-                "model_input_contract_mismatch",
-                "input tensor size overflow",
+    let mut values = vec![0.0; pixels.as_raw().len()];
+    normalize_rgb(&pixels, &declared.preprocess, &mut values);
+    Ok(values)
+}
+
+fn preprocess_video(
+    contract: &ExecutionContract,
+    frames: &[RuntimeVideoFrame],
+) -> ModelResult<Vec<f32>> {
+    let declared = &contract.input;
+    let mismatch = || {
+        ModelError::new(
+            "model_input_contract_mismatch",
+            "RGB24 window does not satisfy the signed temporal input contract",
+        )
+    };
+    let temporal = declared.temporal.as_ref().ok_or_else(mismatch)?;
+    if frames.len() != temporal.window_frames as usize {
+        return Err(mismatch());
+    }
+    let height = declared.tensor.shape[3] as u32;
+    let width = declared.tensor.shape[4] as u32;
+    let frame_elements = checked_element_count(&[3, u64::from(height), u64::from(width)])?;
+    let mut values = vec![0.0; checked_element_count(&declared.tensor.shape)?];
+    for (frame, output) in frames.iter().zip(values.chunks_exact_mut(frame_elements)) {
+        let len = checked_element_count(&[3, u64::from(frame.height), u64::from(frame.width)])?;
+        if frame.width > declared.max_width
+            || frame.height > declared.max_height
+            || frame.rgb24.len() != len
+            || len as u64 > declared.max_bytes
+        {
+            return Err(mismatch());
+        }
+        if (frame.width, frame.height) == (width, height) {
+            normalize_rgb(&frame.rgb24, &declared.preprocess, output);
+        } else {
+            let pixels = image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(
+                frame.width,
+                frame.height,
+                frame.rgb24.as_ref(),
             )
-        })?
-    ];
-    for (index, pixel) in pixels.pixels().enumerate() {
-        for channel in 0..3 {
-            values[channel * plane + index] = (f32::from(pixel[channel])
-                * declared.preprocess.scale
-                - declared.preprocess.mean[channel])
-                / declared.preprocess.std[channel];
+            .ok_or_else(mismatch)?;
+            let resized = image::imageops::resize(&pixels, width, height, FilterType::Triangle);
+            normalize_rgb(&resized, &declared.preprocess, output);
         }
     }
     Ok(values)
+}
+
+fn normalize_rgb(
+    pixels: &[u8],
+    contract: &gmv_model_package::PreprocessContract,
+    values: &mut [f32],
+) {
+    let plane = pixels.len() / 3;
+    for (index, rgb) in pixels.as_chunks::<3>().0.iter().enumerate() {
+        for (channel, value) in rgb.iter().enumerate() {
+            values[channel * plane + index] = (f32::from(*value) * contract.scale
+                - contract.mean[channel])
+                / contract.std[channel];
+        }
+    }
 }
 
 fn validate_session(session: &Session, execution: &ExecutionContract) -> ModelResult<()> {

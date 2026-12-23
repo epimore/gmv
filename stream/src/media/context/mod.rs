@@ -148,6 +148,7 @@ fn classify_read_frame(
 }
 
 pub struct MediaContext {
+    analysis: Option<crate::analysis::Producer>,
     pull_clock: Option<PullClock>,
     pub ssrc: u32,
     pub stream_id: Option<Arc<str>>,
@@ -370,6 +371,9 @@ impl MediaContext {
         let converter = stream_config.converter;
 
         let context = MediaContext {
+            analysis: Register::stream_id_by_ssrc(ssrc).and_then(|id| {
+                crate::analysis::Producer::attach(&id, ssrc, demuxer_context.read_control.clone())
+            }),
             pull_clock: stream_config.pull_timeline.map(PullClock::new),
             codec_context: CodecContext::init(converter.codec, converter.transcode),
             filter_context: FilterContext::init(converter.filter),
@@ -895,6 +899,18 @@ impl MediaContext {
         normalizer: &mut TimelineNormalizer,
         pkt: &mut AVPacket,
     ) -> GlobalResult<()> {
+        if let Some(producer) = &mut self.analysis {
+            unsafe {
+                let ctx = &*self.demuxer_context.avio.fmt_ctx;
+                if pkt.stream_index >= 0 && (pkt.stream_index as u32) < ctx.nb_streams {
+                    let track = &**ctx.streams.add(pkt.stream_index as usize);
+                    let params = &*track.codecpar;
+                    if params.codec_type == AVMediaType_AVMEDIA_TYPE_VIDEO {
+                        producer.observe(pkt, params, track.time_base);
+                    }
+                }
+            }
+        }
         if let (Some(master_clock_us), res) = normalizer.process(pkt, self.ssrc) {
             let media_type = if pkt.stream_index >= 0 {
                 let stream = *(*self.demuxer_context.avio.fmt_ctx)

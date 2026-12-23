@@ -10,10 +10,13 @@ use base::{
     tokio_util::sync::CancellationToken,
 };
 use base_rpc::{RpcChannelConfig, RpcServerConfig, TlsFileConfig};
-use gmv_protocol::common::v1::{Endpoint, EndpointMode, NodeIdentity};
 use gmv_protocol::session::onvif::v1::{
     LiveState, PullBinding, PullObservation, PullSubscriptionRelease, PullSubscriptionReleased,
     onvif_pull_server::{OnvifPull, OnvifPullServer},
+};
+use gmv_protocol::{
+    common::v1::{Endpoint, EndpointMode, NodeIdentity, ResourceRef},
+    guard::v1::{ResourceReport, ResourceState},
 };
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -52,7 +55,7 @@ struct Peer {
     fingerprint: [u8; 32],
 }
 #[derive(Clone)]
-struct PullServer(Arc<Inner>);
+pub(crate) struct PullServer(Arc<Inner>);
 struct Inner {
     identity: NodeIdentity,
     runtime: GlobalRuntime,
@@ -75,7 +78,7 @@ impl Config {
         runtime: &GlobalRuntime,
         media_tx: tokio::sync::mpsc::Sender<crate::media::MediaDispatch>,
         control: crate::guard_integration::StreamControlRpc,
-    ) -> base::exception::GlobalResult<Endpoint> {
+    ) -> base::exception::GlobalResult<(Endpoint, PullServer)> {
         self.prepare(identity, runtime, media_tx, control)
             .map_err(|message| {
                 base::exception::GlobalError::new_sys_error(message, |msg| {
@@ -90,7 +93,7 @@ impl Config {
         runtime: &GlobalRuntime,
         media_tx: tokio::sync::mpsc::Sender<crate::media::MediaDispatch>,
         control: crate::guard_integration::StreamControlRpc,
-    ) -> Result<Endpoint, &'static str> {
+    ) -> Result<(Endpoint, PullServer), &'static str> {
         let advertised = origin(&self.advertised)?;
         let client = base_rpc::load_client_tls_from_files(&TlsFileConfig {
             ca_certificate_path: Some(self.server_ca.clone()),
@@ -159,10 +162,11 @@ impl Config {
             inputs: Mutex::default(),
         }));
         let cancel = runtime.cancel.clone();
+        let rpc = pull.clone();
         runtime
             .spawn("onvif-pull-rpc", async move {
                 if server
-                    .add_service(OnvifPullServer::new(pull))
+                    .add_service(OnvifPullServer::new(rpc))
                     .serve_with_incoming_shutdown(incoming, async move { cancel.cancelled().await })
                     .await
                     .is_err()
@@ -172,7 +176,7 @@ impl Config {
                 }
             })
             .map_err(|_| "cannot register ONVIF pull service")?;
-        Ok(Endpoint {
+        let endpoint = Endpoint {
             name: "onvif-pull".to_string(),
             scheme: "grpcs".to_string(),
             host: advertised
@@ -186,7 +190,8 @@ impl Config {
             ),
             mode: EndpointMode::Single as i32,
             ..Endpoint::default()
-        })
+        };
+        Ok((endpoint, pull))
     }
 }
 
@@ -206,6 +211,38 @@ fn origin(value: &str) -> Result<Url, &'static str> {
 }
 
 impl PullServer {
+    pub(crate) async fn resources(&self) -> Vec<ResourceReport> {
+        let now = now_ms();
+        self.0
+            .inputs
+            .lock()
+            .await
+            .values()
+            .filter_map(|job| {
+                if job.cancel.is_cancelled() || job.binding.deadline_epoch_ms <= now {
+                    return None;
+                }
+                let state = match job.observation.borrow().state() {
+                    LiveState::Starting => ResourceState::Starting,
+                    LiveState::Ready => ResourceState::Running,
+                    _ => return None,
+                };
+                Some(ResourceReport {
+                    resource: Some(ResourceRef {
+                        resource_id: job.binding.stream_id.clone(),
+                        resource_type: "onvif.pull.tcp".into(),
+                    }),
+                    state: state as i32,
+                    labels: [
+                        ("route_id".into(), job.binding.route_id.clone()),
+                        ("lease_id".into(), job.binding.lease_id.clone()),
+                    ]
+                    .into(),
+                })
+            })
+            .collect()
+    }
+
     fn peer(
         &self,
         request: &Request<PullBinding>,

@@ -163,16 +163,24 @@ impl Daemon<StreamBootstrap> for App {
                     .with_media_endpoints(media_endpoints.clone())
                     .with_media_tx(tx.clone()),
             );
-            if let Some(config) = &self.conf.onvif_pull {
-                node.endpoints.push(config.start(
+            if let Some(config) = &self.conf.analysis {
+                node.endpoints
+                    .push(config.start(node.identity.clone(), &network_rt)?);
+            }
+            let onvif = if let Some(config) = &self.conf.onvif_pull {
+                let (endpoint, pull) = config.start(
                     node.identity.clone(),
                     &network_rt,
                     tx.clone(),
                     control_rpc.clone(),
-                )?);
+                )?;
+                node.endpoints.push(endpoint);
                 node.capabilities.push("onvif.pull.tcp".to_string());
                 node.zone.clone_from(&config.zone);
-            }
+                Some(pull)
+            } else {
+                None
+            };
             if let Some(socket) = management_socket {
                 let owner = Arc::new(ManagedDrainOwner::new(
                     management_component_id,
@@ -260,7 +268,14 @@ impl Daemon<StreamBootstrap> for App {
             );
             reporter.resource_snapshot = Some(Arc::new(move || {
                 let control_rpc = control_rpc.clone();
-                Box::pin(async move { control_rpc.resource_snapshot().await })
+                let onvif = onvif.clone();
+                Box::pin(async move {
+                    let mut snapshot = control_rpc.resource_snapshot().await;
+                    if let Some(onvif) = onvif {
+                        snapshot.resources.extend(onvif.resources().await);
+                    }
+                    snapshot
+                })
             }));
             let metrics_media_endpoints = media_endpoints.clone();
             reporter.business_metrics = Arc::new(move || {

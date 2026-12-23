@@ -68,6 +68,14 @@ struct Inner {
     mutations: Mutex<InputMutations>,
     contexts: Mutex<HashMap<String, authority::Grant>>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PullRoute {
+    Active,
+    Pending,
+    Revoked,
+    Stale,
+}
+
 struct Input {
     source: SourceSelection,
     id: String,
@@ -204,7 +212,7 @@ impl Live {
                 .map_err(|_| Status::unavailable("Guard control unavailable"))?,
         ))
     }
-    async fn route_active(&self, binding: &PullBinding) -> Result<bool, Status> {
+    async fn pull_route(&self, binding: &PullBinding) -> Result<PullRoute, Status> {
         match self
             .guard()
             .await?
@@ -215,18 +223,23 @@ impl Live {
         {
             Ok(route) => {
                 let route = route.into_inner();
-                Ok(matches!(
-                    RouteState::try_from(route.state),
-                    Ok(RouteState::Allocated | RouteState::Running)
-                ) && route.owner.is_some_and(|owner| {
-                    owner.node_id == binding.stream_node_id
-                        && owner.instance_id == binding.stream_instance_id
-                        && owner.kind == NodeKind::Stream as i32
-                }) && route
-                    .resource
-                    .is_some_and(|resource| resource.resource_id == binding.stream_id))
+                let matches_binding = route.route_id == binding.route_id
+                    && route.owner.is_some_and(|owner| {
+                        owner.node_id == binding.stream_node_id
+                            && owner.instance_id == binding.stream_instance_id
+                            && owner.kind == NodeKind::Stream as i32
+                    })
+                    && route
+                        .resource
+                        .is_some_and(|resource| resource.resource_id == binding.stream_id);
+                Ok(match (matches_binding, RouteState::try_from(route.state)) {
+                    (true, Ok(RouteState::Allocated | RouteState::Running)) => PullRoute::Active,
+                    (true, Ok(RouteState::Reconciling)) => PullRoute::Pending,
+                    (true, Ok(RouteState::Closed)) => PullRoute::Revoked,
+                    _ => PullRoute::Stale,
+                })
             }
-            Err(error) if error.code() == tonic::Code::NotFound => Ok(false),
+            Err(error) if error.code() == tonic::Code::NotFound => Ok(PullRoute::Pending),
             Err(error) => Err(error),
         }
     }
@@ -742,6 +755,13 @@ impl OnvifLive for Live {
                 self.close(input).await?;
                 prior = None;
             }
+            if let Some(binding) = prior.as_ref().and_then(|input| input.binding.as_ref())
+                && self.pull_route(binding).await? != PullRoute::Active
+            {
+                return Err(Status::unavailable(
+                    "pull route has not confirmed a new hold",
+                ));
+            }
             let mut tx = self
                 .pool()
                 .begin_with("BEGIN IMMEDIATE")
@@ -792,8 +812,46 @@ impl OnvifLive for Live {
         self.0.catalog.authorized(&request)?;
         let req = request.into_inner();
         let _guard = self.lock_hold(&req).await?;
-        let (mut input, _, _) = self.hold(&req).await?;
+        let (mut input, stopped, expires) = self.hold(&req).await?;
+        if stopped || expires <= now_ms() {
+            return Err(Status::failed_precondition(
+                "ONVIF subscription is no longer active",
+            ));
+        }
         self.profile(&input.source).await?;
+        let route = match &input.binding {
+            Some(binding) if matches!(input.state, 1 | 2) => {
+                match self.pull_route(binding).await? {
+                    PullRoute::Pending => {
+                        return Err(Status::unavailable(
+                            "pull route is awaiting Guard reconciliation",
+                        ));
+                    }
+                    PullRoute::Revoked => {
+                        return Err(Status::permission_denied("pull route was revoked"));
+                    }
+                    route => Some(route),
+                }
+            }
+            _ => None,
+        };
+        if matches!(input.state, 3 | 5) {
+            input = self.resume(input).await?;
+        } else if input.binding.is_none() {
+            input.binding = Some(self.reserve(&input).await?);
+            self.observation(&mut input, true).await?;
+        } else if route == Some(PullRoute::Stale) {
+            input = self.resume(input).await?;
+        } else if let Err(error) = self.observation(&mut input, false).await {
+            if matches!(
+                error.code(),
+                tonic::Code::NotFound | tonic::Code::PermissionDenied
+            ) {
+                input = self.resume(input).await?;
+            } else {
+                return Err(error);
+            }
+        }
         let now = now_ms();
         let expires: i64 = sqlx::query_scalar(
             "UPDATE onvif_hold SET expires = MAX(expires, ?)
@@ -806,30 +864,6 @@ impl OnvifLive for Live {
         .await
         .map_err(db_error)?
         .ok_or_else(|| Status::failed_precondition("ONVIF subscription is no longer active"))?;
-        if matches!(input.state, 3 | 5) {
-            input = self.resume(input).await?;
-        } else if input.binding.is_none() {
-            input.binding = Some(self.reserve(&input).await?);
-            self.observation(&mut input, true).await?;
-        } else {
-            let route_missing = if let Some(binding) = &input.binding {
-                !self.route_active(binding).await?
-            } else {
-                false
-            };
-            if route_missing {
-                input = self.resume(input).await?;
-            } else if let Err(error) = self.observation(&mut input, false).await {
-                if matches!(
-                    error.code(),
-                    tonic::Code::NotFound | tonic::Code::PermissionDenied
-                ) {
-                    input = self.resume(input).await?;
-                } else {
-                    return Err(error);
-                }
-            }
-        }
         Ok(Response::new(subscription(
             &input,
             req.subscription_id,

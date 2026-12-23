@@ -34,7 +34,7 @@ pub use repository::{InstalledModel, ModelRepository, ModelState};
 pub use runtime::{FakeRuntimeBehavior, FakeRuntimeProvider};
 pub use runtime::{
     InferenceResult, ModelInstance, RuntimeCallContext, RuntimeDescriptor, RuntimeInput,
-    RuntimeProvider,
+    RuntimeProvider, RuntimeVideoFrame,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

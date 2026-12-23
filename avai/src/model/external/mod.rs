@@ -242,6 +242,12 @@ impl RuntimeProvider for ExternalRuntimeProvider {
                     "external provider requires execution contract v1",
                 )
             })?;
+            if execution.input.temporal.is_some() {
+                return Err(ModelError::new(
+                    "model_runtime_contract_mismatch",
+                    "external provider contract v1 does not accept temporal video input",
+                ));
+            }
             let artifact = safe_relative_path(&installed.selected_variant.artifact)?;
             let artifact_size = std::fs::symlink_metadata(model.installed_path.join(&artifact))
                 .map_err(|error| ModelError::io("inspect selected model artifact", error))?

@@ -52,8 +52,9 @@ use gmv_protocol::session::v1::{
     ListGbResourcesResponse, ListStreamHistoryRequest, ListStreamHistoryResponse,
     PlaybackControlResponse, PlaybackPresenceHeartbeatResult, PlaybackState,
     QueryGbChannelRecordsRequest, RefreshPlaybackPresenceRequest, RefreshPlaybackPresenceResponse,
-    ResetGbResourceConfirmationRequest, SaveGbResourceConfirmationRequest, SeekPlaybackRequest,
-    SessionHookRequest, SessionHookResponse, SetGbChannelCoverRequest, SetPlaybackSpeedRequest,
+    RenewAnalysisInputRequest, ResetGbResourceConfirmationRequest,
+    SaveGbResourceConfirmationRequest, SeekPlaybackRequest, SessionHookRequest,
+    SessionHookResponse, SetGbChannelCoverRequest, SetPlaybackSpeedRequest,
     SetPlaybackSpeedResponse, SetPlaybackStateRequest, SnapshotImageRequest, SnapshotImageResponse,
     StartDeviceStreamRequest, StopCloudRecordingRequest, StopDeviceStreamRequest,
     StreamHistoryItem, StreamProfileVerification, UpdateGbChannelRequest, UpdateGbChannelResponse,
@@ -696,6 +697,40 @@ impl SessionControl for SessionControlRpc {
         request: tonic::Request<StartDeviceStreamRequest>,
     ) -> Result<tonic::Response<DeviceStreamResponse>, tonic::Status> {
         self.start_device_stream(request, "live").await
+    }
+
+    async fn renew_analysis_input(
+        &self,
+        request: tonic::Request<RenewAnalysisInputRequest>,
+    ) -> Result<tonic::Response<DeviceStreamResponse>, tonic::Status> {
+        use crate::state::session::Cache;
+        let request = request.into_inner();
+        let identity = self
+            .inner
+            .lock()
+            .map_err(|_| tonic::Status::internal("session control lock poisoned"))?
+            .identity
+            .clone();
+        if request.expected_session.as_ref() != Some(&identity)
+            || request.subscription_id.is_empty()
+            || request.expires_at_epoch_ms != 0 && request.stream_id.is_empty()
+        {
+            return Err(tonic::Status::failed_precondition("stale_instance"));
+        }
+        let (stream_id, expires) =
+            Cache::analysis_hold(&request.stream_id, &request.subscription_id)
+                .ok_or_else(|| tonic::Status::not_found("analysis_input_hold_not_found"))?;
+        let requested = request.expires_at_epoch_ms;
+        if requested != 0 {
+            Cache::set_analysis_hold(&stream_id, &request.subscription_id, requested, true)
+                .map_err(|_| tonic::Status::failed_precondition("analysis_input_hold_expired"))?;
+        }
+        let mut response = device_response(&stream_id, DeviceStreamState::Running, None);
+        response.session_node_id = identity.node_id;
+        response.session_instance_id = identity.instance_id;
+        response.subscription_id = request.subscription_id;
+        response.analysis_input_expires_at_ms = expires.max(requested);
+        Ok(tonic::Response::new(response))
     }
 
     async fn start_playback(
@@ -2665,6 +2700,19 @@ impl SessionControlRpc {
             }
             control.identity.clone()
         };
+        let analysis_expiry = request.analysis_input_expires_at_ms;
+        if analysis_expiry != 0 {
+            let now = base::chrono::Utc::now().timestamp_millis();
+            if stream_type != "live"
+                || request.expected_session.as_ref() != Some(&identity)
+                || request.token.is_empty()
+                || !(now + 1..=now + 60_000).contains(&analysis_expiry)
+            {
+                return Err(tonic::Status::invalid_argument(
+                    "invalid_live_analysis_input_hold",
+                ));
+            }
+        }
         let token = if request.token.trim().is_empty() {
             operation_token(request.operation.as_ref())
         } else {
@@ -2717,6 +2765,7 @@ impl SessionControlRpc {
                     stream_profile,
                 },
                 token,
+                analysis_expiry,
             )
             .await
             .map(|info| {
@@ -2809,6 +2858,7 @@ impl SessionControlRpc {
         }
         .unwrap_or_else(device_error);
         if response.state == DeviceStreamState::Running as i32
+            && analysis_expiry == 0
             && matches!(stream_type, "live" | "playback")
         {
             let stream_id = response.stream_id.clone();
@@ -2832,6 +2882,7 @@ impl SessionControlRpc {
                 }
             }
             response.subscription_id = subscription_id;
+            response.analysis_input_expires_at_ms = analysis_expiry;
             response.session_node_id = identity.node_id;
             response.session_instance_id = identity.instance_id;
             if stream_type == "playback" {
@@ -3233,6 +3284,7 @@ fn device_response(
     error: Option<ErrorDetail>,
 ) -> DeviceStreamResponse {
     DeviceStreamResponse {
+        analysis_input_expires_at_ms: 0,
         stream_id: stream_id.to_string(),
         state: state as i32,
         error,
@@ -3686,6 +3738,7 @@ fn stream_response(
     audio_codec: String,
 ) -> DeviceStreamResponse {
     DeviceStreamResponse {
+        analysis_input_expires_at_ms: 0,
         stream_id,
         state: DeviceStreamState::Running as i32,
         error: None,
@@ -3707,6 +3760,7 @@ fn stream_response(
 
 fn device_error(err: GlobalError) -> DeviceStreamResponse {
     DeviceStreamResponse {
+        analysis_input_expires_at_ms: 0,
         stream_id: String::new(),
         state: DeviceStreamState::Failed as i32,
         error: Some(gmv_nodec::error::global_error_detail(

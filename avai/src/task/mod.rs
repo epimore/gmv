@@ -28,6 +28,7 @@ use gmv_protocol::{
     avai::v1::{
         AiTaskResult, AiTaskState, CancelTaskRequest, CancelTaskResponse, CreateTaskRequest,
         CreateTaskResponse, ModelRef, QueryTaskRequest, QueryTaskResponse, VersionedPayload,
+        VideoTaskCoordinationRequest,
     },
     common::v1::{ErrorDetail, NodeIdentity, ResourceRef},
     guard::v1::{EventPriority, NodeEvent, NodeResourceSnapshot, ResourceReport, ResourceState},
@@ -99,6 +100,7 @@ impl TaskError {
 
 #[derive(Clone)]
 pub struct TaskManager {
+    pub(crate) video_enabled: bool,
     identity: NodeIdentity,
     pub(crate) provider: Arc<ProviderRegistry>,
     repository: TaskRepository,
@@ -191,6 +193,23 @@ fn validate_request(
     if request.source.is_none() {
         return Err(TaskError::new("invalid_source", "typed source is required"));
     }
+    if matches!(
+        request
+            .source
+            .as_ref()
+            .and_then(|source| source.source.as_ref()),
+        Some(gmv_protocol::avai::v1::source_spec::Source::LiveStream(_))
+    ) && (request.deadline_epoch_ms == 0
+        || request.expected_avai.as_ref() != Some(identity)
+        || request.requested_model.as_ref().is_none_or(|model| {
+            model.model_id.is_empty() || model.version.is_empty() || model.revision.is_empty()
+        }))
+    {
+        return Err(TaskError::new(
+            "invalid_video_task",
+            "continuous video requires a deadline, the AVAI instance and an exact model revision",
+        ));
+    }
     if request.deadline_epoch_ms != 0 && request.deadline_epoch_ms <= now_epoch_ms {
         return Err(TaskError::new("task_expired", "task deadline has expired"));
     }
@@ -239,6 +258,7 @@ fn resource_state(state: AiTaskState) -> ResourceState {
     match state {
         AiTaskState::Pending => ResourceState::Starting,
         AiTaskState::Running => ResourceState::Running,
+        AiTaskState::Cancelling | AiTaskState::Releasing => ResourceState::Stopping,
         AiTaskState::Succeeded | AiTaskState::Cancelled => ResourceState::Stopped,
         AiTaskState::Failed => ResourceState::Failed,
         AiTaskState::Unspecified => ResourceState::Unspecified,
@@ -253,6 +273,8 @@ fn state_name(state: AiTaskState) -> &'static str {
         AiTaskState::Succeeded => "succeeded",
         AiTaskState::Failed => "failed",
         AiTaskState::Cancelled => "cancelled",
+        AiTaskState::Cancelling => "cancelling",
+        AiTaskState::Releasing => "releasing",
     }
 }
 
@@ -284,6 +306,7 @@ mod execution;
 mod lifecycle;
 mod provider;
 mod repository;
+mod video;
 
 use binding::{ExecutionBinding, ExecutionKind};
 use execution::{WorkerContext, worker_loop};

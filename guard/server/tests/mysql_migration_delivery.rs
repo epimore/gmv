@@ -204,7 +204,7 @@ fn mysql_schema_migrations_recover_after_partial_ddl() {
                 consolidation_migration,
                 (9, "guard_integration_schema_consolidation".to_string())
             );
-            let repository = IntegrationRepository::Mysql(store);
+            let repository = IntegrationRepository::Mysql(store.clone());
             let revision = MqttRuntimeRevision {
                 revision: 0,
                 protocol_version: "v5".to_string(),
@@ -238,6 +238,25 @@ fn mysql_schema_migrations_recover_after_partial_ddl() {
                         .unwrap()
                 );
             }
+            let intent = r#"{"task_id":"schema-fixture","release":"held"}"#;
+            base_db::sqlx::query(
+                "INSERT INTO guard_live_analysis(task_id,intent,closed,updated_at_ms) VALUES(?,?,0,?)",
+            )
+            .bind("schema-fixture")
+            .bind(intent)
+            .bind(1_i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+            store.migrate().await.unwrap();
+            let stored = base_db::sqlx::query_scalar::<_, String>(
+                "SELECT intent FROM guard_live_analysis WHERE task_id=? AND closed=0",
+            )
+            .bind("schema-fixture")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(stored, intent);
             pool.close().await;
             base_db::sqlx::query(base_db::sqlx::AssertSqlSafe(format!(
                 "DROP DATABASE {schema}"

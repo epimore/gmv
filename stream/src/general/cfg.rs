@@ -70,6 +70,8 @@ pub struct ServerConf {
     #[serde(default)]
     pub onvif_pull: Option<crate::onvif::Config>,
     #[serde(default)]
+    pub analysis: Option<crate::analysis::Config>,
+    #[serde(default)]
     pub management_socket: Option<PathBuf>,
     #[serde(default = "default_management_component_id")]
     pub management_component_id: String,

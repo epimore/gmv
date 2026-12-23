@@ -160,9 +160,10 @@ pub(super) struct Deployment<'a> {
     pub stream_origin: String,
     pub stream_rpc: String,
     pub network: &'a Network,
-    guard: Value,
+    pub(super) guard: Value,
     session: Value,
-    stream: Value,
+    pub(super) stream: Value,
+    pub(super) avai_fingerprint: String,
     pub admin_password: String,
     pub device_password: String,
 }
@@ -173,8 +174,12 @@ impl<'a> Deployment<'a> {
             .prefix("gmv-onvif-smoke-")
             .tempdir()?;
         let path = directory.path();
-        let [guard_fingerprint, session_fingerprint, stream_fingerprint] =
-            certificates(path, network)?;
+        let [
+            guard_fingerprint,
+            session_fingerprint,
+            stream_fingerprint,
+            avai_fingerprint,
+        ] = certificates(path, network)?;
         let admin_password = id();
         let device_password = id();
         let credentials = path.join("credentials");
@@ -243,9 +248,20 @@ impl<'a> Deployment<'a> {
             guard,
             session,
             stream,
+            avai_fingerprint,
             admin_password,
             device_password,
         })
+    }
+
+    pub fn session_guard_fingerprint(&self) -> &str {
+        self.session["onvif"]["guard_client_cert_sha256"]
+            .as_str()
+            .unwrap()
+    }
+
+    pub fn start_guard_at_video_checkpoint(&self, stage: &str) -> Result<Daemon> {
+        self.start_process("gmv-guard-server", &self.guard, Some(stage))
     }
 
     pub fn start_guard(&self) -> Result<Daemon> {
@@ -260,18 +276,32 @@ impl<'a> Deployment<'a> {
         self.start("gmv-stream", &self.stream)
     }
 
-    fn start(&self, name: &str, config: &Value) -> Result<Daemon> {
+    pub fn start(&self, name: &str, config: &Value) -> Result<Daemon> {
+        self.start_process(name, config, None)
+    }
+
+    fn start_process(
+        &self,
+        name: &str,
+        config: &Value,
+        video_checkpoint: Option<&str>,
+    ) -> Result<Daemon> {
         let directory = self.directory.path();
         let config_path = directory.join(format!("{name}.yml"));
         write_private(&config_path, &serde_json::to_vec(config)?)?;
+        let log_path = directory.join(format!("{name}.log"));
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
-            .open(directory.join(format!("{name}.log")))?;
-        let binary = env::var_os("GMV_TEST_BIN_DIR")
-            .map_or_else(|| root().join("target/debug"), PathBuf::from)
-            .join(name);
+            .open(&log_path)?;
+        let binary = if name == "avai" {
+            directory.join("avai-release/bin/avai")
+        } else {
+            env::var_os("GMV_TEST_BIN_DIR")
+                .map_or_else(|| root().join("target/debug"), PathBuf::from)
+                .join(name)
+        };
         ensure!(
             binary.is_file(),
             "build the service before running process tests: {}",
@@ -282,6 +312,9 @@ impl<'a> Deployment<'a> {
         } else {
             Command::new(binary)
         };
+        if let Some(stage) = video_checkpoint {
+            command.env("GMV_TEST_VIDEO_CHECKPOINT", stage);
+        }
         let child = command
             .args(["start", "-c"])
             .arg(config_path)
@@ -294,11 +327,12 @@ impl<'a> Deployment<'a> {
         Ok(Daemon {
             child,
             name: name.to_owned(),
+            log_path,
         })
     }
 }
 
-fn certificates(path: &Path, network: &Network) -> Result<[String; 3]> {
+fn certificates(path: &Path, network: &Network) -> Result<[String; 4]> {
     use ExtendedKeyUsagePurpose::{ClientAuth, ServerAuth};
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -323,12 +357,18 @@ fn certificates(path: &Path, network: &Network) -> Result<[String; 3]> {
         vec![network.session.to_string()],
         vec![ServerAuth, ClientAuth],
     )?;
-    let stream_fingerprint = leaf(
-        "stream",
-        vec![network.stream.to_string()],
-        vec![ServerAuth, ClientAuth],
-    )?;
-    Ok([guard_fingerprint, session_fingerprint, stream_fingerprint])
+    let mut stream_hosts = vec![network.stream.to_string()];
+    if enabled("GMV_VIDEO_BREAK_TRANSPORT") && network.stream != Ipv4Addr::LOCALHOST {
+        stream_hosts.push(Ipv4Addr::LOCALHOST.to_string());
+    }
+    let stream_fingerprint = leaf("stream", stream_hosts, vec![ServerAuth, ClientAuth])?;
+    let avai_fingerprint = leaf("avai", vec![], vec![ClientAuth])?;
+    Ok([
+        guard_fingerprint,
+        session_fingerprint,
+        stream_fingerprint,
+        avai_fingerprint,
+    ])
 }
 
 fn write_private(path: &Path, data: &[u8]) -> Result<()> {
@@ -346,9 +386,66 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
 pub(super) struct Daemon {
     child: Child,
     name: String,
+    log_path: PathBuf,
 }
 
 impl Daemon {
+    pub fn suspend(&self, suspended: bool) -> Result<()> {
+        use nix::{
+            sys::signal::{Signal, kill},
+            unistd::Pid,
+        };
+        let pid = i32::try_from(self.child.id().context("service PID")?)?;
+        kill(
+            Pid::from_raw(pid),
+            if suspended {
+                Signal::SIGSTOP
+            } else {
+                Signal::SIGCONT
+            },
+        )?;
+        Ok(())
+    }
+
+    pub async fn video_checkpoint(&mut self, stage: &str) -> Result<()> {
+        let marker = format!("live video fault checkpoint: {stage}");
+        timeout(Duration::from_secs(10), async {
+            loop {
+                self.running()?;
+                if fs::read_to_string(&self.log_path)?.contains(&marker) {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .with_context(|| format!("Guard did not reach {stage} checkpoint"))?
+    }
+
+    pub fn peak_rss_kib(&self) -> Result<u64> {
+        let pid = self.child.id().context("service PID")?;
+        let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+        let peak = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .and_then(|line| line.split_whitespace().next())
+            .context("service peak RSS")?;
+        Ok(peak.parse()?)
+    }
+
+    pub async fn crash(mut self) -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+
+        self.child.start_kill()?;
+        let status = timeout(Duration::from_secs(10), self.child.wait()).await??;
+        ensure!(
+            status.signal() == Some(nix::libc::SIGKILL),
+            "{} exited with {status}",
+            self.name
+        );
+        Ok(())
+    }
+
     pub async fn stop(mut self) -> Result<()> {
         use nix::{
             sys::signal::{Signal, kill},
@@ -365,11 +462,15 @@ impl Daemon {
     }
 
     fn running(&mut self) -> Result<()> {
-        ensure!(
-            self.child.try_wait()?.is_none(),
-            "{} exited during startup",
-            self.name
-        );
+        if let Some(status) = self.child.try_wait()? {
+            let log = fs::read_to_string(&self.log_path).unwrap_or_default();
+            let tail = log.lines().rev().take(8).collect::<Vec<_>>();
+            anyhow::bail!(
+                "{} exited during startup with {status}: {}",
+                self.name,
+                tail.join("\n")
+            );
+        }
         Ok(())
     }
 }
@@ -385,6 +486,23 @@ impl Guard {
     pub async fn connect(
         deployment: &Deployment<'_>,
         live: bool,
+        daemons: Vec<&mut Daemon>,
+    ) -> Result<Self> {
+        Self::connect_when(deployment, live, None, daemons).await
+    }
+
+    pub async fn connect_gb(
+        deployment: &Deployment<'_>,
+        node: &str,
+        daemons: Vec<&mut Daemon>,
+    ) -> Result<Self> {
+        Self::connect_when(deployment, false, Some(node), daemons).await
+    }
+
+    async fn connect_when(
+        deployment: &Deployment<'_>,
+        live: bool,
+        gb_node: Option<&str>,
         mut daemons: Vec<&mut Daemon>,
     ) -> Result<Self> {
         let mut guard = Self {
@@ -406,6 +524,40 @@ impl Guard {
                 let _ = guard.login(&deployment.admin_password).await;
             }
             if !guard.cookie.is_empty() {
+                if let Some(gb_node) = gb_node {
+                    if guard.get("/api/v2/nodes").await.is_ok_and(|nodes| {
+                        nodes.as_array().is_some_and(|nodes| {
+                            [gb_node, "stream-lab", "avai-lab"].into_iter().all(|id| {
+                                nodes.iter().any(|node| {
+                                    node["node_id"] == id
+                                        && node["connection"] == "CONNECTED"
+                                        && node["health"] == "READY"
+                                        && node["scheduling"] == "ENABLED"
+                                        && (id != "avai-lab"
+                                            || node["capabilities"].as_array().is_some_and(
+                                                |caps| {
+                                                    caps.iter()
+                                                        .any(|cap| cap == "video.motion.test")
+                                                },
+                                            ))
+                                        && (id != "stream-lab"
+                                            || node["business_metrics"]["media_ports_total"]
+                                                .as_str()
+                                                .and_then(|total| total.parse::<u64>().ok())
+                                                .is_some_and(|total| total > 0))
+                                })
+                            })
+                        })
+                    }) {
+                        return Ok(guard);
+                    }
+                    ensure!(
+                        Instant::now() < deadline,
+                        "GB28181 process registration timed out"
+                    );
+                    sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
                 let ready = !live
                     || guard.get("/api/v2/nodes").await.is_ok_and(|nodes| {
                         nodes.as_array().is_some_and(|list| {
@@ -471,6 +623,20 @@ impl Guard {
         .await
     }
 
+    pub async fn post_until_timeout(&self, path: &str, body: &Value) -> Result<()> {
+        let result = self
+            .request(reqwest::Method::POST, path)
+            .timeout(Duration::from_millis(150))
+            .json(body)
+            .send()
+            .await;
+        ensure!(
+            matches!(result, Err(error) if error.is_timeout()),
+            "create response arrived before loss was injected"
+        );
+        Ok(())
+    }
+
     pub async fn post_status(&self, path: &str, body: Value) -> Result<StatusCode> {
         Ok(self
             .request(reqwest::Method::POST, path)
@@ -510,8 +676,14 @@ impl Guard {
 
 pub(super) async fn json_response(reply: Response) -> Result<Value> {
     let status = reply.status();
-    ensure!(status.is_success(), "Guard HTTP {status}");
-    reply.json().await.context("decode Guard response")
+    let value: Value = reply.json().await.context("decode Guard response")?;
+    ensure!(
+        status.is_success(),
+        "Guard HTTP {status}: {} {}",
+        value["code"],
+        value["message"]
+    );
+    Ok(value)
 }
 
 pub(super) fn field<'a>(value: &'a Value, name: &str) -> &'a str {

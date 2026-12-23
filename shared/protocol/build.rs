@@ -13,6 +13,7 @@ fn main() -> io::Result<()> {
         proto_root.join("session/onvif/v1/catalog.proto"),
         proto_root.join("session/onvif/v1/live.proto"),
         proto_root.join("stream/v1/control.proto"),
+        proto_root.join("stream/v1/analysis.proto"),
         proto_root.join("avai/v1/control.proto"),
         proto_root.join("avai/model_management/v1/management.proto"),
         proto_root.join("avai/feedback/v1/feedback.proto"),
@@ -39,6 +40,10 @@ fn main() -> io::Result<()> {
 
     let mut prost = tonic_prost_build::Config::new();
     prost.protoc_executable(protoc);
+    prost.bytes([
+        ".gmv.stream.v1.VideoSample.payload",
+        ".gmv.stream.v1.EncodedVideoSample.parameter_sets",
+    ]);
 
     tonic_prost_build::configure()
         .build_client(true)

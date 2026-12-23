@@ -3,9 +3,12 @@ syntax = "proto3";
 package gmv.avai.v1;
 
 import "common/v1/types.proto";
+import "stream/v1/analysis.proto";
 
 service AvaiControl {
   rpc CreateTask(CreateTaskRequest) returns (CreateTaskResponse);
+  rpc FenceVideoTaskSubmission(VideoTaskCoordinationRequest) returns (QueryTaskResponse);
+  rpc ConfirmVideoTaskRelease(VideoTaskCoordinationRequest) returns (CancelTaskResponse);
   rpc CancelTask(CancelTaskRequest) returns (CancelTaskResponse);
   rpc QueryTask(QueryTaskRequest) returns (QueryTaskResponse);
   rpc QueryCapabilities(QueryCapabilitiesRequest) returns (QueryCapabilitiesResponse);
@@ -31,6 +34,13 @@ message CreateTaskResponse {
   string task_id = 1;
   AiTaskState state = 2;
   gmv.common.v1.ErrorDetail error = 3;
+}
+
+// Guard coordinates one live task through the AVAI control plane.
+message VideoTaskCoordinationRequest {
+  string task_id = 1;
+  string route_id = 2;
+  gmv.common.v1.NodeIdentity expected_avai = 3;
 }
 
 message CancelTaskRequest {
@@ -74,7 +84,18 @@ message ImageInputContract {
   uint32 max_height = 6;
 }
 
+message VideoInputContract {
+  string capability = 1;
+  ModelRef active_model = 2;
+  repeated gmv.stream.v1.VideoInputMode modes = 3;
+  uint64 max_bytes = 4;
+  uint32 max_width = 5;
+  uint32 max_height = 6;
+  uint32 frames_per_second = 7;
+}
+
 message QueryCapabilitiesResponse {
+  repeated VideoInputContract video_inputs = 4;
   repeated ImageInputContract image_inputs = 3;
   repeated string capabilities = 1;
   gmv.common.v1.PageResponse page = 2;
@@ -166,6 +187,7 @@ message SourceSpec {
     OwnedImageRef owned_image = 1;
     ImageUrlSource image_url = 2;
     StreamFrameRef stream_frame = 3;
+    gmv.stream.v1.LiveStreamRef live_stream = 4;
   }
 }
 
@@ -183,6 +205,27 @@ message AiTaskResult {
   // Optional vision_result_v1, vehicle_detection_v1 or license_plate_ocr_v1, see the respective JSON schemas.
   // output remains the unmodified model payload used for numeric regression.
   VersionedPayload semantic_output = 5;
+  VideoWindowObservation video_window = 6;
+}
+
+message VideoWindowObservation {
+  gmv.stream.v1.VideoInputMode mode = 1;
+  string source_id = 2;
+  uint64 input_generation = 3;
+  uint64 subscription_generation = 4;
+  uint64 task_generation = 5;
+  uint64 windows_completed = 6;
+  int64 start_pts_us = 7;
+  int64 end_pts_us = 8;
+  uint32 frame_count = 9;
+  uint64 gaps = 10;
+  uint64 lost_samples = 11;
+  uint64 inference_ms = 12;
+  uint32 frame_width = 13;
+  uint32 frame_height = 14;
+  double frame_rate = 15;
+  gmv.stream.v1.VideoCodec codec = 16;
+  gmv.stream.v1.VideoPixelFormat pixel_format = 17;
 }
 
 enum AiTaskState {
@@ -192,4 +235,6 @@ enum AiTaskState {
   AI_TASK_STATE_SUCCEEDED = 3;
   AI_TASK_STATE_FAILED = 4;
   AI_TASK_STATE_CANCELLED = 5;
+  AI_TASK_STATE_CANCELLING = 6;
+  AI_TASK_STATE_RELEASING = 7;
 }

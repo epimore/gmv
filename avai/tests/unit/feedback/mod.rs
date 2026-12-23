@@ -61,6 +61,7 @@ fn result() -> AiTaskResult {
         }),
         evidence: vec![],
         completed_at_epoch_ms: 1_800_000_000_000,
+        video_window: None,
     }
 }
 

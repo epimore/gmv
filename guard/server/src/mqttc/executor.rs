@@ -36,6 +36,7 @@ pub struct MqttCommandExecutor {
     result_integrations: Option<IntegrationRepository>,
     media_https_http2_verified: bool,
     onvif: Option<crate::api::v2::http::onvif::CatalogConnection>,
+    analysis: Option<crate::api::v2::control::VideoDispatch>,
 }
 
 impl MqttCommandExecutor {
@@ -50,6 +51,7 @@ impl MqttCommandExecutor {
             result_integrations: None,
             media_https_http2_verified: false,
             onvif: None,
+            analysis: None,
         }
     }
 
@@ -63,6 +65,14 @@ impl MqttCommandExecutor {
         connection: Option<crate::api::v2::http::onvif::CatalogConnection>,
     ) -> Self {
         self.onvif = connection;
+        self
+    }
+
+    pub(crate) fn with_analysis(
+        mut self,
+        analysis: Option<crate::api::v2::control::VideoDispatch>,
+    ) -> Self {
+        self.analysis = analysis;
         self
     }
 
@@ -202,6 +212,34 @@ impl MqttCommandExecutor {
                         "sequence": sequence,
                         "count": sequence
                     }))
+                }
+                CommandAction::AiStart if command.payload.get("live_video").is_some() => {
+                    if [
+                        "image_id",
+                        "image_url",
+                        "upload_id",
+                        "stream_id",
+                        "snapshot",
+                        "domain_config",
+                    ]
+                    .iter()
+                    .any(|key| command.payload.get(*key).is_some())
+                    {
+                        return Err(GuardError::InvalidConfig("select one AI source".into()));
+                    }
+                    let capability = required_payload_string(&command.payload, "capability")?;
+                    let request =
+                        base::serde_json::from_value(command.payload["live_video"].clone())
+                            .map_err(|_| {
+                                GuardError::InvalidConfig("invalid live_video request".into())
+                            })?;
+                    let dispatch = self.analysis.as_ref().ok_or_else(|| {
+                        GuardError::InvalidConfig("live analysis is disabled".into())
+                    })?;
+                    self.control
+                        .start_live_ai(dispatch, &command.command_id, &capability, request)
+                        .await
+                        .and_then(command_result_value)
                 }
                 CommandAction::AiStart if command.payload.get("image_id").is_some() => {
                     if command.payload.get("stream_id").is_some() {
@@ -377,7 +415,9 @@ impl MqttCommandExecutor {
                 let id = command_target_or_payload(command, "task_id")?;
                 let mut detail = self.control.query_ai(&id).await?;
                 // Keep raw model tensors off the command result bus.
-                detail.result = None;
+                if detail.video_window.is_none() {
+                    detail.result = None;
+                }
                 command_result_value(detail)
             }
             "ai.list" => command_result_value(ai_task_summaries(&self.store)),
@@ -1541,6 +1581,7 @@ fn payload_string(payload: &Value, key: &str) -> Option<String> {
 
 fn device_stream_options(payload: &Value) -> DeviceStreamOptions {
     DeviceStreamOptions {
+        analysis_input_expires_at_ms: 0,
         session_node_id: payload_string(payload, "session_node_id").unwrap_or_default(),
         token: payload_string(payload, "token").unwrap_or_default(),
         start_time_sec: payload_u32(payload, "start_time_sec"),

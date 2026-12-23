@@ -191,6 +191,9 @@ pub async fn stream_idle(out_stream_info: OutputStreamInfo) -> OutputEventRes {
     }
 
     let stream_id = out_stream_info.base_stream_info.stream_id;
+    if state::session::Cache::has_analysis_hold(&stream_id) {
+        return OutputEventRes::CloseMuxer;
+    }
     match SipDialogSessionRepository::find_playback_pause_lease(&stream_id).await {
         Ok(lease) if keep_alive_paused_playback(lease.as_ref(), Local::now().naive_local()) => {
             return OutputEventRes::KeepMuxer;

@@ -59,6 +59,9 @@ use crate::store::model::{
     StreamSessionOwnerRecord,
 };
 
+mod video;
+pub(crate) use video::{LiveAiIntent, LiveAiRequest, VideoDispatch};
+
 static BROADCAST_OPERATION_SETUP: LazyLock<base::tokio::sync::Mutex<()>> =
     LazyLock::new(|| base::tokio::sync::Mutex::new(()));
 const STREAM_OUTPUT_READY_TIMEOUT: Duration = Duration::from_secs(12);
@@ -83,6 +86,12 @@ pub enum AiTaskSourceInput {
     StreamFrame {
         stream_id: String,
     },
+    LiveVideo {
+        input: Box<gmv_protocol::stream::v1::LiveStreamRef>,
+        model: gmv_protocol::avai::v1::ModelRef,
+        avai: Box<NodeRecord>,
+        deadline_epoch_ms: i64,
+    },
 }
 
 impl AiTaskSourceInput {
@@ -92,6 +101,7 @@ impl AiTaskSourceInput {
             Self::SessionImage { .. } => "session_image",
             Self::AvaiUpload { .. } => "upload",
             Self::StreamFrame { .. } => "stream_frame",
+            Self::LiveVideo { .. } => "live_video",
         }
     }
 }
@@ -154,6 +164,7 @@ pub struct DeviceStreamOptions {
     pub broadcast_leg_id: String,
     pub expected_stream_node_id: String,
     pub stream_profile: String,
+    pub analysis_input_expires_at_ms: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -2125,6 +2136,7 @@ impl BusinessControl {
             broadcast_leg_id: options.broadcast_leg_id,
             expected_stream_node_id: options.expected_stream_node_id,
             video_stream_profile: proto_stream_profile(stream_profile),
+            analysis_input_expires_at_ms: options.analysis_input_expires_at_ms,
         };
         base::log::debug!(
             "guard rpc client outbound: method=session_control.start_{}, node={}, req: operation={:?}, device_id={}, channel_id={}, token={}, start_time_sec={}, end_time_sec={}, trans_mode={}, output_type={}, audio_codec={}, broadcast_codec={}, broadcast_sample_rate={}, broadcast_channel_count={}, broadcast_frame_duration_ms={}, expected_session={:?}",
@@ -2181,6 +2193,13 @@ impl BusinessControl {
             )));
         }
         edge.success();
+        if options.analysis_input_expires_at_ms != 0
+            && session_response.analysis_input_expires_at_ms == 0
+        {
+            return Err(GuardError::Conflict(
+                "Session did not establish a bounded analysis input hold".into(),
+            ));
+        }
         let stream_id = session_response.stream_id.clone();
         self.store
             .upsert_stream_session_owner(StreamSessionOwnerRecord {
@@ -2382,6 +2401,24 @@ impl BusinessControl {
             }
         };
         let session = self.session_for_stream(stream_id)?;
+        self.release_stream_from(
+            operation_id,
+            stream_id,
+            subscription_id,
+            session,
+            active_route_id,
+        )
+        .await
+    }
+
+    async fn release_stream_from(
+        &self,
+        operation_id: &str,
+        stream_id: &str,
+        subscription_id: &str,
+        session: NodeRecord,
+        active_route_id: Option<String>,
+    ) -> GuardResult<StreamSummary> {
         let session_grpc = grpc_uri(&session)?;
         let mut session_client =
             SessionControlClient::new(connect_rpc(&session_grpc, "session").await?);
@@ -3264,9 +3301,11 @@ impl BusinessControl {
         let source_type = source_input.kind().to_string();
         let stream_id = match &source_input {
             AiTaskSourceInput::StreamFrame { stream_id } => stream_id.clone(),
+            AiTaskSourceInput::LiveVideo { input, .. } => input.stream_id.clone(),
             _ => String::new(),
         };
         let avai = match &source_input {
+            AiTaskSourceInput::LiveVideo { avai, .. } => (**avai).clone(),
             AiTaskSourceInput::AvaiUpload { avai_node_id, .. } => {
                 let avai = self
                     .store
@@ -3290,7 +3329,14 @@ impl BusinessControl {
         let task_id = format!("ai-{operation_id}");
         let lease_id = format!("lease-ai-{operation_id}");
         let route_id = format!("route-ai-{operation_id}");
-        let deadline_epoch_ms = now_ms() + 30_000;
+        let (deadline_epoch_ms, requested_model) = match &source_input {
+            AiTaskSourceInput::LiveVideo {
+                model,
+                deadline_epoch_ms,
+                ..
+            } => (*deadline_epoch_ms, Some(model.clone())),
+            _ => (now_ms() + 30_000, None),
+        };
         let source = match source_input {
             AiTaskSourceInput::ImageUrl { url, max_bytes } => SourceSpec {
                 source: Some(source_spec::Source::ImageUrl(ImageUrlSource {
@@ -3443,6 +3489,9 @@ impl BusinessControl {
                     source: Some(source_spec::Source::OwnedImage(source)),
                 }
             }
+            AiTaskSourceInput::LiveVideo { input, .. } => SourceSpec {
+                source: Some(source_spec::Source::LiveStream(*input)),
+            },
             AiTaskSourceInput::StreamFrame { stream_id } => SourceSpec {
                 source: Some(source_spec::Source::StreamFrame(StreamFrameRef {
                     owner: None,
@@ -3482,7 +3531,7 @@ impl BusinessControl {
             owner: avai.identity.clone(),
             constraints: std::collections::HashMap::new(),
             now_ms: now_ms(),
-            ttl_ms: 30_000,
+            ttl_ms: (deadline_epoch_ms - now_ms()).max(1) as u64,
         })?;
         if let Err(error) = RouteService::new(self.store.clone()).create_allocated(RouteRecord {
             route_id: route_id.clone(),
@@ -3537,7 +3586,7 @@ impl BusinessControl {
             route_id: route_id.clone(),
             expected_avai: Some(proto_identity(&avai.identity)),
             capability: capability.clone(),
-            requested_model: None,
+            requested_model,
             source: Some(source),
             domain_config,
             deadline_epoch_ms,
@@ -3561,6 +3610,12 @@ impl BusinessControl {
         let response = match edge.response(avai_client.create_task(request).await) {
             Ok(response) => response,
             Err(error) => {
+                if source_type == "live_video" {
+                    return match self.query_ai(&task_id).await {
+                        Ok(actual) => Ok(actual.summary),
+                        Err(_) => Err(error),
+                    };
+                }
                 compensate_avai_task_start(&mut avai_client, operation_id, &task_id).await;
                 fail_ai_allocation(
                     &self.store,
@@ -3667,12 +3722,20 @@ impl BusinessControl {
     }
 
     pub async fn cancel_ai(&self, operation_id: &str, task_id: &str) -> GuardResult<AiTaskSummary> {
-        let route = self
-            .store
-            .routes()
-            .into_iter()
-            .find(|route| route.resource_id == task_id)
-            .ok_or_else(|| GuardError::NotFound(format!("AI task {task_id}")))?;
+        let route = self.store.routes().into_iter().find(|route| {
+            route.resource_id == task_id
+                && self.store.get_node(&route.node_id).is_some_and(|node| {
+                    node.identity.kind == NodeKind::Avai
+                        && node.identity.instance_id == route.instance_id
+                })
+        });
+        let route = match route {
+            Some(route) => route,
+            None => self
+                .recover_live_task_route(task_id)
+                .await?
+                .ok_or_else(|| GuardError::NotFound(format!("AI task {task_id}")))?,
+        };
         let avai = self
             .store
             .get_node(&route.node_id)
@@ -3706,6 +3769,20 @@ impl BusinessControl {
             task_id,
         );
         let response = edge.response(avai_client.cancel_task(request).await)?;
+        if matches!(
+            response.state(),
+            AiTaskState::Cancelling | AiTaskState::Releasing
+        ) && response.error.is_none()
+        {
+            self.store.observe_ai(
+                &avai.identity,
+                &route.route_id,
+                task_id,
+                response.state(),
+                "",
+            );
+            return Ok(self.query_ai(task_id).await?.summary);
+        }
         if response.state != AiTaskState::Cancelled as i32
             || non_empty_error(response.error).is_some()
         {
@@ -3748,18 +3825,20 @@ impl BusinessControl {
     }
 
     pub async fn query_ai(&self, task_id: &str) -> GuardResult<AiTaskDetail> {
-        let route = self
-            .store
-            .routes()
-            .into_iter()
-            .find(|route| {
-                route.resource_id == task_id
-                    && self
-                        .store
-                        .get_node(&route.node_id)
-                        .is_some_and(|n| n.identity.kind == NodeKind::Avai)
-            })
-            .ok_or_else(|| GuardError::NotFound(format!("AI task {task_id}")))?;
+        let route = self.store.routes().into_iter().find(|route| {
+            route.resource_id == task_id
+                && self.store.get_node(&route.node_id).is_some_and(|node| {
+                    node.identity.kind == NodeKind::Avai
+                        && node.identity.instance_id == route.instance_id
+                })
+        });
+        let route = match route {
+            Some(route) => route,
+            None => self
+                .recover_live_task_route(task_id)
+                .await?
+                .ok_or_else(|| GuardError::NotFound(format!("AI task {task_id}")))?,
+        };
         let avai = self
             .store
             .get_node(&route.node_id)
@@ -3772,43 +3851,51 @@ impl BusinessControl {
             })?;
         let mut avai_client = AvaiControlClient::new(connect_rpc(&grpc_uri(&avai)?, "avai").await?);
         let edge = RpcEdge::new("avai", "query_task", &avai.identity.node_id, "", task_id);
-        let response = edge.response(
-            avai_client
-                .query_task(QueryTaskRequest {
-                    task_id: task_id.to_string(),
-                })
-                .await,
-        )?;
-        if response.task_id != task_id
-            || (!response.route_id.is_empty() && response.route_id != route.route_id)
-        {
-            return Err(GuardError::Conflict("AVAI task identity mismatch".into()));
-        }
-        if let Some(error) = non_empty_error(response.error.clone())
-            && response.state != AiTaskState::Failed as i32
-        {
-            if error.code == "task_not_found" {
-                return Err(GuardError::NotFound(format!("AI task {task_id}")));
+        let mut retried = false;
+        let (response, observed) = loop {
+            let response = edge.response(
+                avai_client
+                    .query_task(QueryTaskRequest {
+                        task_id: task_id.to_string(),
+                    })
+                    .await,
+            )?;
+            if response.task_id != task_id
+                || (!response.route_id.is_empty() && response.route_id != route.route_id)
+            {
+                return Err(GuardError::Conflict("AVAI task identity mismatch".into()));
             }
-            edge.business_rejection(&error);
-            return Err(remote_error(
-                "avai",
-                "query_task",
-                error,
-                "avai_query_failed",
-                "AI 任务状态暂时无法查询",
-                true,
-            ));
-        }
-        let observed = AiTaskState::try_from(response.state).unwrap_or(AiTaskState::Unspecified);
-        if !self
-            .store
-            .observe_ai(&avai.identity, &route.route_id, task_id, observed, "")
-        {
-            return Err(GuardError::Conflict(
-                "AVAI returned a stale or invalid task observation".into(),
-            ));
-        }
+            if let Some(error) = non_empty_error(response.error.clone())
+                && response.state != AiTaskState::Failed as i32
+            {
+                if error.code == "task_not_found" {
+                    return Err(GuardError::NotFound(format!("AI task {task_id}")));
+                }
+                edge.business_rejection(&error);
+                return Err(remote_error(
+                    "avai",
+                    "query_task",
+                    error,
+                    "avai_query_failed",
+                    "AI 任务状态暂时无法查询",
+                    true,
+                ));
+            }
+            let observed =
+                AiTaskState::try_from(response.state).unwrap_or(AiTaskState::Unspecified);
+            if self
+                .store
+                .observe_ai(&avai.identity, &route.route_id, task_id, observed, "")
+            {
+                break (response, observed);
+            }
+            if retried {
+                return Err(GuardError::Conflict(
+                    "AVAI returned a stale or invalid task observation".into(),
+                ));
+            }
+            retried = true;
+        };
         let state = observed.into();
         let lease = self.store.leases().into_iter().find(|lease| {
             lease.resource_id == task_id
@@ -3838,8 +3925,54 @@ impl BusinessControl {
                         value["schema"] == output.schema && value["version"] == output.version
                     })
             });
+        let video_window = typed
+            .as_ref()
+            .and_then(|result| result.video_window.as_ref())
+            .map(|window| {
+                base::serde_json::json!({
+                    "mode": video::mode_name(window.mode),
+                    "source_id": window.source_id,
+                    "input_generation": window.input_generation,
+                    "subscription_generation": window.subscription_generation,
+                    "task_generation": window.task_generation,
+                    "windows_completed": window.windows_completed,
+                    "start_pts_us": window.start_pts_us,
+                    "end_pts_us": window.end_pts_us,
+                    "frame_count": window.frame_count,
+                    "gaps": window.gaps,
+                    "lost_samples": window.lost_samples,
+                    "inference_ms": window.inference_ms,
+                    "frame_width": window.frame_width,
+                    "frame_height": window.frame_height,
+                "frame_rate": window.frame_rate,
+                "codec": window.codec().as_str_name(),
+                "pixel_format": window.pixel_format().as_str_name(),
+                })
+            });
+        let intent = match &self.store.live_analysis {
+            Some(repository)
+                if video_window.is_some() || self.store.live_ai_request(task_id).is_some() =>
+            {
+                repository.get(task_id).await?
+            }
+            _ => None,
+        };
+        let live_video = intent.as_ref().map(video::LiveAiIntent::view);
+        let stream_id = intent
+            .as_ref()
+            .and_then(video::LiveAiIntent::stream_id)
+            .unwrap_or_default()
+            .to_owned();
+        let release = intent
+            .as_ref()
+            .and_then(video::LiveAiIntent::release)
+            .or_else(|| self.store.live_ai_release(task_id));
+        let live_video_present = live_video.is_some();
         edge.success();
         Ok(AiTaskDetail {
+            video_window,
+            resource_release: release,
+            live_video,
             elapsed_ms: response.elapsed_ms,
             summary: AiTaskSummary {
                 task_id: task_id.to_string(),
@@ -3851,8 +3984,12 @@ impl BusinessControl {
                 model: actual_model
                     .map(|model| model.model_id.clone())
                     .unwrap_or_default(),
-                source_type: String::new(),
-                stream_id: String::new(),
+                source_type: if live_video_present {
+                    "live_video".into()
+                } else {
+                    String::new()
+                },
+                stream_id,
                 node_id: avai.identity.node_id,
                 instance_id: avai.identity.instance_id,
                 lease_id: lease

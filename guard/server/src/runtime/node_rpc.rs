@@ -756,6 +756,8 @@ fn ai_state(name: &str) -> gmv_protocol::avai::v1::AiTaskState {
         "succeeded" => Succeeded,
         "failed" => Failed,
         "cancelled" => Cancelled,
+        "cancelling" => Cancelling,
+        "releasing" => Releasing,
         "pending" => Pending,
         "running" => Running,
         _ => Unspecified,

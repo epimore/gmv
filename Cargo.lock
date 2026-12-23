@@ -274,6 +274,7 @@ dependencies = [
  "gmv-model-package",
  "gmv-nodec",
  "gmv-protocol",
+ "gmv-video-decode",
  "hyper-util",
  "image",
  "ort",
@@ -1720,6 +1721,7 @@ name = "gmv-session-onvif"
 version = "2.3.0"
 dependencies = [
  "anyhow",
+ "avai",
  "axum",
  "base",
  "base64 0.22.1",
@@ -1727,9 +1729,11 @@ dependencies = [
  "base_mqtt",
  "base_rpc",
  "digest_auth",
+ "ed25519-dalek",
  "gmv-nodec",
  "gmv-protocol",
  "hmac 0.12.1",
+ "hyper-util",
  "ipnet",
  "md-5 0.10.6",
  "nix",
@@ -1748,6 +1752,7 @@ dependencies = [
  "time",
  "tokio",
  "tonic",
+ "tower",
  "url",
  "uuid",
  "zeroize",
@@ -1770,8 +1775,10 @@ dependencies = [
  "gmv-domain",
  "gmv-nodec",
  "gmv-protocol",
+ "gmv-video-decode",
  "log",
  "parking_lot",
+ "prost",
  "rsmpeg",
  "rtp-types",
  "rtsp-types",
@@ -1784,6 +1791,15 @@ dependencies = [
  "tower-http",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "gmv-video-decode"
+version = "2.3.0"
+dependencies = [
+ "base",
+ "gmv-protocol",
+ "rsmpeg",
 ]
 
 [[package]]

@@ -74,6 +74,8 @@ pub(super) struct ServerConf {
     #[serde(default)]
     pub(super) allowed_internal_hosts: Vec<String>,
     #[serde(default)]
+    pub(super) analysis: Option<gmv_nodec::frame_transport::Config>,
+    #[serde(default)]
     pub(super) management_socket: Option<PathBuf>,
     #[serde(default = "default_management_component_id")]
     pub(super) management_component_id: String,

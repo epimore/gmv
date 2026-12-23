@@ -42,6 +42,7 @@ pub enum TimeScheduleKey {
     CatalogSubscription(Arc<str>, u64),
     PlaybackPauseExpiry(Arc<str>, u64),
     PlaybackPresenceExpiry(Arc<str>, u64),
+    AnalysisHoldExpiry(Arc<str>, Arc<str>, i64),
     OutSession(u64),
 }
 

@@ -12,6 +12,8 @@ service PullAuthority {
   rpc AcquireTarget(PullConnection) returns (PullTarget);
   rpc BindVideoTrack(BindVideoTrackRequest) returns (PullTarget);
   rpc AuthorizeRequest(DigestRequest) returns (DigestResponse);
+  // Read-only check of an existing, bound connection generation.
+  rpc ValidatePull(PullConnection) returns (PullAuthorization);
 }
 
 service OnvifPull {
@@ -85,6 +87,9 @@ message PullConnection {
 message PullTarget {
   // Memory only, no userinfo; transmit only on the authenticated grant channel.
   string uri = 1;
+}
+message PullAuthorization {
+  int64 expires_at_epoch_ms = 1;
 }
 message BindVideoTrackRequest {
   PullConnection connection = 1;

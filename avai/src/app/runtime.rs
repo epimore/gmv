@@ -223,6 +223,7 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
             queue_size: server.task_queue_size,
             worker_count: server.task_worker_count,
             source_policy: SourcePolicy {
+                analysis: server.analysis,
                 object_root: object_root.clone(),
                 uds_socket_root: server.uds_socket_root.into(),
                 max_image_bytes: server.max_image_bytes,

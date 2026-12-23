@@ -8,7 +8,8 @@ use gmv_protocol::avai::v1::{
     CancelTaskRequest, CancelTaskResponse, CreateTaskRequest, CreateTaskResponse,
     FinalizeImageUploadRequest, FinalizeImageUploadResponse, PrepareImageUploadRequest,
     PrepareImageUploadResponse, QueryCapabilitiesRequest, QueryCapabilitiesResponse,
-    QueryTaskRequest, QueryTaskResponse, avai_control_server::AvaiControl,
+    QueryTaskRequest, QueryTaskResponse, VideoTaskCoordinationRequest,
+    avai_control_server::AvaiControl,
 };
 use gmv_protocol::common::v1::{Endpoint, EndpointMode, NodeIdentity, NodeKind, PageResponse};
 use gmv_protocol::guard::v1::{NodeResourceSnapshot, RegisterNodeRequest};
@@ -153,6 +154,26 @@ impl AvaiControl for AvaiControlRpc {
         Ok(tonic::Response::new(response))
     }
 
+    async fn fence_video_task_submission(
+        &self,
+        request: tonic::Request<VideoTaskCoordinationRequest>,
+    ) -> Result<tonic::Response<QueryTaskResponse>, tonic::Status> {
+        self.tasks
+            .fence_video_task_submission(request.into_inner())
+            .await
+            .map(tonic::Response::new)
+    }
+
+    async fn confirm_video_task_release(
+        &self,
+        request: tonic::Request<VideoTaskCoordinationRequest>,
+    ) -> Result<tonic::Response<CancelTaskResponse>, tonic::Status> {
+        self.tasks
+            .confirm_video_task_release(request.into_inner())
+            .await
+            .map(tonic::Response::new)
+    }
+
     async fn cancel_task(
         &self,
         request: tonic::Request<CancelTaskRequest>,
@@ -182,6 +203,11 @@ impl AvaiControl for AvaiControlRpc {
         let capabilities = self.tasks.capabilities().await;
         let response = QueryCapabilitiesResponse {
             image_inputs: self.tasks.provider.image_inputs(&capabilities).await,
+            video_inputs: if self.tasks.video_enabled {
+                self.tasks.provider.video_inputs(&capabilities).await
+            } else {
+                Vec::new()
+            },
             capabilities,
             page: Some(PageResponse::default()),
         };

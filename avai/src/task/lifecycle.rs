@@ -116,6 +116,9 @@ impl TaskManager {
             }).map_err(|error| TaskError::internal("spawn_feedback_expiry", error))?;
             workers.lock().await.push(handle);
         }
+        let video_slots = Arc::new(base::tokio::sync::Semaphore::new(
+            config.worker_count.saturating_sub(1).max(1),
+        ));
         for worker_id in 0..config.worker_count {
             let context = WorkerContext {
                 identity: identity.clone(),
@@ -128,6 +131,7 @@ impl TaskManager {
                 task_cancellations: task_cancellations.clone(),
                 event_sender: event_sender.clone(),
                 running: running.clone(),
+                video_slots: video_slots.clone(),
             };
             let critical = runtime_health.register_critical();
             let handle = runtime
@@ -141,6 +145,7 @@ impl TaskManager {
 
         let manager = Self {
             identity,
+            video_enabled: resolver.video.is_some(),
             provider,
             repository,
             feedback,
@@ -355,27 +360,49 @@ impl TaskManager {
     }
 
     pub async fn cancel_task(&self, request: CancelTaskRequest) -> CancelTaskResponse {
-        let outcome = self
-            .repository
-            .cancel(&request.task_id, now_epoch_ms())
-            .await;
-        let outcome = match outcome {
-            Ok(Some(record)) => {
-                if let Some(cancel) = self
-                    .task_cancellations
-                    .lock()
-                    .await
-                    .remove(&request.task_id)
+        let outcome = async {
+            let record = self.repository.get(&request.task_id).await?;
+            if record.as_ref().is_some_and(TaskRecord::is_video) {
+                // Admission and stop share the same fence around the execution token.
+                let workers = self.task_cancellations.lock().await;
+                let worker = workers.get(&request.task_id);
+                let record = self
+                    .repository
+                    .stop_video_task(&request.task_id, worker.is_some())
+                    .await?;
+                if record
+                    .as_ref()
+                    .is_some_and(|task| task.state == AiTaskState::Cancelling)
+                    && let Some(worker) = worker
                 {
-                    cancel.cancel();
+                    worker.cancel();
                 }
-                execution::emit_terminal_event(&self.identity, &self.event_sender, &record).await;
-                Ok(Some(record))
+                return Ok(record);
             }
-            // No row changed. Preserve a terminal result that won the race with cancellation.
-            Ok(None) => self.repository.get(&request.task_id).await,
-            Err(error) => Err(error),
-        };
+            match self
+                .repository
+                .cancel(&request.task_id, now_epoch_ms())
+                .await
+            {
+                Ok(Some(record)) => {
+                    if let Some(cancel) = self
+                        .task_cancellations
+                        .lock()
+                        .await
+                        .remove(&request.task_id)
+                    {
+                        cancel.cancel();
+                    }
+                    execution::emit_terminal_event(&self.identity, &self.event_sender, &record)
+                        .await;
+                    Ok(Some(record))
+                }
+                // No row changed. Preserve a terminal result that won the race with cancellation.
+                Ok(None) => self.repository.get(&request.task_id).await,
+                Err(error) => Err(error),
+            }
+        }
+        .await;
         match outcome {
             Ok(Some(record)) => CancelTaskResponse {
                 state: record.state as i32,
@@ -390,6 +417,89 @@ impl TaskManager {
                 error: Some(error_detail(error.code, &error.message)),
             },
         }
+    }
+
+    fn validate_video_coordination(
+        &self,
+        request: &VideoTaskCoordinationRequest,
+    ) -> Result<(), tonic::Status> {
+        if request.expected_avai.as_ref() != Some(&self.identity) {
+            return Err(tonic::Status::failed_precondition("stale_avai_instance"));
+        }
+        if request.task_id.is_empty()
+            || request.task_id.len() > 128
+            || request.route_id != format!("route-{}", request.task_id)
+        {
+            return Err(tonic::Status::invalid_argument(
+                "invalid_video_task_identity",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn fence_video_task_submission(
+        &self,
+        request: VideoTaskCoordinationRequest,
+    ) -> Result<QueryTaskResponse, tonic::Status> {
+        self.validate_video_coordination(&request)?;
+        match self
+            .repository
+            .fence_video_submission(&request.task_id)
+            .await
+            .map_err(|error| tonic::Status::internal(error.code))?
+        {
+            Some(record) if record.is_video() && record.route_id == request.route_id => {
+                Ok(record.query_response())
+            }
+            Some(_) => Err(tonic::Status::failed_precondition(
+                "video_task_identity_mismatch",
+            )),
+            None => Err(tonic::Status::not_found("video_task_submission_fenced")),
+        }
+    }
+
+    pub(crate) async fn confirm_video_task_release(
+        &self,
+        request: VideoTaskCoordinationRequest,
+    ) -> Result<CancelTaskResponse, tonic::Status> {
+        self.validate_video_coordination(&request)?;
+        let record = self
+            .repository
+            .get(&request.task_id)
+            .await
+            .map_err(|error| tonic::Status::internal(error.code))?
+            .ok_or_else(|| tonic::Status::not_found("task_not_found"))?;
+        if !record.is_video() || record.route_id != request.route_id {
+            return Err(tonic::Status::failed_precondition(
+                "video_task_identity_mismatch",
+            ));
+        }
+        let record = match self
+            .repository
+            .confirm_video_release(&request.task_id)
+            .await
+            .map_err(|error| tonic::Status::internal(error.code))?
+        {
+            Some(record) => {
+                execution::emit_terminal_event(&self.identity, &self.event_sender, &record).await;
+                record
+            }
+            None => self
+                .repository
+                .get(&request.task_id)
+                .await
+                .map_err(|error| tonic::Status::internal(error.code))?
+                .ok_or_else(|| tonic::Status::not_found("task_not_found"))?,
+        };
+        if record.state != AiTaskState::Cancelled {
+            return Err(tonic::Status::failed_precondition(
+                "video_cancellation_not_ready",
+            ));
+        }
+        Ok(CancelTaskResponse {
+            state: record.state as i32,
+            error: None,
+        })
     }
 
     pub async fn query_task(&self, request: QueryTaskRequest) -> QueryTaskResponse {
