@@ -39,7 +39,7 @@ time = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "process", "time", "sync"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-avai = { path = "../../avai" }
+gmv-model-package = { path = "../../shared/model-package" }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower.workspace = true
 ed25519-dalek = "2"

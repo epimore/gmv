@@ -1171,6 +1171,11 @@ fn dialog_transport(protocol: gmv_pjsip::SipTransportProtocol) -> DialogTranspor
     }
 }
 
+pub(crate) async fn mark_media_setup_failed(stream_id: &str) {
+    let signal_node_id = SessionConf::get_session_by_conf().domain_id;
+    mark_inviting_terminal(stream_id, &signal_node_id, DialogState::Terminated).await;
+}
+
 async fn mark_inviting_terminal(stream_id: &str, signal_node_id: &str, next_state: DialogState) {
     let updated_at = Local::now().naive_local();
     let (terminal_reason, error_code) = if next_state == DialogState::Orphan {

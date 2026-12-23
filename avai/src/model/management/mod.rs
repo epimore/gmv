@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+mod cpu_capacity;
+pub(crate) mod environment;
 mod mutation;
 mod service;
 mod validation;
@@ -65,6 +68,7 @@ pub struct AvaiModelManagementRpc {
     mutation_lane: Arc<Semaphore>,
     runtime_cancellation: CancellationToken,
     observability: Arc<Observability>,
+    environment: environment::EnvironmentProbe,
 }
 
 impl AvaiModelManagementRpc {
@@ -112,7 +116,23 @@ impl AvaiModelManagementRpc {
             mutation_lane: Arc::new(Semaphore::new(mutation_concurrency)),
             runtime_cancellation,
             observability,
+            environment: environment::EnvironmentProbe::default(),
         })
+    }
+}
+
+impl AvaiModelManagementRpc {
+    pub async fn probe_environment(&self, started_at: i64, sequence: u64) {
+        self.environment
+            .sample(
+                &self.tasks,
+                &self.manager,
+                self.repository.packages_root(),
+                &self.config.package_policy,
+                started_at,
+                sequence,
+            )
+            .await;
     }
 }
 

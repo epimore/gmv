@@ -101,7 +101,11 @@ impl TaskError {
 #[derive(Clone)]
 pub struct TaskManager {
     pub(crate) video_enabled: bool,
-    identity: NodeIdentity,
+    pub(crate) identity: NodeIdentity,
+    pub(crate) video_slots: Arc<base::tokio::sync::Semaphore>,
+    pub(crate) worker_count: usize,
+    pub(crate) encoded_hevc_enabled: bool,
+    pub(crate) encoded_codecs: Arc<Vec<i32>>,
     pub(crate) provider: Arc<ProviderRegistry>,
     repository: TaskRepository,
     feedback: Option<Arc<FeedbackManager>>,

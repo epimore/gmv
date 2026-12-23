@@ -4,6 +4,7 @@ package gmv.center_agent.v1;
 
 import "common/v1/types.proto";
 import "avai/feedback/v1/feedback.proto";
+import "avai/model_management/v1/management.proto";
 
 message GmvCenterAgentToCenterMessage {
   string message_id = 1;
@@ -24,7 +25,16 @@ message GmvCenterAgentToCenterMessage {
     ModelActualObservation model_actual_observation = 17;
     FeedbackIntake feedback_intake = 18;
     CapabilityRequest capability_request = 19;
+    ExecutionEnvironmentObservation execution_environment = 20;
   }
+}
+
+message ExecutionEnvironmentObservation {
+  string component_id = 1;
+  uint32 contract_version = 2;
+  gmv.avai.model_management.v1.ExecutionEnvironmentSnapshot snapshot = 3;
+  string stable_error_code = 4;
+  int64 collected_at_epoch_ms = 5;
 }
 
 message CenterToGmvCenterAgentMessage {

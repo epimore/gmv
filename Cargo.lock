@@ -280,6 +280,7 @@ dependencies = [
  "ort",
  "prost",
  "reqwest 0.11.27",
+ "sysinfo",
  "tar",
  "tokio",
  "tonic",
@@ -1713,7 +1714,6 @@ name = "gmv-session-onvif"
 version = "2.3.0"
 dependencies = [
  "anyhow",
- "avai",
  "axum",
  "base",
  "base64 0.22.1",
@@ -1722,6 +1722,7 @@ dependencies = [
  "base_rpc",
  "digest_auth",
  "ed25519-dalek",
+ "gmv-model-package",
  "gmv-nodec",
  "gmv-protocol",
  "hmac 0.12.1",

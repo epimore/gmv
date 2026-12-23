@@ -83,6 +83,7 @@ impl TaskManager {
             None
         };
         let pending = repository.pending_task_ids().await?;
+        let encoded_hevc_enabled = config.source_policy.encoded_hevc_enabled;
         let resolver = SourceResolver::new(identity.clone(), config.source_policy, runtime)
             .map_err(source_task_error)?;
         let provider = Arc::new(ProviderRegistry::new(
@@ -119,6 +120,20 @@ impl TaskManager {
         let video_slots = Arc::new(base::tokio::sync::Semaphore::new(
             config.worker_count.saturating_sub(1).max(1),
         ));
+        let encoded_codecs: Arc<Vec<i32>> = Arc::new(
+            [
+                gmv_protocol::stream::v1::VideoCodec::H264,
+                gmv_protocol::stream::v1::VideoCodec::H265,
+            ]
+            .into_iter()
+            .filter(|codec| {
+                (encoded_hevc_enabled || *codec != gmv_protocol::stream::v1::VideoCodec::H265)
+                    && crate::model_management::environment::decoder_state(*codec)
+                        == gmv_protocol::avai::model_management::v1::EnvironmentProbeState::Verified
+            })
+            .map(|codec| codec as i32)
+            .collect(),
+        );
         for worker_id in 0..config.worker_count {
             let context = WorkerContext {
                 identity: identity.clone(),
@@ -132,6 +147,7 @@ impl TaskManager {
                 event_sender: event_sender.clone(),
                 running: running.clone(),
                 video_slots: video_slots.clone(),
+                encoded_codecs: encoded_codecs.clone(),
             };
             let critical = runtime_health.register_critical();
             let handle = runtime
@@ -146,6 +162,10 @@ impl TaskManager {
         let manager = Self {
             identity,
             video_enabled: resolver.video.is_some(),
+            video_slots,
+            worker_count: config.worker_count,
+            encoded_hevc_enabled,
+            encoded_codecs,
             provider,
             repository,
             feedback,

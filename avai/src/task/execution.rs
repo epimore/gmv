@@ -12,6 +12,7 @@ pub(super) struct WorkerContext {
     pub(super) event_sender: Arc<RwLock<Option<NodeEventSender>>>,
     pub(super) running: Arc<AtomicUsize>,
     pub(super) video_slots: Arc<base::tokio::sync::Semaphore>,
+    pub(super) encoded_codecs: Arc<Vec<i32>>,
 }
 
 pub(super) async fn worker_loop(context: WorkerContext) {

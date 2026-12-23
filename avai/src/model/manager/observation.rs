@@ -5,6 +5,25 @@ use super::{
 };
 
 impl ModelManager {
+    pub(crate) async fn execution_budget(&self) -> (u64, u32) {
+        let loaded = self.loaded.lock().await;
+        let reserved = loaded
+            .values()
+            .map(|entry| entry.model.resources.memory_mb)
+            .fold(0u64, u64::saturating_add);
+        let free = self
+            .config
+            .max_memory_mb
+            .saturating_sub(reserved)
+            .saturating_mul(1024 * 1024);
+        let slots = self.config.max_loaded_models.saturating_sub(loaded.len());
+        (free, u32::try_from(slots).unwrap_or(u32::MAX))
+    }
+
+    pub(crate) fn providers(&self) -> impl Iterator<Item = &dyn super::RuntimeProvider> {
+        self.providers.values().map(std::sync::Arc::as_ref)
+    }
+
     pub async fn status(&self) -> Vec<ModelStatus> {
         let loaded = self.loaded.lock().await;
         let slots = self.slots.read().await;

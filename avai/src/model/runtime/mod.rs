@@ -71,6 +71,12 @@ pub struct RuntimeVideoFrame {
 pub trait RuntimeProvider: Send + Sync {
     fn descriptor(&self) -> RuntimeDescriptor;
 
+    fn probe_environment(
+        &self,
+    ) -> Option<gmv_protocol::avai::model_management::v1::EnvironmentRuntime> {
+        None
+    }
+
     fn validate_selector(&self, selector: &RuntimeVariant) -> ModelResult<()>;
 
     fn preload<'a>(

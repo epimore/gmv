@@ -10,6 +10,11 @@ use base::{
     sha2::{Digest, Sha256},
 };
 
+mod execution;
+pub use execution::{
+    TensorExecutionRequirements, estimate_tensor_json_bytes, tensor_execution_requirements,
+};
+
 pub const MODEL_PACKAGE_API_VERSION: &str = "gmv.ai/v1";
 pub const MODEL_PACKAGE_KIND: &str = "ModelPlugin";
 pub const MODEL_PACKAGE_MANIFEST_PATH: &str = "manifest.yaml";
@@ -108,6 +113,26 @@ pub struct ExecutionInput {
     // Omit the field for image contracts to preserve their signed representation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporal: Option<TemporalInputContract>,
+}
+
+impl ExecutionInput {
+    pub fn temporal_window_bytes(&self, width: u32, height: u32) -> u64 {
+        let Some(window) = &self.temporal else {
+            return 0;
+        };
+        let rgb_bytes = u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(3);
+        let tensor_bytes = self
+            .tensor
+            .shape
+            .iter()
+            .copied()
+            .fold(4u64, u64::saturating_mul);
+        rgb_bytes
+            .saturating_mul(u64::from(window.window_frames))
+            .saturating_add(tensor_bytes)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -230,6 +255,7 @@ impl Default for BundleLimits {
 
 #[derive(Debug, Clone)]
 pub struct VerifiedModelBundle {
+    pub manifest_bytes: u64,
     pub manifest: ModelPackageManifest,
     pub manifest_sha256: String,
     pub result_schema: base::serde_json::Value,
@@ -504,6 +530,7 @@ fn verify_or_materialize_model_bundle<R: Read + Seek>(
     let mut paths = HashSet::new();
     let mut manifest = None;
     let mut manifest_sha256 = None;
+    let mut manifest_bytes = 0;
     let mut declared = HashMap::<PathBuf, ModelFile>::new();
     let mut seen_files = HashSet::new();
     let mut result_schema = None;
@@ -600,6 +627,7 @@ fn verify_or_materialize_model_bundle<R: Read + Seek>(
                 }
             }
             manifest_sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
+            manifest_bytes = size;
             if let Some(destination) = destination {
                 write_materialized_file(destination, &path, &bytes)?;
             }
@@ -699,6 +727,7 @@ fn verify_or_materialize_model_bundle<R: Read + Seek>(
         }
     }
     Ok(VerifiedModelBundle {
+        manifest_bytes,
         manifest,
         manifest_sha256: manifest_sha256.expect("manifest hash is set with manifest"),
         result_schema: result_schema.ok_or_else(|| {

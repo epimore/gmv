@@ -202,6 +202,56 @@ impl RuntimeProvider for OnnxCpuProvider {
         }
     }
 
+    fn probe_environment(
+        &self,
+    ) -> Option<gmv_protocol::avai::model_management::v1::EnvironmentRuntime> {
+        use gmv_protocol::avai::model_management::v1::{EnvironmentProbeState, EnvironmentRuntime};
+
+        let result = (|| {
+            let mut session = Session::builder()?
+                .with_intra_threads(1)?
+                .with_inter_threads(1)?
+                .commit_from_memory(include_bytes!(
+                    "../../../tests/fixtures/onnx_cpu/model.onnx"
+                ))?;
+            let input = Tensor::from_array(([1usize, 3, 1, 1], vec![10f32, 20., 30.]))?;
+            let output = session.run(ort::inputs![input])?;
+            Ok::<_, ort::Error>(output[0].try_extract_tensor::<f32>()?.1 == [11., 22., 33.])
+        })();
+        let verified = matches!(result, Ok(true));
+        let limits = self
+            .config
+            .execution_limits
+            .tensor_execution_limits(self.config.max_result_bytes);
+        Some(EnvironmentRuntime {
+            runtime: ONNX_CPU_RUNTIME.into(),
+            runtime_contract_version: ONNX_CONTRACT_VERSION,
+            accelerator: "cpu".into(),
+            version: ONNX_RUNTIME_VERSION.into(),
+            state: if verified {
+                EnvironmentProbeState::Verified
+            } else {
+                EnvironmentProbeState::InitializationFailed
+            } as i32,
+            precisions: if verified {
+                vec!["fp32".into()]
+            } else {
+                Vec::new()
+            },
+            max_batch: u32::from(verified),
+            tensor_limits: verified.then_some(
+                gmv_protocol::avai::model_management::v1::EnvironmentTensorLimits {
+                    max_input_elements: limits.input_elements,
+                    max_input_bytes: limits.input_bytes,
+                    max_output_tensors: limits.output_tensors,
+                    max_output_elements: limits.output_elements,
+                    max_output_bytes: limits.output_bytes,
+                    max_result_pre_serialization_bytes: limits.result_pre_serialization_bytes,
+                },
+            ),
+        })
+    }
+
     fn validate_selector(&self, selector: &super::RuntimeVariant) -> ModelResult<()> {
         validate_onnx_cpu_selector(selector)
     }
@@ -679,17 +729,9 @@ fn encode_outputs(
         }
         extracted.push(data);
     }
-    let estimated =
-        contracts
-            .iter()
-            .zip(&extracted)
-            .try_fold(32_usize, |bytes, (contract, data)| {
-                bytes
-                    .checked_add(contract.name.len())?
-                    .checked_add(contract.shape.len().checked_mul(24)?)?
-                    .checked_add(data.len().checked_mul(32)?)
-            });
-    if estimated.is_none_or(|bytes| bytes > max_result_bytes) {
+    let estimated = gmv_model_package::estimate_tensor_json_bytes(contracts)
+        .map_err(|error| ModelError::new("result_too_large", error.message))?;
+    if estimated > max_result_bytes as u64 {
         return Err(ModelError::new(
             "result_too_large",
             "model result exceeds the configured pre-serialization limit",

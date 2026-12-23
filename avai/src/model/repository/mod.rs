@@ -124,6 +124,10 @@ pub struct ModelRepository {
 }
 
 impl ModelRepository {
+    pub(crate) fn packages_root(&self) -> &Path {
+        &self.packages_root
+    }
+
     pub async fn open(database_path: &Path, model_root: &Path) -> ModelResult<Self> {
         if let Some(parent) = database_path.parent()
             && !parent.as_os_str().is_empty()

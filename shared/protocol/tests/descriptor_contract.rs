@@ -50,6 +50,58 @@ fn model_actual_assignment_marker_roundtrips() {
     }
 }
 
+#[test]
+fn execution_environment_contract_is_additive_and_read_only() {
+    let descriptor = descriptor();
+    let management = descriptor_file(&descriptor, "gmv.avai.model_management.v1");
+    let capability = descriptor_message(management, "GetManagementCapabilitiesResponse");
+    assert_eq!(
+        descriptor_field_number(capability, "execution_environment_contract_version"),
+        Some(3)
+    );
+    let service = management
+        .service
+        .iter()
+        .find(|service| service.name() == "AvaiModelManagement")
+        .unwrap();
+    let method = service
+        .method
+        .iter()
+        .find(|method| method.name() == "QueryExecutionEnvironment")
+        .unwrap();
+    assert_eq!(
+        method.input_type(),
+        ".gmv.avai.model_management.v1.QueryExecutionEnvironmentRequest"
+    );
+    assert_eq!(
+        method.output_type(),
+        ".gmv.avai.model_management.v1.ExecutionEnvironmentSnapshot"
+    );
+    let runtime = descriptor_message(management, "EnvironmentRuntime");
+    assert_eq!(descriptor_field_number(runtime, "tensor_limits"), Some(8));
+    let snapshot = descriptor_message(management, "ExecutionEnvironmentSnapshot");
+    assert_eq!(
+        descriptor_field_number(snapshot, "package_limits"),
+        Some(27)
+    );
+    let request = descriptor_message(management, "QueryExecutionEnvironmentRequest");
+    assert_eq!(request.field.len(), 1);
+    assert_eq!(
+        descriptor_field_number(request, "contract_version"),
+        Some(1)
+    );
+    let center = descriptor_file(&descriptor, "gmv.center_agent.v1");
+    let envelope = descriptor_message(center, "GmvCenterAgentToCenterMessage");
+    assert_eq!(
+        descriptor_field_number(envelope, "execution_environment"),
+        Some(20)
+    );
+    assert_eq!(
+        descriptor_field_number(envelope, "model_actual_observation"),
+        Some(17)
+    );
+}
+
 fn descriptor() -> FileDescriptorSet {
     FileDescriptorSet::decode(gmv_protocol::FILE_DESCRIPTOR_SET).unwrap()
 }
@@ -763,6 +815,7 @@ fn gmv_center_agent_feedback_contract_is_additive_and_metadata_only() {
                 ("model_actual_observation", 17),
                 ("feedback_intake", 18),
                 ("capability_request", 19),
+                ("execution_environment", 20),
             ][..],
         ),
         (
@@ -2221,6 +2274,7 @@ fn avai_local_model_management_is_typed_bounded_and_not_public_avai_control() {
             .collect::<Vec<_>>(),
         [
             "GetManagementCapabilities",
+            "QueryExecutionEnvironment",
             "ListModels",
             "InspectModel",
             "ImportStagedModel",

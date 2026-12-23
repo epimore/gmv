@@ -1,11 +1,11 @@
 use gmv_protocol::{
     avai::model_management::v1::{
-        ActivateModelRequest, GetManagementCapabilitiesRequest, GetManagementCapabilitiesResponse,
-        ImportStagedModelRequest, InspectModelRequest, InspectModelResponse, ListModelsRequest,
-        ListModelsResponse, ModelCapabilityGeneration, ModelHealth,
-        ModelIdentity as RpcModelIdentity, ModelLifecycleState, ModelMutationResponse,
-        ModelSnapshot, PreloadModelRequest, RollbackModelRequest, UnloadModelRequest,
-        avai_model_management_server::AvaiModelManagement,
+        ActivateModelRequest, ExecutionEnvironmentSnapshot, GetManagementCapabilitiesRequest,
+        GetManagementCapabilitiesResponse, ImportStagedModelRequest, InspectModelRequest,
+        InspectModelResponse, ListModelsRequest, ListModelsResponse, ModelCapabilityGeneration,
+        ModelHealth, ModelIdentity as RpcModelIdentity, ModelLifecycleState, ModelMutationResponse,
+        ModelSnapshot, PreloadModelRequest, QueryExecutionEnvironmentRequest, RollbackModelRequest,
+        UnloadModelRequest, avai_model_management_server::AvaiModelManagement,
     },
     common::v1::{ErrorDetail, ModelVariantSelector},
 };
@@ -87,7 +87,20 @@ impl AvaiModelManagement for AvaiModelManagementRpc {
         Ok(Response::new(GetManagementCapabilitiesResponse {
             exact_model_import_contract_version: EXACT_MODEL_IMPORT_CONTRACT_VERSION,
             exact_model_observation_contract_version: EXACT_MODEL_OBSERVATION_CONTRACT_VERSION,
+            execution_environment_contract_version: 1,
         }))
+    }
+
+    async fn query_execution_environment(
+        &self,
+        request: Request<QueryExecutionEnvironmentRequest>,
+    ) -> Result<Response<ExecutionEnvironmentSnapshot>, Status> {
+        if request.into_inner().contract_version != 1 {
+            return Err(Status::failed_precondition(
+                "execution_environment_version_unsupported",
+            ));
+        }
+        self.environment.current().map(Response::new)
     }
 
     async fn list_models(

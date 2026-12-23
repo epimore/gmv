@@ -35,7 +35,7 @@ async fn onvif_live_video_analysis() -> Result<()> {
     }
     let network = Network::new().await?;
     if env::var_os("GMV_VIDEO_CRASH_OWNER").is_some() || enabled("GMV_VIDEO_BREAK_TRANSPORT") {
-        return run_analysis(&network, Codec::H264, false).await;
+        return run_analysis(&network, Codec::H264, false, false).await;
     }
     let source_types = if enabled("GMV_VIDEO_FULL_MATRIX") {
         &[false, true][..]
@@ -48,6 +48,7 @@ async fn onvif_live_video_analysis() -> Result<()> {
                 &network,
                 codec,
                 nvr || (codec == Codec::H265 && !enabled("GMV_VIDEO_FULL_MATRIX")),
+                false,
             )
             .await?;
         }
@@ -55,12 +56,69 @@ async fn onvif_live_video_analysis() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires GMV binaries, H.265 FFmpeg fixture and ONNX Runtime"]
+async fn execution_environment_hevc_and_video_capacity() -> Result<()> {
+    run_analysis(&Network::new().await?, Codec::H265, false, true).await
+}
+
+#[tokio::test]
+#[ignore = "requires a real cgroup CPU quota, GMV binaries and ONNX Runtime"]
+async fn execution_environment_cpu_quota() -> Result<()> {
+    use gmv_protocol::avai::model_management::v1::{
+        QueryExecutionEnvironmentRequest, avai_model_management_client::AvaiModelManagementClient,
+    };
+    let expected: u32 = env::var("GMV_TEST_AVAI_CPU_MILLICORES")?.parse()?;
+    let network = Network::new().await?;
+    let mut deployment = Deployment::new(&network, true)?;
+    let config = prepare_avai(&mut deployment, false)?;
+    let guard = deployment.start_guard()?;
+    let avai = deployment.start("avai", &config)?;
+    let mut node = AvaiModelManagementClient::new(
+        model_management_channel(deployment.directory.path()).await?,
+    );
+    let snapshot = timeout(Duration::from_secs(15), async {
+        loop {
+            match node
+                .query_execution_environment(QueryExecutionEnvironmentRequest {
+                    contract_version: 1,
+                })
+                .await
+            {
+                Ok(result) => break Ok::<_, tonic::Status>(result.into_inner()),
+                Err(error) if error.code() == tonic::Code::Unavailable => {
+                    sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => break Err(error),
+            }
+        }
+    })
+    .await??;
+    assert_eq!(snapshot.available_cpu_millicores, expected);
+    println!(
+        "P2-01 AVAI reports {} millicores under real cgroup CPUQuota",
+        snapshot.available_cpu_millicores
+    );
+    avai.stop().await?;
+    guard.stop().await?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
-async fn run_analysis(network: &Network, codec: Codec, nvr: bool) -> Result<()> {
+async fn run_analysis(
+    network: &Network,
+    codec: Codec,
+    nvr: bool,
+    environment_test: bool,
+) -> Result<()> {
     let mut deployment = Deployment::new(network, true)?;
     let break_transport = enabled("GMV_VIDEO_BREAK_TRANSPORT");
     let local = codec == Codec::H264 && !enabled("GMV_ONVIF_ISOLATED") && !break_transport;
     let mut config = prepare_avai(&mut deployment, local)?;
+    if environment_test {
+        config["server"]["encoded_hevc_enabled"] = json!(false);
+        config["server"]["task_worker_count"] = json!(2);
+    }
     let relay = if break_transport {
         let configured = field(&config["server"]["analysis"]["streams"], "stream-lab");
         let target = configured
@@ -160,6 +218,127 @@ async fn run_analysis(network: &Network, codec: Codec, nvr: bool) -> Result<()> 
             "request_id": id(), "capability": "video.motion.test", "live_video": input(mode, limit),
         })
     };
+
+    if environment_test {
+        use gmv_protocol::avai::model_management::v1::{
+            EnvironmentProbeState, QueryExecutionEnvironmentRequest,
+            avai_model_management_client::AvaiModelManagementClient,
+        };
+        use gmv_protocol::stream::v1::VideoCodec;
+        let mut node = AvaiModelManagementClient::new(
+            model_management_channel(deployment.directory.path()).await?,
+        );
+        let query = QueryExecutionEnvironmentRequest {
+            contract_version: 1,
+        };
+        let snapshot = node.query_execution_environment(query).await?.into_inner();
+        assert!(snapshot.decoded_rgb24_enabled);
+        assert_eq!(snapshot.video_slots_available, 1);
+        if let Ok(limit) = env::var("GMV_TEST_AVAI_MEMORY_LIMIT_BYTES") {
+            assert_eq!(snapshot.memory_limit_bytes, Some(limit.parse()?));
+        }
+        println!(
+            "AVAI process memory limit {:?}, available {:?}, temporal slots {}",
+            snapshot.memory_limit_bytes,
+            snapshot.memory_available_bytes,
+            snapshot.video_slots_available
+        );
+        assert!(
+            snapshot
+                .decoders
+                .iter()
+                .any(|item| item.codec == VideoCodec::H265 as i32
+                    && item.state == EnvironmentProbeState::Disabled as i32)
+        );
+        let error = node
+            .query_execution_environment(QueryExecutionEnvironmentRequest {
+                contract_version: 2,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        let response = client
+            .post("/api/v2/ai/tasks", create("encoded_access_units", 1))
+            .await;
+        if let Ok(task) = response {
+            let task_id = field(&task, "task_id");
+            timeout(Duration::from_secs(15), async {
+                loop {
+                    let detail = client.get(&format!("/api/v2/ai/tasks/{task_id}")).await?;
+                    assert_ne!(detail["state"], "succeeded");
+                    if detail["state"] == "failed" {
+                        assert!(
+                            detail.to_string().contains("unsupported_video_codec"),
+                            "{detail}"
+                        );
+                        break Ok::<_, anyhow::Error>(());
+                    }
+                    sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await??;
+        } else {
+            let error = response.unwrap_err().to_string();
+            assert!(error.contains("unsupported_video_codec"), "{error}");
+            assert_eq!(camera.count("PLAY"), 1);
+        }
+        let request_one = create("decoded_frames", 0);
+        let request_two = create("decoded_frames", 0);
+        let (first, second) = tokio::join!(
+            client.post("/api/v2/ai/tasks", request_one),
+            client.post("/api/v2/ai/tasks", request_two),
+        );
+        let (first, second) = (first?, second?);
+        let tasks = [field(&first, "task_id"), field(&second, "task_id")];
+        let (winner, loser) = timeout(Duration::from_secs(25), async {
+            loop {
+                let first = client
+                    .get(&format!("/api/v2/ai/tasks/{}", tasks[0]))
+                    .await?;
+                let second = client
+                    .get(&format!("/api/v2/ai/tasks/{}", tasks[1]))
+                    .await?;
+                if first["state"] == "failed" {
+                    break Ok::<_, anyhow::Error>((tasks[1], first));
+                }
+                if second["state"] == "failed" {
+                    break Ok((tasks[0], second));
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await??;
+        assert!(
+            loser.to_string().contains("video_execution_capacity"),
+            "{loser}"
+        );
+        let result = await_window(&client, winner, "decoded_frames", false).await?;
+        assert_eq!(result["actual_model_id"], "temporal-difference");
+        client
+            .post(
+                &format!("/api/v2/ai/tasks/{winner}/cancel"),
+                json!({"request_id": id()}),
+            )
+            .await?;
+        let replacement = client
+            .post("/api/v2/ai/tasks", create("decoded_frames", 1))
+            .await?;
+        await_window(
+            &client,
+            field(&replacement, "task_id"),
+            "decoded_frames",
+            true,
+        )
+        .await?;
+        println!(
+            "3C HEVC A rejected, independently requested B yielded signed four-frame ONNX outputs; 3D two B tasks contended for one execution slot and a task succeeded after release"
+        );
+        avai.stop().await?;
+        stream.stop().await?;
+        session.stop().await?;
+        guard.stop().await?;
+        return Ok(());
+    }
 
     // Start A without a player. Its persistent result proves actual AVAI inference.
     let started = Instant::now();

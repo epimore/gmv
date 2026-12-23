@@ -224,6 +224,7 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
             worker_count: server.task_worker_count,
             source_policy: SourcePolicy {
                 analysis: server.analysis,
+                encoded_hevc_enabled: server.encoded_hevc_enabled,
                 object_root: object_root.clone(),
                 uds_socket_root: server.uds_socket_root.into(),
                 max_image_bytes: server.max_image_bytes,
@@ -304,6 +305,23 @@ async fn run_service(app: App, bootstrap: Bootstrap, runtime: GlobalRuntime) -> 
             observability.clone(),
         )
         .map_err(external_error)?;
+        let probe = model_rpc.clone();
+        let probe_cancel = cancel.clone();
+        let started_at = node.started_at_epoch_ms;
+        runtime.spawn("avai-execution-environment", async move {
+            let mut ticker = base::tokio::time::interval(std::time::Duration::from_secs(10));
+            ticker.set_missed_tick_behavior(base::tokio::time::MissedTickBehavior::Skip);
+            let mut sequence = 0;
+            loop {
+                base::tokio::select! {
+                    _ = probe_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        sequence += 1;
+                        probe.probe_environment(started_at, sequence).await;
+                    }
+                }
+            }
+        })?;
         let management_cancel = cancel.clone();
         Some(runtime.spawn("avai-local-management", async move {
             if let Err(error) = serve_local(&socket, owner, model_rpc, management_cancel).await {

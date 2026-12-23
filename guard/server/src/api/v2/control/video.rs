@@ -354,7 +354,26 @@ impl BusinessControl {
         let demand = FrameDemand {
             mode: mode as i32,
             accepted_codecs: if encoded {
-                vec![VideoCodec::H264 as i32, VideoCodec::H265 as i32]
+                let codecs = contract
+                    .encoded_codecs
+                    .into_iter()
+                    .filter(|codec| {
+                        matches!(
+                            VideoCodec::try_from(*codec),
+                            Ok(VideoCodec::H264 | VideoCodec::H265)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if codecs.is_empty() {
+                    return Err(GuardError::user_visible(
+                        "video_decoder_unavailable",
+                        "AVAI has no verified decoder for encoded video",
+                        "该节点没有可用的编码流解码器",
+                        false,
+                        Default::default(),
+                    ));
+                }
+                codecs
             } else {
                 Vec::new()
             },

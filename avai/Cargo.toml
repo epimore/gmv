@@ -6,7 +6,7 @@ edition.workspace = true
 authors.workspace = true
 
 [features]
-native-onnx-tests = []
+native-onnx-tests = ["ort/cuda"]
 
 [dependencies]
 gmv-video-decode = { path = "../shared/video-decode" }
@@ -24,6 +24,7 @@ base = { workspace = true, features = ["net", "web"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 ort.workspace = true
 prost = "0.14"
+sysinfo = { version = "0.37.2", default-features = false, features = ["system", "disk"] }
 reqwest = { workspace = true, features = ["stream"] }
 url.workspace = true
 uuid.workspace = true

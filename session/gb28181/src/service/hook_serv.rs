@@ -15,29 +15,25 @@ use gmv_domain::info::obj::{
 
 use crate::gb::SessionConf;
 use crate::register::core::{Register, TimeScheduleKey};
-use crate::service::{KEY_STREAM_IN, broadcast_close, dialog_recovery, stream_close};
+use crate::service::{broadcast_close, dialog_recovery, stream_close};
 use crate::state;
 use crate::state::DownloadConf;
 use crate::storage::dialog_session::{PlaybackPauseLease, SipDialogSessionRepository};
 
 pub async fn stream_register(register_stream_info: RegisterStreamInfo) {
-    let key_stream_in_id = format!(
-        "{}{}",
-        KEY_STREAM_IN, register_stream_info.base_stream_info.stream_id
-    );
-    if register_stream_info.code == 200 {
-        touch_durable_dialog(&register_stream_info.base_stream_info.stream_id).await;
-        let _ = state::session::Cache::notify_stream_wait(
-            &key_stream_in_id,
-            Some(register_stream_info.base_stream_info),
-        );
-    } else {
-        let _ = state::session::Cache::notify_stream_wait(&key_stream_in_id, None);
+    let info = register_stream_info.base_stream_info;
+    let stream_id = info.stream_id.clone();
+    let ready = register_stream_info.code == 200;
+    if state::session::Cache::notify_stream_wait(info, ready) && ready {
+        touch_durable_dialog(&stream_id).await;
     }
 }
 
 pub async fn stream_input_timeout(stream_state: StreamState) -> InTimeoutEventRes {
-    let stream_id = stream_state.base_stream_info.stream_id;
+    let stream_id = stream_state.base_stream_info.stream_id.clone();
+    if state::session::Cache::notify_stream_wait(stream_state.base_stream_info, false) {
+        return InTimeoutEventRes::KeepAlive;
+    }
     let log_id = if (1..=128).contains(&stream_id.len())
         && stream_id
             .bytes()
@@ -47,8 +43,6 @@ pub async fn stream_input_timeout(stream_state: StreamState) -> InTimeoutEventRe
     } else {
         "<redacted>"
     };
-    let key_stream_in_id = format!("{}{}", KEY_STREAM_IN, stream_id);
-    let _ = state::session::Cache::notify_stream_wait(&key_stream_in_id, None);
     if state::session::Cache::stream_is_closing(&stream_id) {
         debug!(
             "action=input_timeout, stage=close_decision, outcome=keep_alive, reason=stream_closing, stream_id={log_id}"

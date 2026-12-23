@@ -440,6 +440,26 @@ async fn run(
     let temporal = contract.temporal.as_ref().expect("temporal input checked");
     let demand = live.demand.as_ref().ok_or_else(invalid_sample)?;
     let mode = checked_mode(demand, contract)?;
+    if mode == VideoInputMode::EncodedAccessUnits
+        && (demand.accepted_codecs.is_empty()
+            || demand
+                .accepted_codecs
+                .iter()
+                .any(|codec| !worker.encoded_codecs.contains(codec)))
+    {
+        return Err(TaskError::new(
+            "video_decoder_unavailable",
+            "requested AVAI codec is unavailable",
+        ));
+    }
+    let _memory = worker
+        .provider
+        .model_manager
+        .as_ref()
+        .expect("managed video has a model manager")
+        .reserve_video_memory(contract.temporal_window_bytes(demand.max_width, demand.max_height))
+        .await
+        .map_err(|error| TaskError::new(error.code, error.message))?;
     let stream = live
         .stream
         .as_ref()

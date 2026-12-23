@@ -3,9 +3,11 @@ syntax = "proto3";
 package gmv.avai.model_management.v1;
 
 import "common/v1/types.proto";
+import "stream/v1/analysis.proto";
 
 service AvaiModelManagement {
   rpc GetManagementCapabilities(GetManagementCapabilitiesRequest) returns (GetManagementCapabilitiesResponse);
+  rpc QueryExecutionEnvironment(QueryExecutionEnvironmentRequest) returns (ExecutionEnvironmentSnapshot);
   rpc ListModels(ListModelsRequest) returns (ListModelsResponse);
   rpc InspectModel(InspectModelRequest) returns (InspectModelResponse);
   rpc ImportStagedModel(ImportStagedModelRequest) returns (ModelMutationResponse);
@@ -20,6 +22,86 @@ message GetManagementCapabilitiesRequest {}
 message GetManagementCapabilitiesResponse {
   uint32 exact_model_import_contract_version = 1;
   uint32 exact_model_observation_contract_version = 2;
+  uint32 execution_environment_contract_version = 3;
+}
+
+message QueryExecutionEnvironmentRequest {
+  uint32 contract_version = 1;
+}
+
+// Freshness belongs to AVAI and must not be renewed by transport.
+message ExecutionEnvironmentSnapshot {
+  uint32 contract_version = 1;
+  gmv.common.v1.NodeIdentity avai = 2;
+  string avai_version = 3;
+  int64 started_at_epoch_ms = 4;
+  uint64 sequence = 5;
+  int64 sampled_at_epoch_ms = 6;
+  int64 expires_at_epoch_ms = 7;
+  string os = 8;
+  string architecture = 9;
+  string cpu_model = 10;
+  repeated string cpu_features = 11;
+  uint32 available_cpu_millicores = 12;
+  optional uint64 memory_available_bytes = 13;
+  optional uint64 model_disk_available_bytes = 14;
+  uint64 model_budget_remaining_bytes = 15;
+  uint32 model_slots_available = 16;
+  uint32 task_slots_available = 17;
+  uint32 video_slots_available = 18;
+  bool decoded_rgb24_enabled = 19;
+  repeated EnvironmentDecoder decoders = 20;
+  repeated EnvironmentRuntime runtimes = 21;
+  optional uint64 memory_limit_bytes = 22;
+  repeated string incomplete_sections = 23;
+  repeated EnvironmentResultSchema result_schemas = 24;
+  EnvironmentProbeState gpu_state = 25;
+  EnvironmentProbeState npu_state = 26;
+  EnvironmentPackageLimits package_limits = 27;
+}
+
+message EnvironmentResultSchema {
+  string name = 1;
+  uint32 version = 2;
+}
+
+enum EnvironmentProbeState {
+  ENVIRONMENT_PROBE_STATE_UNSPECIFIED = 0;
+  ENVIRONMENT_PROBE_STATE_VERIFIED = 1;
+  ENVIRONMENT_PROBE_STATE_DISABLED = 2;
+  ENVIRONMENT_PROBE_STATE_UNSUPPORTED = 3;
+  ENVIRONMENT_PROBE_STATE_INITIALIZATION_FAILED = 4;
+}
+
+message EnvironmentDecoder {
+  gmv.stream.v1.VideoCodec codec = 1;
+  EnvironmentProbeState state = 2;
+}
+
+message EnvironmentRuntime {
+  string runtime = 1;
+  uint32 runtime_contract_version = 2;
+  string accelerator = 3;
+  string version = 4;
+  EnvironmentProbeState state = 5;
+  repeated string precisions = 6;
+  uint32 max_batch = 7;
+  EnvironmentTensorLimits tensor_limits = 8;
+}
+
+message EnvironmentTensorLimits {
+  uint64 max_input_elements = 1;
+  uint64 max_input_bytes = 2;
+  uint64 max_output_tensors = 3;
+  uint64 max_output_elements = 4;
+  uint64 max_output_bytes = 5;
+  uint64 max_result_pre_serialization_bytes = 6;
+}
+
+message EnvironmentPackageLimits {
+  uint64 max_manifest_bytes = 1;
+  uint64 max_file_count = 2;
+  uint64 max_package_bytes = 3;
 }
 
 message ModelIdentity {

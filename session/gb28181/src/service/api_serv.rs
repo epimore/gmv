@@ -7,8 +7,9 @@ use base::chrono::{Local, TimeZone};
 use base::err::BaseErrorCode;
 use base::exception::{GlobalError, GlobalResult, GlobalResultExt};
 use base::log::{debug, error, info, warn};
-use base::tokio::sync::mpsc;
-use base::tokio::time::{Instant, sleep};
+use base::tokio::sync::{OwnedMutexGuard, oneshot};
+use base::tokio::time::sleep;
+use base::utils::rt::{GlobalRuntime, RuntimeType};
 use gmv_domain::info::format::{CMaf, Mp4};
 use gmv_domain::info::media_info::{MediaConfig, OutputAudioCodec};
 use gmv_domain::info::media_info_ext::MediaMap;
@@ -29,7 +30,7 @@ use crate::service::broadcast::{
     BroadcastAudioOptions, DEFAULT_BROADCAST_INPUT_TIMEOUT_SECS, append_gmv_token,
     parse_broadcast_invite,
 };
-use crate::service::{EXPIRES, KEY_STREAM_IN, broadcast_close, stream_close, stream_rpc};
+use crate::service::{EXPIRES, broadcast_close, stream_close, stream_rpc};
 use crate::state;
 use crate::state::model::{
     CustomMediaConfig, LiveStreamProfile, PlayBackModel, PlayLiveModel, PlaySeekModel,
@@ -69,7 +70,7 @@ pub async fn play_live(
         am,
         stream_profile.as_str(),
     );
-    let _setup_guard = setup_lock.lock().await;
+    let setup_guard = setup_lock.lock_owned().await;
 
     if let Some(stream_id) =
         state::session::Cache::live_profile_stream(device_id, channel_id, stream_profile)
@@ -106,30 +107,37 @@ pub async fn play_live(
         return Ok(with_play_token(info, &token));
     }
 
-    let (stream_id, _node_name, proxy_addr, video_codec, audio_codec, profile_verified) =
-        start_invite_stream(
-            device_id,
-            channel_id,
-            &token,
-            am,
-            0,
-            0,
-            play_live_model.trans_mode,
-            play_live_model.custom_media_config,
-            stream_profile,
-        )
-        .await?;
+    let mut started = start_invite_stream(
+        device_id,
+        channel_id,
+        &token,
+        am,
+        0,
+        0,
+        play_live_model.trans_mode,
+        play_live_model.custom_media_config,
+        stream_profile,
+        Some(setup_guard),
+    )
+    .await?;
+    let (stream_id, _, proxy_addr, video_codec, audio_codec, profile_verified) =
+        started.stream.as_ref().expect("stream start reply missing");
     let mut info = StreamInfo::build_with_codecs(
         stream_id.clone(),
-        proxy_addr,
+        proxy_addr.clone(),
         output,
-        video_codec,
-        audio_codec,
+        video_codec.clone(),
+        audio_codec.clone(),
     )?;
     info.requested_stream_profile = Some(stream_profile);
     info.effective_stream_profile = Some(stream_profile);
-    info.stream_profile_verified = profile_verified;
-    register_live_hold(&stream_id, &token, expiry)?;
+    info.stream_profile_verified = *profile_verified;
+    let hold = register_live_hold(stream_id, &token, expiry);
+    let (stream_id, ..) = started.take();
+    if let Err(err) = hold {
+        stream_close::begin_with_reason(stream_id, "analysis_hold_registration_failed");
+        return Err(err);
+    }
     Ok(with_play_token(info, &token))
 }
 
@@ -230,10 +238,10 @@ async fn download_inner(
     let channel_id = play_back_model.channel_id.as_ref().unwrap_or(device_id);
     let am = AccessMode::Down;
     let setup_lock = state::session::Cache::stream_setup_lock(device_id, channel_id, am);
-    let _setup_guard = if setup_lock_held {
+    let setup_guard = if setup_lock_held {
         None
     } else {
-        Some(setup_lock.lock().await)
+        Some(setup_lock.lock_owned().await)
     };
 
     if task_id.is_none()
@@ -301,7 +309,7 @@ async fn download_inner(
         }
     }
     let output = Some(down_conf.output.clone());
-    let (stream_id, node_name, proxy_addr, video_codec, audio_codec, _) = start_invite_stream(
+    let mut started = start_invite_stream(
         device_id,
         channel_id,
         &token,
@@ -311,8 +319,10 @@ async fn download_inner(
         play_back_model.trans_mode,
         Some(down_conf),
         LiveStreamProfile::Main,
+        setup_guard,
     )
     .await?;
+    let (stream_id, node_name, proxy_addr, video_codec, audio_codec, _) = started.take();
     state::session::Cache::stream_map_insert_token(stream_id.clone(), token.clone());
     if task_id.is_none() {
         if let Err(err) = crate::guard_integration::guard_record_started(
@@ -348,9 +358,9 @@ pub async fn play_back(play_back_model: PlayBackModel, token: String) -> GlobalR
         .as_ref()
         .map(|p| p.output.clone());
     let setup_lock = state::session::Cache::stream_setup_lock(device_id, channel_id, am);
-    let _setup_guard = setup_lock.lock().await;
+    let setup_guard = setup_lock.lock_owned().await;
 
-    let (stream_id, _node_name, proxy_addr, video_codec, audio_codec, _) = start_invite_stream(
+    let mut started = start_invite_stream(
         device_id,
         channel_id,
         &token,
@@ -360,8 +370,10 @@ pub async fn play_back(play_back_model: PlayBackModel, token: String) -> GlobalR
         play_back_model.trans_mode,
         play_back_model.custom_media_config,
         LiveStreamProfile::Main,
+        Some(setup_guard),
     )
     .await?;
+    let (stream_id, _, proxy_addr, video_codec, audio_codec, _) = started.take();
     let info = StreamInfo::build_with_codecs(
         stream_id.clone(),
         proxy_addr,
@@ -913,6 +925,29 @@ fn playback_stream_device(stream_id: &String) -> GlobalResult<String> {
     })
 }
 
+type StartedStream = (String, String, String, Option<String>, Option<String>, bool);
+
+struct StartedStreamReply {
+    stream: Option<StartedStream>,
+    _setup_guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl StartedStreamReply {
+    fn take(&mut self) -> StartedStream {
+        self.stream
+            .take()
+            .expect("stream result can only be consumed once")
+    }
+}
+
+impl Drop for StartedStreamReply {
+    fn drop(&mut self) {
+        if let Some((stream_id, ..)) = self.stream.take() {
+            stream_close::begin_with_reason(stream_id, "stream_start_cancelled");
+        }
+    }
+}
+
 async fn start_invite_stream(
     device_id: &String,
     channel_id: &String,
@@ -923,7 +958,59 @@ async fn start_invite_stream(
     trans_mode: Option<TransMode>,
     custom_media_config: Option<CustomMediaConfig>,
     live_stream_profile: LiveStreamProfile,
-) -> GlobalResult<(String, String, String, Option<String>, Option<String>, bool)> {
+    setup_guard: Option<OwnedMutexGuard<()>>,
+) -> GlobalResult<StartedStreamReply> {
+    let runtime = GlobalRuntime::get_runtime(&RuntimeType::CommonNetwork).ok_or_else(|| {
+        GlobalError::new_sys_error("Session runtime unavailable", |msg| warn!("{msg}"))
+    })?;
+    let (mut reply, result) = oneshot::channel();
+    let (device_id, channel_id, token) = (device_id.clone(), channel_id.clone(), token.clone());
+    // An RPC disconnect must not interrupt allocation or SIP before their outcome is known.
+    runtime.spawn("gb28181-stream-start", async move {
+        let result = run_invite_stream(
+            &device_id,
+            &channel_id,
+            &token,
+            am,
+            st,
+            et,
+            trans_mode,
+            custom_media_config,
+            live_stream_profile,
+            &mut reply,
+        )
+        .await;
+        let _ = reply.send(result.map(|stream| StartedStreamReply {
+            stream: Some(stream),
+            _setup_guard: setup_guard,
+        }));
+    })?;
+    result.await.map_err(|_| stream_start_cancelled())?
+}
+
+fn stream_start_cancelled() -> GlobalError {
+    GlobalError::new_biz_error(
+        BaseErrorCode::InvalidState.code(),
+        "stream start cancelled",
+        |msg| debug!("{msg}"),
+    )
+}
+
+async fn run_invite_stream(
+    device_id: &String,
+    channel_id: &String,
+    token: &String,
+    am: AccessMode,
+    st: u32,
+    et: u32,
+    trans_mode: Option<TransMode>,
+    custom_media_config: Option<CustomMediaConfig>,
+    live_stream_profile: LiveStreamProfile,
+    reply: &mut oneshot::Sender<GlobalResult<StartedStreamReply>>,
+) -> GlobalResult<StartedStream> {
+    if reply.is_closed() {
+        return Err(stream_start_cancelled());
+    }
     let trans_mode = trans_mode.unwrap_or(TransMode::Udp);
     let live = matches!(am, AccessMode::Live);
     let (ssrc, stream_id) = id_builder::build_ssrc_stream_id(device_id, channel_id, live).await?;
@@ -974,7 +1061,38 @@ async fn start_invite_stream(
     .await?;
     let stream_node = allocation.node.clone();
     let node_name = stream_node.name.clone();
-    let prepare_media = stream_rpc::init_media(&stream_node, &msc, token);
+    let input_wait = match session::Cache::register_stream_wait(&stream_id, &node_name, u32ssrc) {
+        Some(wait) => wait,
+        None => {
+            crate::guard_integration::fail_stream_lease(&allocation, "stream input waiter exists")
+                .await;
+            return Err(GlobalError::new_biz_error(
+                BaseErrorCode::InvalidState.code(),
+                "stream input waiter already exists",
+                |msg| error!("{msg}: stream_id={stream_id}"),
+            ));
+        }
+    };
+    if reply.is_closed() {
+        drop(input_wait);
+        abort_stream_setup(&allocation, &stream_id, "stream_start_cancelled").await;
+        return Err(stream_start_cancelled());
+    }
+    let registration_epoch_id = Register::registration_epoch_id(device_id);
+    let mut media_setup_failed = false;
+    let prepare_media = async {
+        let result = stream_rpc::init_media(&stream_node, &msc, token)
+            .await
+            .and_then(|()| {
+                if reply.is_closed() {
+                    Err(stream_start_cancelled())
+                } else {
+                    Ok(())
+                }
+            });
+        media_setup_failed = result.is_err();
+        result
+    };
     let invite_res = match am {
         AccessMode::Live => {
             sip_command::play_live_invite_wait(
@@ -1029,68 +1147,15 @@ async fn start_invite_stream(
     let (invite_accepted, media_ext) = match invite_res {
         Ok(value) => value,
         Err(err) => {
-            cleanup_stream_init(&stream_node, u32ssrc, &msc.output).await;
-            crate::guard_integration::fail_stream_lease(&allocation, "invite failed").await;
+            drop(input_wait);
+            let media_stopped = abort_stream_setup(&allocation, &stream_id, "invite failed").await;
+            if media_setup_failed && media_stopped {
+                sip_command::mark_media_setup_failed(&stream_id).await;
+            }
             return Err(err);
         }
     };
     let profile_verified = matches!(am, AccessMode::Live) && media_ext.stream_number.is_some();
-    let remote_endpoint = match crate::gb::sip::sdp::remote_media_endpoint(
-        &invite_accepted.remote_sdp,
-    ) {
-        Ok(endpoint) => endpoint,
-        Err(err) => {
-            if let Err(close_error) = sip_command::invite_stop_by_device(
-                device_id,
-                crate::gb::sip::InviteStopRequest {
-                    call_id: Some(invite_accepted.call_id.clone()),
-                    stream_id: Some(stream_id.clone()),
-                    terminal_reason: "media_peer_policy_failed".to_string(),
-                },
-            )
-            .await
-            {
-                error!(
-                    "close invite after media peer policy failure failed: stream_id={stream_id}, error={close_error}"
-                );
-            }
-            cleanup_stream_init(&stream_node, u32ssrc, &msc.output).await;
-            crate::guard_integration::fail_stream_lease(&allocation, "media peer policy failed")
-                .await;
-            return Err(err);
-        }
-    };
-    if let Err(err) = stream_rpc::configure_receive_transport(
-        &stream_node,
-        &format!("transport-{stream_id}"),
-        &stream_id,
-        &allocation.lease_id,
-        &allocation.route_id,
-        &allocation.media_endpoint,
-        protocol_media_transport(trans_mode),
-        Some(remote_endpoint),
-    )
-    .await
-    {
-        if let Err(close_error) = sip_command::invite_stop_by_device(
-            device_id,
-            crate::gb::sip::InviteStopRequest {
-                call_id: Some(invite_accepted.call_id.clone()),
-                stream_id: Some(stream_id.clone()),
-                terminal_reason: "stream_transport_not_ready".to_string(),
-            },
-        )
-        .await
-        {
-            error!(
-                "close invite after transport failure failed: stream_id={stream_id}, error={close_error}"
-            );
-        }
-        cleanup_stream_init(&stream_node, u32ssrc, &msc.output).await;
-        crate::guard_integration::fail_stream_lease(&allocation, "stream transport not ready")
-            .await;
-        return Err(err);
-    }
     let map = MediaMap {
         ssrc: u32ssrc,
         ext: media_ext,
@@ -1105,93 +1170,123 @@ async fn start_invite_stream(
     } else {
         source_audio_codec
     };
-    if let Err(err) = stream_rpc::init_media_ext(&stream_node, &map).await {
-        let _ = sip_command::invite_stop_by_device(
-            device_id,
-            crate::gb::sip::InviteStopRequest {
-                call_id: Some(invite_accepted.call_id.clone()),
-                stream_id: Some(stream_id.clone()),
-                terminal_reason: "start_commit_failed".to_string(),
-            },
-        )
-        .await;
-        cleanup_stream_init(&stream_node, u32ssrc, &msc.output).await;
-        crate::guard_integration::fail_stream_lease(&allocation, "init_media_ext failed").await;
-        return Err(err);
-    }
-
-    let call_id = invite_accepted.call_id.clone();
-    let seq = 1;
-    if !state::session::Cache::stream_map_insert_info_with_lease(
-        stream_id.clone(),
-        device_id.clone(),
-        channel_id.clone(),
-        u32ssrc,
-        String::new(),
-        node_name.clone(),
-        call_id.clone(),
-        seq,
-        am,
-        Some(allocation.guard_lease()),
-    ) {
-        let _ = sip_command::invite_stop_by_device(
-            device_id,
-            crate::gb::sip::InviteStopRequest {
-                call_id: Some(call_id),
-                stream_id: Some(stream_id.clone()),
-                terminal_reason: "start_commit_failed".to_string(),
-            },
-        )
-        .await;
-        cleanup_stream_init(&stream_node, u32ssrc, &msc.output).await;
-        crate::guard_integration::fail_stream_lease(&allocation, "stream state conflict").await;
-        return Err(GlobalError::new_biz_error(
-            BaseErrorCode::InvalidRequest.code(),
-            "stream dialog already exists",
-            |msg| error!("{msg}: stream_id={stream_id}"),
-        ));
-    }
-
-    if let Some(base_stream_info) = listen_stream_by_stream_id(&stream_id, EXPIRES).await {
-        state::session::Cache::stream_map_update_source(
+    let call_id = invite_accepted.call_id;
+    let setup = async {
+        if reply.is_closed() {
+            return Err((stream_start_cancelled(), "stream_start_cancelled"));
+        }
+        let remote_endpoint =
+            crate::gb::sip::sdp::remote_media_endpoint(&invite_accepted.remote_sdp)
+                .map_err(|err| (err, "media_peer_policy_failed"))?;
+        stream_rpc::configure_receive_transport(
+            &stream_node,
+            &format!("transport-{stream_id}"),
             &stream_id,
-            base_stream_info.rtp_info.proxy_addr.clone(),
-            node_name.clone(),
-        );
-        state::session::Cache::device_map_insert_with_profile(
-            device_id.to_string(),
-            channel_id.to_string(),
-            ssrc,
+            &allocation.lease_id,
+            &allocation.route_id,
+            &allocation.media_endpoint,
+            protocol_media_transport(trans_mode),
+            Some(remote_endpoint),
+        )
+        .await
+        .map_err(|err| (err, "stream_transport_not_ready"))?;
+        stream_rpc::init_media_ext(&stream_node, &map)
+            .await
+            .map_err(|err| (err, "start_commit_failed"))?;
+        let input = base::tokio::select! {
+            biased;
+            () = reply.closed() => return Err((stream_start_cancelled(), "stream_start_cancelled")),
+            input = input_wait.receive(Duration::from_secs(EXPIRES)) => input,
+        };
+        let Some(info) = input else {
+            return Err((
+                GlobalError::new_biz_error(
+                    BaseErrorCode::Timeout.code(),
+                    "未接收到监控推流",
+                    |msg| error!("{msg}"),
+                ),
+                "stream_input_timeout",
+            ));
+        };
+        if !Register::registration_epoch_matches(device_id, registration_epoch_id.as_deref()) {
+            return Err((
+                GlobalError::new_biz_error(
+                    BaseErrorCode::InvalidState.code(),
+                    "device registration epoch changed during media startup",
+                    |msg| debug!("{msg}: stream_id={stream_id}"),
+                ),
+                "registration_epoch_changed",
+            ));
+        }
+        let proxy_addr = info.rtp_info.proxy_addr;
+        if !session::Cache::stream_map_insert_info_with_lease(
             stream_id.clone(),
+            device_id.clone(),
+            channel_id.clone(),
+            u32ssrc,
+            proxy_addr.clone(),
+            node_name.clone(),
+            call_id.clone(),
+            1,
             am,
-            live_stream_profile,
-            profile_verified,
-            msc,
-        );
-        if let Err(err) = crate::guard_integration::confirm_stream_lease(&allocation).await {
-            stream_close::begin(stream_id.clone());
-            crate::guard_integration::fail_stream_lease(&allocation, "lease confirm failed").await;
+            Some(allocation.guard_lease()),
+        ) {
+            return Err((
+                GlobalError::new_biz_error(
+                    BaseErrorCode::InvalidRequest.code(),
+                    "stream dialog already exists",
+                    |msg| error!("{msg}: stream_id={stream_id}"),
+                ),
+                "start_commit_failed",
+            ));
+        }
+        Ok(proxy_addr)
+    }
+    .await;
+    let proxy_addr = match setup {
+        Ok(proxy_addr) => proxy_addr,
+        Err((err, reason)) => {
+            let (bye, _) = base::tokio::join!(
+                sip_command::invite_stop_by_device(
+                    device_id,
+                    crate::gb::sip::InviteStopRequest {
+                        call_id: Some(call_id),
+                        stream_id: Some(stream_id.clone()),
+                        terminal_reason: reason.to_string(),
+                    },
+                ),
+                abort_stream_setup(&allocation, &stream_id, reason),
+            );
+            if let Err(close_error) = bye {
+                error!(
+                    "close invite after failed setup: stream_id={stream_id}, reason={reason}, err={close_error}"
+                );
+            }
             return Err(err);
         }
-        return Ok((
-            stream_id,
-            node_name,
-            base_stream_info.rtp_info.proxy_addr,
-            video_codec,
-            audio_codec,
-            profile_verified,
-        ));
+    };
+    state::session::Cache::device_map_insert_with_profile(
+        device_id.to_string(),
+        channel_id.to_string(),
+        ssrc,
+        stream_id.clone(),
+        am,
+        live_stream_profile,
+        profile_verified,
+        msc,
+    );
+    if let Err(err) = crate::guard_integration::confirm_stream_lease(&allocation).await {
+        stream_close::begin_with_reason(stream_id, "lease_confirm_failed");
+        return Err(err);
     }
-
-    cleanup_stream_init(&stream_node, u32ssrc, &msc.output).await;
-    stream_close::begin(stream_id.clone());
-    let _ = state::session::Cache::stream_clear_guard_lease(&stream_id);
-    crate::guard_integration::fail_stream_lease(&allocation, "wait stream input timeout").await;
-    return Err(GlobalError::new_biz_error(
-        BaseErrorCode::Timeout.code(),
-        "未接收到监控推流",
-        |msg| error!("{msg}"),
-    ));
+    Ok((
+        stream_id,
+        node_name,
+        proxy_addr,
+        video_codec,
+        audio_codec,
+        profile_verified,
+    ))
 }
 
 fn trans_mode_name(mode: TransMode) -> &'static str {
@@ -1370,49 +1465,23 @@ mod download_stream_route_tests {
     }
 }
 
-async fn listen_stream_by_stream_id(stream_id: &String, secs: u64) -> Option<BaseStreamInfo> {
-    let (tx, mut rx) = mpsc::channel(8);
-    let when = Instant::now() + Duration::from_secs(secs);
-    let key = format!("{}{stream_id}", KEY_STREAM_IN);
-    state::session::Cache::insert_stream_wait(key.clone(), when, tx);
-    let res = match rx.recv().await {
-        Some(Some(info)) => Some(info),
-        _ => None,
-    };
-    state::session::Cache::remove_state(&key);
-    res
-}
-
 async fn cleanup_broadcast_open(node: &StreamNode, broadcast_id: &str, leg_id: &str) {
     let _ = stream_rpc::broadcast_close(node, broadcast_id, leg_id)
         .await
         .hand_log(|msg| error!("{msg}"));
 }
 
-fn output_kind_to_enum(output: &OutputKind) -> OutputEnum {
-    match output {
-        OutputKind::Rtmp(_) => OutputEnum::Rtmp,
-        OutputKind::DashFmp4(_) => OutputEnum::DashFmp4,
-        OutputKind::DashMp4(_) => OutputEnum::DashMp4,
-        OutputKind::HlsFmp4(_) => OutputEnum::HlsFmp4,
-        OutputKind::HlsTs(_) => OutputEnum::HlsTs,
-        OutputKind::Rtsp(_) => OutputEnum::Rtsp,
-        OutputKind::Gb28181Frame(_) => OutputEnum::Gb28181Frame,
-        OutputKind::Gb28181Ps(_) => OutputEnum::Gb28181Ps,
-        OutputKind::WebRtc(_) => OutputEnum::WebRtc,
-        OutputKind::LocalMp4(_) => OutputEnum::LocalMp4,
-        OutputKind::LocalTs(_) => OutputEnum::LocalTs,
-        OutputKind::HttpFlv(_) => OutputEnum::HttpFlv,
+async fn abort_stream_setup(
+    allocation: &crate::guard_integration::AllocatedStreamNode,
+    stream_id: &str,
+    reason: &str,
+) -> bool {
+    let media = stream_rpc::stop_receive(&allocation.node, stream_id, reason).await;
+    if let Err(error) = &media {
+        warn!(
+            "stream setup cleanup could not confirm media stopped: stream_id={stream_id}, err={error}"
+        );
     }
-}
-
-async fn cleanup_stream_init(node: &StreamNode, ssrc: u32, output: &OutputKind) {
-    let _ = stream_rpc::close_output(
-        node,
-        &StreamInfoQo {
-            ssrc,
-            output_enum: output_kind_to_enum(output),
-        },
-    )
-    .await;
+    crate::guard_integration::fail_stream_lease(allocation, reason).await;
+    media.is_ok()
 }

@@ -7,6 +7,13 @@ use std::{
     },
 };
 
+use gmv_protocol::session::v1::{
+    DeviceStreamResponse, SessionHookRequest, StartDeviceStreamRequest, StopDeviceStreamRequest,
+    session_control_client::SessionControlClient, session_hook_client::SessionHookClient,
+};
+use gmv_protocol::stream::v1::{
+    QueryStreamRequest, StopReceiveRequest, StreamState, stream_control_client::StreamControlClient,
+};
 use tokio::{net::UdpSocket, task::JoinSet};
 
 use super::*;
@@ -15,12 +22,40 @@ const PLATFORM: &str = "34020000002000000001";
 const DOMAIN: &str = "3402000000";
 const DEVICE: &str = "34020000001110000009";
 const CHANNEL: &str = "34020000001320000102";
+const STARTUP_FAULTS: [StartupFault; 5] = [
+    StartupFault::EarlyRegistration,
+    StartupFault::InvalidAnswer,
+    StartupFault::ReceiveRemoved,
+    StartupFault::InputTimeout,
+    StartupFault::Cancelled,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupFault {
+    EarlyRegistration,
+    InvalidAnswer,
+    ReceiveRemoved,
+    InputTimeout,
+    Cancelled,
+    AuthorizationExpired,
+}
+
+impl StartupFault {
+    fn early_registration(self) -> bool {
+        matches!(
+            self,
+            Self::EarlyRegistration | Self::InvalidAnswer | Self::ReceiveRemoved
+        )
+    }
+}
 
 #[derive(Default)]
 struct MediaCounts {
     invites: AtomicUsize,
     byes: AtomicUsize,
     packets: AtomicUsize,
+    startup_faults: &'static [StartupFault],
+    startup_gate: tokio::sync::Notify,
 }
 
 #[tokio::test]
@@ -28,11 +63,28 @@ struct MediaCounts {
 async fn gb_live_video_analysis() -> Result<()> {
     let network = Network::new().await?;
     for codec in [Codec::H264, Codec::H265] {
-        run_gb(&network, codec)
+        run_gb(&network, codec, &[])
             .await
             .with_context(|| format!("{codec:?} GB28181"))?;
     }
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires built Guard, GB28181 Session, Stream, AVAI, FFmpeg and ONNX Runtime"]
+async fn gb_stream_start_order_and_cleanup() -> Result<()> {
+    run_gb(&Network::new().await?, Codec::H264, &STARTUP_FAULTS).await
+}
+
+#[tokio::test]
+#[ignore = "requires built Guard, GB28181 Session, Stream, AVAI, FFmpeg and ONNX Runtime"]
+async fn gb_expired_analysis_hold_cleanup() -> Result<()> {
+    run_gb(
+        &Network::new().await?,
+        Codec::H264,
+        &[StartupFault::AuthorizationExpired],
+    )
+    .await
 }
 
 fn gb_config(deployment: &Deployment<'_>) -> (u16, Value) {
@@ -54,7 +106,11 @@ fn gb_config(deployment: &Deployment<'_>) -> (u16, Value) {
     (sip, session_config)
 }
 
-async fn run_gb(network: &Network, codec: Codec) -> Result<()> {
+async fn run_gb(
+    network: &Network,
+    codec: Codec,
+    startup_faults: &'static [StartupFault],
+) -> Result<()> {
     let mut deployment = Deployment::new(network, false)?;
     deployment.guard["guard"]["registry"]["allowed_nodes"]
         .as_array_mut()
@@ -86,31 +142,30 @@ async fn run_gb(network: &Network, codec: Codec) -> Result<()> {
         .await?;
     let path = deployment.directory.path().join("camera.ts");
     let fixture = create_program_video(codec, &path).await?;
-    let stats = Arc::new(MediaCounts::default());
+    let stats = Arc::new(MediaCounts {
+        startup_faults,
+        ..MediaCounts::default()
+    });
     let mut device = JoinSet::new();
     device.spawn(serve_device(sip_port, Arc::new(fixture), stats.clone()));
     await_gb_catalog(&client, &mut device).await?;
+    if !startup_faults.is_empty() {
+        check_start_cleanup(&deployment, &client, &session_config, &stats).await?;
+    }
 
-    let start = |mode| {
-        json!({"request_id": id(), "capability": "video.motion.test", "live_video": {
-            "source": {"protocol": "gb28181", "session_node_id": PLATFORM, "device_id": DEVICE, "channel_id": CHANNEL, "profile": "main"},
-            "mode": mode, "model_id": "temporal-difference", "model_version": "1",
-            "model_revision": "r1", "avai_node_id": "avai-lab", "duration_ms": 45_000, "max_windows": 0
-        }})
-    };
-    let a = client
-        .post("/api/v2/ai/tasks", start("encoded_access_units"))
-        .await?;
+    let a = start_gb_analysis_task(&client, "encoded_access_units").await?;
     let a_id = field(&a, "task_id");
-    await_window(&client, a_id, "encoded_access_units", false).await?;
-    let b = client
-        .post("/api/v2/ai/tasks", start("decoded_frames"))
-        .await?;
+    let b = start_gb_analysis_task(&client, "decoded_frames").await?;
     let b_id = field(&b, "task_id");
-    await_window(&client, b_id, "decoded_frames", false).await?;
+    if startup_faults.contains(&StartupFault::AuthorizationExpired) {
+        check_reused_hold_failure(&client, &session_config, &stats, a_id, b_id).await?;
+    }
     check_preview(&client, &deployment.origin).await?;
     let before = await_window(&client, b_id, "decoded_frames", false).await?;
-    assert_eq!(stats.invites.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        stats.invites.load(Ordering::Relaxed),
+        stats.startup_faults.len() + 1
+    );
     for task in [a_id, b_id] {
         client
             .post(
@@ -133,7 +188,10 @@ async fn run_gb(network: &Network, codec: Codec) -> Result<()> {
             })
             .await
             .context("decoded consumer did not progress after cancelling encoded consumer")??;
-            assert_eq!(stats.byes.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                stats.byes.load(Ordering::Relaxed),
+                stats.startup_faults.len()
+            );
         }
     }
     await_gb_release(&client, &stats, b_id, codec).await?;
@@ -145,6 +203,444 @@ async fn run_gb(network: &Network, codec: Codec) -> Result<()> {
     Ok(())
 }
 
+async fn start_gb_analysis_task(guard: &Guard, mode: &str) -> Result<Value> {
+    let task = guard
+        .post("/api/v2/ai/tasks", json!({
+            "request_id": id(), "capability": "video.motion.test", "live_video": {
+                "source": {"protocol": "gb28181", "session_node_id": PLATFORM, "device_id": DEVICE, "channel_id": CHANNEL, "profile": "main"},
+                "mode": mode, "model_id": "temporal-difference", "model_version": "1",
+                "model_revision": "r1", "avai_node_id": "avai-lab", "duration_ms": 45_000, "max_windows": 0
+            }
+        }))
+        .await?;
+    await_window(guard, field(&task, "task_id"), mode, false).await?;
+    Ok(task)
+}
+
+fn analysis_start(
+    identity: &gmv_protocol::common::v1::NodeIdentity,
+    hold_ms: i64,
+) -> StartDeviceStreamRequest {
+    StartDeviceStreamRequest {
+        device_id: DEVICE.into(),
+        channel_id: CHANNEL.into(),
+        token: id(),
+        output_type: "fmp4".into(),
+        expected_session: Some(identity.clone()),
+        analysis_input_expires_at_ms: base::chrono::Utc::now().timestamp_millis() + hold_ms,
+        ..Default::default()
+    }
+}
+
+fn assert_hold_rejected(response: &DeviceStreamResponse) {
+    let error = response
+        .error
+        .as_ref()
+        .expect("analysis hold unexpectedly succeeded");
+    assert!(
+        error
+            .message
+            .contains("live analysis input hold is unavailable"),
+        "{error:?}"
+    );
+}
+
+async fn check_reused_hold_failure(
+    guard: &Guard,
+    session_config: &Value,
+    stats: &MediaCounts,
+    a_id: &str,
+    b_id: &str,
+) -> Result<()> {
+    let identity = session_identity(guard).await?;
+    let endpoint = field(&session_config["server"]["grpc"], "advertised_url").to_owned();
+    let mut session = SessionControlClient::connect(endpoint).await?;
+    let mut added = Vec::new();
+    for _ in 0..16 {
+        let mut request = analysis_start(&identity, 45_000);
+        request.output_type.clear();
+        let token = request.token.clone();
+        let response = session.start_live(request).await?.into_inner();
+        if response.error.is_some() {
+            assert_hold_rejected(&response);
+            break;
+        }
+        added.push((response.stream_id, token));
+    }
+    // The original two A/B holds occupy the first two of the 16 entries.
+    assert_eq!(added.len(), 14);
+    let invites = stats.startup_faults.len() + 1;
+    let byes = stats.startup_faults.len();
+    assert_eq!(stats.invites.load(Ordering::Relaxed), invites);
+    assert_eq!(stats.byes.load(Ordering::Relaxed), byes);
+    let a = await_window(guard, a_id, "encoded_access_units", false).await?;
+    let b = await_window(guard, b_id, "decoded_frames", false).await?;
+    for (task_id, mode, previous) in [
+        (a_id, "encoded_access_units", a),
+        (b_id, "decoded_frames", b),
+    ] {
+        let previous_count = previous["video_window"]["windows_completed"].as_u64();
+        timeout(Duration::from_secs(8), async {
+            loop {
+                let current = await_window(guard, task_id, mode, false).await?;
+                assert_eq!(current["state"], "running");
+                if current["video_window"]["windows_completed"].as_u64() > previous_count {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .context("original consumer did not advance after shared authorization failure")??;
+    }
+    for (stream_id, token) in added {
+        let response = session
+            .stop_device_stream(StopDeviceStreamRequest {
+                stream_id,
+                subscription_id: token,
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        assert!(response.error.is_none(), "{:?}", response.error);
+    }
+    assert_eq!(stats.byes.load(Ordering::Relaxed), byes);
+    println!("GB28181 original A/B consumers continued after a reused-stream hold was rejected");
+    Ok(())
+}
+
+async fn check_start_cleanup(
+    deployment: &Deployment<'_>,
+    guard: &Guard,
+    session_config: &Value,
+    stats: &MediaCounts,
+) -> Result<()> {
+    let session_endpoint = field(&session_config["server"]["grpc"], "advertised_url").to_owned();
+    let session = SessionControlClient::connect(session_endpoint.clone()).await?;
+    let mut hook = SessionHookClient::connect(session_endpoint).await?;
+    let mut stream = StreamControlClient::connect(deployment.stream_rpc.clone()).await?;
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            deployment.directory.path().join("gb.db").display()
+        ))
+        .await?;
+    let identity = session_identity(guard).await?;
+
+    for (attempt, &fault) in stats.startup_faults.iter().enumerate() {
+        let mut requester = session.clone();
+        let hold_ms = if fault == StartupFault::AuthorizationExpired {
+            650
+        } else {
+            45_000
+        };
+        let start = analysis_start(&identity, hold_ms);
+        let token = start.token.clone();
+        let expires = start.analysis_input_expires_at_ms;
+        let request = tokio::spawn(async move { requester.start_live(start).await });
+        let wanted = if fault.early_registration() {
+            "INVITING"
+        } else {
+            "ESTABLISHED"
+        };
+        let (stream_id, ssrc) = wait_start_dialog(&db, wanted).await?;
+        if fault.early_registration() {
+            timeout(Duration::from_secs(5), async {
+                while stats.invites.load(Ordering::Relaxed) <= attempt {
+                    sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .context("fixture did not receive INVITE")?;
+        }
+        let registration = register_hook(&stream_id, &ssrc, &deployment.stream_origin)?;
+        if fault.early_registration() {
+            send_early_registration(
+                fault,
+                &mut stream,
+                &mut hook,
+                &stream_id,
+                &registration,
+                stats,
+            )
+            .await?;
+        }
+        if fault == StartupFault::AuthorizationExpired {
+            while base::chrono::Utc::now().timestamp_millis() <= expires {
+                sleep(Duration::from_millis(20)).await;
+            }
+            stats.startup_gate.notify_one();
+        }
+        let expected_reason = finish_start_challenge(
+            fault,
+            request,
+            &mut session.clone(),
+            &stream_id,
+            token,
+            stats,
+        )
+        .await?;
+        wait_start_cleanup(
+            &db,
+            guard,
+            stats,
+            &stream_id,
+            attempt + 1,
+            fault,
+            expected_reason,
+        )
+        .await?;
+        assert!(hook.handle_hook(registration).await?.into_inner().accepted);
+        let media = stream
+            .query_stream(QueryStreamRequest { stream_id })
+            .await?
+            .into_inner();
+        assert_eq!(media.state(), StreamState::Stopped);
+        assert!(!media.input_observed);
+        assert!(!media.media_ready);
+        assert_eq!(media.viewer_count, 0);
+        if matches!(
+            fault,
+            StartupFault::EarlyRegistration | StartupFault::AuthorizationExpired
+        ) {
+            assert!(stats.packets.swap(0, Ordering::Relaxed) > 0);
+        } else {
+            assert_eq!(stats.packets.load(Ordering::Relaxed), 0);
+        }
+        println!(
+            "GB28181 startup {fault:?} verified: one BYE, durable TERMINATED, Stream stopped, lease reclaimed"
+        );
+    }
+    Ok(())
+}
+
+async fn send_early_registration(
+    fault: StartupFault,
+    stream: &mut StreamControlClient<tonic::transport::Channel>,
+    hook: &mut SessionHookClient<tonic::transport::Channel>,
+    stream_id: &str,
+    registration: &SessionHookRequest,
+    stats: &MediaCounts,
+) -> Result<()> {
+    if fault == StartupFault::ReceiveRemoved {
+        let stopped = stream
+            .stop_receive(StopReceiveRequest {
+                stream_id: stream_id.to_owned(),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        assert_eq!(stopped.state(), StreamState::Stopped);
+        assert!(stopped.input_removed);
+    }
+    for _ in 0..2 {
+        assert!(
+            hook.handle_hook(registration.clone())
+                .await?
+                .into_inner()
+                .accepted
+        );
+    }
+    stats.startup_gate.notify_one();
+    Ok(())
+}
+
+async fn session_identity(guard: &Guard) -> Result<gmv_protocol::common::v1::NodeIdentity> {
+    use gmv_protocol::common::v1::{NodeIdentity, NodeKind};
+    let nodes = guard.get("/api/v2/nodes").await?;
+    let node = nodes
+        .as_array()
+        .context("nodes")?
+        .iter()
+        .find(|node| node["node_id"] == PLATFORM)
+        .context("session identity")?;
+    Ok(NodeIdentity {
+        node_id: PLATFORM.into(),
+        instance_id: field(node, "instance_id").into(),
+        kind: NodeKind::Session as i32,
+    })
+}
+
+// The fixture holds the SIP answer until the Session hook acknowledges this event.
+fn register_hook(stream_id: &str, ssrc: &str, proxy_addr: &str) -> Result<SessionHookRequest> {
+    Ok(SessionHookRequest {
+        event_type: "stream.registered".into(),
+        payload_json: serde_json::to_vec(&json!({
+            "base_stream_info": {
+                "stream_id": stream_id, "in_time": 1, "rtp_info": {
+                    "ssrc": ssrc.parse::<u32>()?, "origin_trans": null,
+                    "server_name": "stream-lab", "proxy_addr": proxy_addr,
+                },
+            },
+            "code": 200, "msg": null,
+        }))?,
+        ..Default::default()
+    })
+}
+
+async fn finish_start_challenge(
+    fault: StartupFault,
+    request: tokio::task::JoinHandle<Result<tonic::Response<DeviceStreamResponse>, tonic::Status>>,
+    session: &mut SessionControlClient<tonic::transport::Channel>,
+    stream_id: &str,
+    token: String,
+    stats: &MediaCounts,
+) -> Result<Option<&'static str>> {
+    Ok(match fault {
+        StartupFault::EarlyRegistration => {
+            let response = timeout(Duration::from_secs(5), request)
+                .await???
+                .into_inner();
+            assert!(response.error.is_none(), "{:?}", response.error);
+            assert_eq!(response.stream_id, stream_id);
+            stats.startup_gate.notify_one();
+            timeout(Duration::from_secs(5), async {
+                while stats.packets.load(Ordering::Relaxed) == 0 {
+                    sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .context("fixture did not send RTP after the SIP answer")?;
+            let stopped = session
+                .stop_device_stream(StopDeviceStreamRequest {
+                    stream_id: stream_id.to_owned(),
+                    subscription_id: token,
+                    force: true,
+                    ..Default::default()
+                })
+                .await?
+                .into_inner();
+            assert!(stopped.error.is_none(), "{:?}", stopped.error);
+            None
+        }
+        StartupFault::AuthorizationExpired => {
+            let response = timeout(Duration::from_secs(12), request)
+                .await???
+                .into_inner();
+            assert_hold_rejected(&response);
+            let rejected_at = Instant::now();
+            timeout(Duration::from_secs(5), async {
+                while stats.byes.load(Ordering::Relaxed) == 0 {
+                    sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .context("expired startup authorization did not trigger immediate SIP BYE")?;
+            println!(
+                "GB28181 sent BYE {} ms after rejecting the expired hold",
+                rejected_at.elapsed().as_millis()
+            );
+            Some("analysis_hold_registration_failed")
+        }
+        StartupFault::Cancelled => {
+            request.abort();
+            assert!(request.await.unwrap_err().is_cancelled());
+            Some("stream_start_cancelled")
+        }
+        StartupFault::InvalidAnswer | StartupFault::ReceiveRemoved | StartupFault::InputTimeout => {
+            let response = timeout(Duration::from_secs(14), request)
+                .await???
+                .into_inner();
+            let error = response
+                .error
+                .context("faulty start unexpectedly succeeded")?;
+            if fault == StartupFault::InvalidAnswer {
+                assert!(error.message.contains("invalid device SDP answer"));
+                Some("start_commit_failed")
+            } else if fault == StartupFault::ReceiveRemoved {
+                assert!(
+                    error.message.contains("receive endpoint is stale"),
+                    "{}",
+                    error.message
+                );
+                Some("stream_transport_not_ready")
+            } else {
+                assert_eq!(
+                    error
+                        .metadata
+                        .get(gmv_nodec::error::META_GLOBAL_CODE)
+                        .map(String::as_str),
+                    Some("1210")
+                );
+                assert!(error.message.contains("未接收到监控推流"));
+                Some("stream_input_timeout")
+            }
+        }
+    })
+}
+
+async fn wait_start_cleanup(
+    db: &sqlx::SqlitePool,
+    guard: &Guard,
+    stats: &MediaCounts,
+    stream_id: &str,
+    expected_byes: usize,
+    fault: StartupFault,
+    expected_reason: Option<&str>,
+) -> Result<()> {
+    let reason = timeout(Duration::from_secs(22), async {
+        loop {
+            let dialog = sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT state, terminal_reason FROM gb28181_sip_dialog_session WHERE stream_id=?",
+            )
+            .bind(stream_id)
+            .fetch_one(db)
+            .await?;
+            if dialog.0 == "TERMINATED" && stats.byes.load(Ordering::Relaxed) == expected_byes {
+                return Ok::<_, anyhow::Error>(dialog.1);
+            }
+            ensure!(
+                dialog.0 != "ORPHAN",
+                "startup cleanup ended as orphan: {dialog:?}"
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("startup cleanup did not terminate the dialog for {fault:?}"))??;
+    if let Some(expected_reason) = expected_reason {
+        assert_eq!(reason.as_deref(), Some(expected_reason));
+    }
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let leases = guard.get("/api/v2/leases").await?;
+            let leases = leases.as_array().context("guard leases")?;
+            let terminal = leases.iter().any(|lease| {
+                lease["resource_id"] == stream_id
+                    && matches!(lease["state"].as_str(), Some("released" | "failed"))
+            });
+            if terminal {
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("startup lease was not reclaimed")??;
+    Ok(())
+}
+
+async fn wait_start_dialog(db: &sqlx::SqlitePool, state: &str) -> Result<(String, String)> {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(dialog) = sqlx::query_as::<_, (String, String)>(
+                "SELECT stream_id, ssrc FROM gb28181_sip_dialog_session WHERE state=?",
+            )
+            .bind(state)
+            .fetch_optional(db)
+            .await?
+            {
+                return Ok::<_, sqlx::Error>(dialog);
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .context("no SIP dialog at the startup checkpoint")?
+    .map_err(Into::into)
+}
+
 async fn await_gb_release(
     client: &Guard,
     stats: &MediaCounts,
@@ -154,7 +650,7 @@ async fn await_gb_release(
     timeout(Duration::from_secs(25), async {
         loop {
             let task = client.get(&format!("/api/v2/ai/tasks/{b_id}")).await?;
-            if stats.byes.load(Ordering::Relaxed) == 1
+            if stats.byes.load(Ordering::Relaxed) == stats.startup_faults.len() + 1
                 && task["resource_release"] == "released"
                 && task["state"] == "cancelled"
             {
@@ -503,14 +999,24 @@ async fn serve_device(port: u16, fixture: Arc<Program>, stats: Arc<MediaCounts>)
                     }
                     "SUBSCRIBE" => respond(&sip, remote, message, &format!("Contact: {contact}\r\nExpires: 3600\r\n"), "").await?,
                     "INVITE" => {
-                        stats.invites.fetch_add(1, Ordering::Relaxed);
+                        let invite_number = stats.invites.fetch_add(1, Ordering::Relaxed) + 1;
                         let port = message.lines().find_map(|line| line.strip_prefix("m=video "))
                             .and_then(|rest| rest.split_ascii_whitespace().next()).context("SDP media port")?.parse()?;
                         let ip: Ipv4Addr = message.lines().find_map(|line| line.strip_prefix("c=IN IP4 ")).context("SDP media IP")?.parse()?;
                         let ssrc: u32 = message.lines().find_map(|line| line.strip_prefix("y=")).context("SDP media SSRC")?.parse()?;
-                        let sdp = format!("v=0\r\no={DEVICE} 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 30000 RTP/AVP 96\r\na=sendonly\r\na=rtpmap:96 PS/90000\r\ny={ssrc:010}\r\n");
+                        let fault = stats.startup_faults.get(invite_number - 1).copied();
+                        if fault.is_some_and(StartupFault::early_registration) {
+                            stats.startup_gate.notified().await;
+                        }
+                        let answer_ssrc = if fault == Some(StartupFault::InvalidAnswer) { ssrc + 1 } else { ssrc };
+                        let sdp = format!("v=0\r\no={DEVICE} 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 30000 RTP/AVP 96\r\na=sendonly\r\na=rtpmap:96 PS/90000\r\ny={answer_ssrc:010}\r\n");
                         respond(&sip, remote, message, &format!("Contact: {contact}\r\nContent-Type: application/sdp\r\n"), &sdp).await?;
-                        media.spawn(send_program_video(fixture.clone(), SocketAddr::from((ip, port)), ssrc, stats.clone()));
+                        if matches!(fault, Some(StartupFault::EarlyRegistration | StartupFault::AuthorizationExpired)) {
+                            stats.startup_gate.notified().await;
+                        }
+                        if matches!(fault, Some(StartupFault::EarlyRegistration | StartupFault::AuthorizationExpired) | None) {
+                            media.spawn(send_program_video(fixture.clone(), SocketAddr::from((ip, port)), ssrc, stats.clone()));
+                        }
                     }
                     "BYE" => {
                         respond(&sip, remote, message, "", "").await?;

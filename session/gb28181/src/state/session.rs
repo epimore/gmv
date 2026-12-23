@@ -18,6 +18,7 @@ use base::once_cell::sync::Lazy;
 use base::tokio::sync::Mutex as AsyncMutex;
 use base::tokio::sync::Notify;
 use base::tokio::sync::mpsc::Sender;
+use base::tokio::sync::oneshot;
 use base::tokio::time::{Instant, timeout};
 use gmv_domain::info::media_info::MediaConfig;
 use gmv_domain::info::obj::BaseStreamInfo;
@@ -429,22 +430,6 @@ impl Cache {
                 .any(|broadcast| broadcast.ssrc == ssrc)
     }
 
-    pub fn stream_map_update_source(
-        stream_id: &str,
-        proxy_addr: String,
-        stream_node_name: String,
-    ) -> bool {
-        GENERAL_CACHE
-            .shared
-            .stream_map
-            .get_mut(stream_id)
-            .is_some_and(|mut stream| {
-                stream.proxy_addr = proxy_addr;
-                stream.stream_node_name = stream_node_name;
-                true
-            })
-    }
-
     pub fn stream_map_query_node(stream_id: &String) -> Option<(String, String)> {
         GENERAL_CACHE.shared.stream_map.get(stream_id).map(|item| {
             (
@@ -574,14 +559,6 @@ impl Cache {
             .stream_map
             .get(stream_id)
             .is_some_and(|stream| stream.is_closing())
-    }
-
-    pub fn stream_clear_guard_lease(stream_id: &str) -> Option<GuardLease> {
-        GENERAL_CACHE
-            .shared
-            .stream_map
-            .get_mut(stream_id)
-            .and_then(|mut stream| stream.guard_lease.take())
     }
 
     pub fn stream_close_begin(stream_id: &str, terminal_reason: &str) -> Option<StreamCloseStart> {
@@ -1478,32 +1455,45 @@ impl Cache {
         }
     }
 
-    pub fn insert_stream_wait(key: String, expire: Instant, tx: Sender<Option<BaseStreamInfo>>) {
-        Self::upsert_state(
-            key,
-            StateValue::Empty,
-            Some(expire),
-            Some(StateWaiter::Stream(tx)),
-        );
+    pub(crate) fn register_stream_wait(
+        stream_id: &str,
+        node: &str,
+        ssrc: u32,
+    ) -> Option<StreamInputWait> {
+        let Entry::Vacant(entry) = GENERAL_CACHE
+            .shared
+            .stream_input_waits
+            .entry(stream_id.into())
+        else {
+            return None;
+        };
+        let (sender, receiver) = oneshot::channel();
+        entry.insert(PendingStreamInput {
+            node: node.into(),
+            ssrc,
+            sender: Some(sender),
+        });
+        Some(StreamInputWait {
+            stream_id: stream_id.into(),
+            receiver,
+        })
     }
 
-    pub fn notify_stream_wait(key: &str, info: Option<BaseStreamInfo>) -> bool {
-        let guard = GENERAL_CACHE.shared.state.lock();
-        let sender = guard
-            .entities
-            .get(key)
-            .and_then(|entry| match &entry.waiter {
-                Some(StateWaiter::Stream(tx)) => Some(tx.clone()),
-                _ => None,
-            });
-        drop(guard);
-        match sender {
-            Some(tx) => {
-                let _ = tx.try_send(info);
-                true
-            }
-            None => false,
+    pub(crate) fn notify_stream_wait(info: BaseStreamInfo, ready: bool) -> bool {
+        let Some(mut pending) = GENERAL_CACHE
+            .shared
+            .stream_input_waits
+            .get_mut(&info.stream_id)
+        else {
+            return false;
+        };
+        if pending.ssrc != info.rtp_info.ssrc || pending.node != info.rtp_info.server_name {
+            return false;
         }
+        pending
+            .sender
+            .take()
+            .is_some_and(|sender| sender.send(ready.then_some(info)).is_ok())
     }
 
     pub fn insert_snapshot_wait(key: String, expire: Instant, tx: Sender<bool>) {
@@ -1583,6 +1573,7 @@ impl Cache {
                 state: Mutex::new(State {
                     entities: HashMap::new(),
                 }),
+                stream_input_waits: Default::default(),
                 stream_map: Default::default(),
                 broadcast_map: Default::default(),
                 catalog_subscriptions: Default::default(),
@@ -1655,7 +1646,6 @@ enum StateValue {
 }
 
 enum StateWaiter {
-    Stream(Sender<Option<BaseStreamInfo>>),
     Snapshot(Sender<bool>),
 }
 
@@ -1848,8 +1838,35 @@ struct DeviceTable {
     stream_profile_verified: bool,
 }
 
+struct PendingStreamInput {
+    node: String,
+    ssrc: u32,
+    sender: Option<oneshot::Sender<Option<BaseStreamInfo>>>,
+}
+
+pub(crate) struct StreamInputWait {
+    stream_id: String,
+    receiver: oneshot::Receiver<Option<BaseStreamInfo>>,
+}
+
+impl StreamInputWait {
+    pub(crate) async fn receive(mut self, budget: Duration) -> Option<BaseStreamInfo> {
+        timeout(budget, &mut self.receiver).await.ok()?.ok()?
+    }
+}
+
+impl Drop for StreamInputWait {
+    fn drop(&mut self) {
+        GENERAL_CACHE
+            .shared
+            .stream_input_waits
+            .remove(&self.stream_id);
+    }
+}
+
 struct Shared {
     state: Mutex<State>,
+    stream_input_waits: DashMap<String, PendingStreamInput>,
     stream_map: DashMap<String, StreamTable>,
     broadcast_map: DashMap<String, BroadcastSessionState>,
     catalog_subscriptions: DashMap<String, CatalogSubscriptionState>,
@@ -1871,15 +1888,8 @@ impl Shared {
             }
             if let Some(entry) = state.entities.remove(&key) {
                 let _ = entry.expire;
-                if let Some(waiter) = entry.waiter {
-                    match waiter {
-                        StateWaiter::Stream(tx) => {
-                            let _ = tx.try_send(None);
-                        }
-                        StateWaiter::Snapshot(tx) => {
-                            let _ = tx.try_send(false);
-                        }
-                    }
+                if let Some(StateWaiter::Snapshot(tx)) = entry.waiter {
+                    let _ = tx.try_send(false);
                 }
             }
         }
@@ -1902,6 +1912,115 @@ impl AccessMode {
             AccessMode::Down => "down",
             AccessMode::Broadcast => "broadcast",
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_input_wait_tests {
+    use super::*;
+    use gmv_domain::info::obj::RtpInfo;
+
+    fn registered(stream_id: &str, node: &str, ssrc: u32) -> BaseStreamInfo {
+        BaseStreamInfo::new(
+            RtpInfo::new(ssrc, None, node.into(), "http://stream".into()),
+            stream_id.into(),
+            0,
+        )
+    }
+
+    #[base::tokio::test(crate = "base::tokio")]
+    async fn registration_before_receive_is_delivered_once_to_the_matching_start() {
+        let id = "early-media-registration";
+        let wait = Cache::register_stream_wait(id, "stream-a", 101).unwrap();
+        assert!(Cache::register_stream_wait(id, "stream-a", 101).is_none());
+        assert!(!Cache::notify_stream_wait(
+            registered(id, "stream-b", 101),
+            true
+        ));
+        assert!(!Cache::notify_stream_wait(
+            registered(id, "stream-a", 102),
+            true
+        ));
+        assert!(Cache::notify_stream_wait(
+            registered(id, "stream-a", 101),
+            true
+        ));
+        assert!(!Cache::notify_stream_wait(
+            registered(id, "stream-a", 101),
+            true
+        ));
+        assert!(!Cache::notify_stream_wait(
+            registered(id, "stream-a", 101),
+            false
+        ));
+
+        let result = wait.receive(Duration::ZERO).await.unwrap();
+        assert_eq!(result.rtp_info.proxy_addr, "http://stream");
+        assert!(!Cache::notify_stream_wait(
+            registered(id, "stream-a", 101),
+            true
+        ));
+    }
+
+    #[base::tokio::test(crate = "base::tokio")]
+    async fn rejected_timed_out_and_cancelled_waits_discard_late_notifications() {
+        let rejected = "rejected-media-registration";
+        let wait = Cache::register_stream_wait(rejected, "stream-a", 101).unwrap();
+        assert!(Cache::notify_stream_wait(
+            registered(rejected, "stream-a", 101),
+            false
+        ));
+        assert!(wait.receive(Duration::ZERO).await.is_none());
+        assert!(!Cache::notify_stream_wait(
+            registered(rejected, "stream-a", 101),
+            true
+        ));
+
+        let timed_out = "timed-out-media-registration";
+        let wait = Cache::register_stream_wait(timed_out, "stream-a", 101).unwrap();
+        assert!(wait.receive(Duration::ZERO).await.is_none());
+        assert!(!Cache::notify_stream_wait(
+            registered(timed_out, "stream-a", 101),
+            true
+        ));
+
+        let failed = "failed-media-initialization";
+        let wait = Cache::register_stream_wait(failed, "stream-a", 101).unwrap();
+        assert!(Cache::notify_stream_wait(
+            registered(failed, "stream-a", 101),
+            true
+        ));
+        drop(wait);
+        assert!(!Cache::notify_stream_wait(
+            registered(failed, "stream-a", 101),
+            true
+        ));
+
+        let cancelled = "cancelled-media-registration";
+        let wait = Cache::register_stream_wait(cancelled, "stream-a", 101).unwrap();
+        let mut receive = Box::pin(wait.receive(Duration::from_secs(8)));
+        base::tokio::select! {
+            biased;
+            _ = &mut receive => panic!("waiting start completed before cancellation"),
+            () = std::future::ready(()) => {}
+        }
+        drop(receive);
+        assert!(!Cache::notify_stream_wait(
+            registered(cancelled, "stream-a", 101),
+            true
+        ));
+
+        let retry =
+            Cache::register_stream_wait("replacement-media-registration", "stream-a", 101).unwrap();
+        assert!(!Cache::notify_stream_wait(
+            registered(cancelled, "stream-a", 101),
+            true
+        ));
+        assert!(Cache::notify_stream_wait(
+            registered("replacement-media-registration", "stream-a", 101),
+            true
+        ));
+        assert!(retry.receive(Duration::ZERO).await.is_some());
     }
 }
 

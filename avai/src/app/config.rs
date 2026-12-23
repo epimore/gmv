@@ -75,6 +75,8 @@ pub(super) struct ServerConf {
     pub(super) allowed_internal_hosts: Vec<String>,
     #[serde(default)]
     pub(super) analysis: Option<gmv_nodec::frame_transport::Config>,
+    #[serde(default = "encoded_hevc_enabled")]
+    pub(super) encoded_hevc_enabled: bool,
     #[serde(default)]
     pub(super) management_socket: Option<PathBuf>,
     #[serde(default = "default_management_component_id")]
@@ -429,4 +431,8 @@ pub(super) fn validate_feedback_root(
         }
     }
     Ok(feedback)
+}
+
+fn encoded_hevc_enabled() -> bool {
+    true
 }

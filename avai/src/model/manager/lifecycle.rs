@@ -235,6 +235,34 @@ impl ModelManager {
         Ok(())
     }
 
+    pub(crate) fn reserved_video_memory(&self) -> u64 {
+        self.video_memory.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn reserve_video_memory(
+        &self,
+        bytes: u64,
+    ) -> ModelResult<super::super::VideoMemoryReservation> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let (_, available) = super::super::host_memory().ok_or_else(|| {
+            ModelError::new(
+                "video_memory_unverified",
+                "AVAI could not determine process memory headroom",
+            )
+        })?;
+        if bytes > available.saturating_sub(self.reserved_video_memory()) {
+            return Err(ModelError::new(
+                "video_execution_capacity",
+                "AVAI temporal memory capacity is exhausted",
+            ));
+        }
+        self.video_memory.fetch_add(bytes, Ordering::AcqRel);
+        Ok(super::VideoMemoryReservation {
+            memory: self.video_memory.clone(),
+            bytes,
+        })
+    }
+
     pub(super) async fn ensure_budget(&self, model: &InstalledModel) -> ModelResult<()> {
         let loaded = self.loaded.lock().await;
         let memory_mb = loaded
@@ -245,7 +273,10 @@ impl ModelManager {
             .values()
             .map(|loaded| loaded.model.resources.vram_mb)
             .sum::<u64>();
-        if loaded.len() >= self.config.max_loaded_models
+        if super::super::host_memory().is_none_or(|(_, available)| {
+            model.resources.memory_mb.saturating_mul(1024 * 1024)
+                > available.saturating_sub(self.reserved_video_memory())
+        }) || loaded.len() >= self.config.max_loaded_models
             || memory_mb.saturating_add(model.resources.memory_mb) > self.config.max_memory_mb
             || vram_mb.saturating_add(model.resources.vram_mb) > self.config.max_vram_mb
         {
@@ -266,6 +297,7 @@ pub(super) fn classify_load_failure(error: &ModelError) -> LoadFailureEvidence {
         | "model_runtime_protocol_mismatch"
         | "model_runtime_protocol_violation"
         | "model_runtime_stale_handle"
+        | "model_runtime_budget_exceeded"
         | "model_runtime_busy"
         | "model_runtime_deadline_exceeded"
         | "model_runtime_cancelled"

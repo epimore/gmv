@@ -1,11 +1,11 @@
 use std::{fmt::Write as _, path::Path};
 
-use avai::model::{ModelPackageManifest, model_package_signing_payload};
 use base::{
     base64::Engine,
     sha2::{Digest, Sha256},
 };
 use ed25519_dalek::{Signer, SigningKey};
+use gmv_model_package::{ModelPackageManifest, model_package_signing_payload};
 
 pub fn public_key() -> Vec<u8> {
     SigningKey::from_bytes(&[7; 32])

@@ -42,6 +42,10 @@ impl GmvCenterAgentTopics {
         self.upstream("model-actual")
     }
 
+    pub fn execution_environment(&self) -> String {
+        self.upstream("execution-environment")
+    }
+
     pub fn feedback(&self) -> String {
         self.upstream("feedback")
     }

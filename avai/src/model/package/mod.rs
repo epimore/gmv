@@ -563,138 +563,33 @@ pub(crate) fn validate_execution_contract(
     limits: &ExecutionLimits,
     resource_memory_mb: u64,
 ) -> ModelResult<()> {
-    let input = &execution.input;
-    gmv_model_package::validate_temporal_execution(execution)
-        .map_err(|error| ModelError::new(error.code, error.message))?;
-    let image_contract = execution.version == 1
-        && input.kind == "encoded_image_tensor_v1"
-        && input.tensor.layout == "nchw"
-        && matches!(input.tensor.shape.as_slice(), [1, 3, height, width] if *height > 0 && *width > 0);
-    if (!image_contract && input.temporal.is_none())
-        || input.accepted_media_types.is_empty()
-        || input.max_bytes == 0
-        || input.max_width == 0
-        || input.max_height == 0
-        || input.tensor.name.trim().is_empty()
-        || input.tensor.dtype != "f32"
-        || input.preprocess.resize != "exact"
-        || input.preprocess.interpolation != "bilinear"
-        || input.preprocess.color != "rgb"
-        || !input.preprocess.scale.is_finite()
-        || input.preprocess.mean.iter().any(|value| !value.is_finite())
-        || input
-            .preprocess
-            .std
-            .iter()
-            .any(|value| !value.is_finite() || *value == 0.0)
-        || execution.outputs.is_empty()
-        || execution.postprocess.kind != "tensor_json_v1"
-    {
-        return Err(ModelError::new(
-            "invalid_model_execution_contract",
-            "execution contract v1 contains unsupported or invalid values",
-        ));
-    }
-    let supported_media = ["image/jpeg", "image/png", "image/webp"];
-    if image_contract
-        && input
-            .accepted_media_types
-            .iter()
-            .any(|media| !supported_media.contains(&media.as_str()))
-    {
-        return Err(ModelError::new(
-            "invalid_model_execution_contract",
-            "execution contract declares an unsupported encoded image media type",
-        ));
-    }
-    let input_elements = checked_element_count(&input.tensor.shape)?;
-    let input_bytes = input_elements
-        .checked_mul(std::mem::size_of::<f32>())
-        .ok_or_else(|| {
-            ModelError::new(
-                "model_execution_resource_limit_exceeded",
-                "input tensor byte count overflows this platform",
-            )
-        })?;
-    if input_elements > limits.max_input_elements || input_bytes > limits.max_input_bytes {
+    let requirements =
+        gmv_model_package::tensor_execution_requirements(execution, resource_memory_mb)
+            .map_err(|error| ModelError::new(error.code, error.message))?;
+    let limits = limits.tensor_execution_limits(usize::MAX);
+    if let Some(reason) = limits.exceeded_by(requirements) {
         return Err(ModelError::new(
             "model_execution_resource_limit_exceeded",
-            "input tensor exceeds configured element or byte limits",
-        ));
-    }
-    if execution.outputs.len() > limits.max_output_tensors {
-        return Err(ModelError::new(
-            "model_execution_resource_limit_exceeded",
-            "output tensor count exceeds the configured limit",
-        ));
-    }
-    let mut output_names = HashSet::new();
-    let mut output_elements = 0_usize;
-    for output in &execution.outputs {
-        if output.name.trim().is_empty()
-            || !output_names.insert(&output.name)
-            || output.dtype != "f32"
-            || !output.layout.is_empty()
-        {
-            return Err(ModelError::new(
-                "invalid_model_execution_contract",
-                "execution output contract is unsupported or duplicated",
-            ));
-        }
-        output_elements = output_elements
-            .checked_add(checked_element_count(&output.shape)?)
-            .ok_or_else(|| {
-                ModelError::new(
-                    "model_execution_resource_limit_exceeded",
-                    "aggregate output element count overflows this platform",
-                )
-            })?;
-    }
-    let output_bytes = output_elements
-        .checked_mul(std::mem::size_of::<f32>())
-        .ok_or_else(|| {
-            ModelError::new(
-                "model_execution_resource_limit_exceeded",
-                "aggregate output byte count overflows this platform",
-            )
-        })?;
-    let contract_bytes = input_bytes.checked_add(output_bytes).ok_or_else(|| {
-        ModelError::new(
-            "model_execution_resource_limit_exceeded",
-            "aggregate tensor byte count overflows this platform",
-        )
-    })?;
-    let resource_bytes = usize::try_from(resource_memory_mb)
-        .ok()
-        .and_then(|memory| memory.checked_mul(1024 * 1024))
-        .ok_or_else(|| {
-            ModelError::new(
-                "model_execution_resource_limit_exceeded",
-                "declared model memory does not fit this platform",
-            )
-        })?;
-    let total_bytes = if let Some(temporal) = &input.temporal {
-        let frame_bytes = u64::from(input.max_width)
-            .checked_mul(u64::from(input.max_height))
-            .and_then(|pixels| pixels.checked_mul(3))
-            .filter(|bytes| *bytes <= input.max_bytes)
-            .and_then(|bytes| bytes.checked_mul(u64::from(temporal.window_frames)))
-            .and_then(|bytes| usize::try_from(bytes).ok())
-            .and_then(|bytes| contract_bytes.checked_add(bytes));
-        frame_bytes.unwrap_or(usize::MAX)
-    } else {
-        contract_bytes
-    };
-    if output_elements > limits.max_output_elements
-        || output_bytes > limits.max_output_bytes
-        || total_bytes > resource_bytes
-    {
-        return Err(ModelError::new(
-            "model_execution_resource_limit_exceeded",
-            "output tensors exceed configured or declared resource limits",
+            reason,
         ));
     }
     Ok(())
+}
+
+impl ExecutionLimits {
+    pub(crate) fn tensor_execution_limits(
+        self,
+        max_result_bytes: usize,
+    ) -> gmv_model_package::TensorExecutionRequirements {
+        gmv_model_package::TensorExecutionRequirements {
+            input_elements: self.max_input_elements as u64,
+            input_bytes: self.max_input_bytes as u64,
+            output_tensors: self.max_output_tensors as u64,
+            output_elements: self.max_output_elements as u64,
+            output_bytes: self.max_output_bytes as u64,
+            result_pre_serialization_bytes: max_result_bytes as u64,
+        }
+    }
 }
 
 pub(crate) fn checked_element_count(shape: &[u64]) -> ModelResult<usize> {

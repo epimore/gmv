@@ -32,6 +32,7 @@ const MAX_REDIRECTS: usize = 3;
 #[derive(Debug, Clone)]
 pub struct SourcePolicy {
     pub analysis: Option<gmv_nodec::frame_transport::Config>,
+    pub encoded_hevc_enabled: bool,
     pub max_image_bytes: usize,
     pub request_timeout: Duration,
     pub allow_private_image_urls: bool,
@@ -44,6 +45,7 @@ impl Default for SourcePolicy {
     fn default() -> Self {
         Self {
             analysis: None,
+            encoded_hevc_enabled: true,
             max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             request_timeout: Duration::from_secs(10),
             allow_private_image_urls: false,

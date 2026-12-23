@@ -297,6 +297,18 @@ async fn native_onnx_cpu_acceptance_and_cooperative_termination() {
     .unwrap();
     assert_eq!(provider.descriptor().runtime, "onnx-cpu");
     assert_eq!(provider.descriptor().version, "1.28.0");
+    if std::env::var_os("AVAI_TEST_CPU_ONLY_CUDA_REJECTION").is_some() {
+        let cuda = ort::ep::CUDA::default().build().error_on_failure();
+        let builder = ort::session::Session::builder().unwrap();
+        let failure = match builder.with_execution_providers([cuda]) {
+            Err(error) => error.code(),
+            Ok(mut builder) => builder
+                .commit_from_memory(include_bytes!("fixtures/onnx_cpu/model.onnx"))
+                .expect_err("CPU-only ORT must reject explicit CUDA registration")
+                .code(),
+        };
+        println!("CUDA registration rejected by real ONNX Runtime: {failure:?}");
+    }
 
     let root = TestRoot::new("acceptance");
     let package_root = root.0.join("good");
@@ -729,6 +741,32 @@ async fn native_onnx_cpu_acceptance_and_cooperative_termination() {
     assert_eq!(
         task_b.typed_result.unwrap().actual_model.unwrap().revision,
         "b"
+    );
+    let health_oracle = revision_b.installed_path.join("tests/expected.json");
+    let expected = std::fs::read(&health_oracle).unwrap();
+    std::fs::write(&health_oracle, br#"{"outputs":[]}"#).unwrap();
+    restarted.refresh_active_health().await;
+    assert!(
+        !tasks
+            .capabilities()
+            .await
+            .contains(&"tensor.test".to_string())
+    );
+    assert!(restarted.capture("tensor.test").await.is_err());
+    std::fs::write(&health_oracle, expected).unwrap();
+    restarted.refresh_active_health().await;
+    assert!(
+        tasks
+            .capabilities()
+            .await
+            .contains(&"tensor.test".to_string())
+    );
+    assert_eq!(
+        restarted.capture("tensor.test").await.unwrap().identity(),
+        &revision_b.identity
+    );
+    println!(
+        "real ONNX invalid health oracle withdrew active capability; signed oracle restored the same active revision"
     );
     assert_eq!(
         restarted.retire_previous("tensor.test", 16).await.unwrap(),

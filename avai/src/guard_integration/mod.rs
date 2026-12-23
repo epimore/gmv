@@ -204,7 +204,10 @@ impl AvaiControl for AvaiControlRpc {
         let response = QueryCapabilitiesResponse {
             image_inputs: self.tasks.provider.image_inputs(&capabilities).await,
             video_inputs: if self.tasks.video_enabled {
-                self.tasks.provider.video_inputs(&capabilities).await
+                self.tasks
+                    .provider
+                    .video_inputs(&capabilities, &self.tasks.encoded_codecs)
+                    .await
             } else {
                 Vec::new()
             },

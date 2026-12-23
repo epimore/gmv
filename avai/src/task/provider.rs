@@ -24,7 +24,7 @@ pub(super) struct ProviderManifest {
 
 pub(crate) struct ProviderRegistry {
     providers: Vec<Arc<dyn ImageInferenceProvider>>,
-    model_manager: Option<ModelManager>,
+    pub(super) model_manager: Option<ModelManager>,
     max_result_bytes: usize,
 }
 
@@ -57,6 +57,7 @@ impl ProviderRegistry {
     pub(crate) async fn video_inputs(
         &self,
         capabilities: &[String],
+        encoded_codecs: &[i32],
     ) -> Vec<gmv_protocol::avai::v1::VideoInputContract> {
         use gmv_model_package::TemporalInputMode;
         use gmv_protocol::{avai::v1::VideoInputContract, stream::v1::VideoInputMode};
@@ -78,6 +79,10 @@ impl ProviderRegistry {
                         modes: temporal
                             .modes
                             .iter()
+                            .filter(|mode| {
+                                !encoded_codecs.is_empty()
+                                    || **mode != TemporalInputMode::EncodedAccessUnits
+                            })
                             .map(|mode| match mode {
                                 TemporalInputMode::EncodedAccessUnits => {
                                     VideoInputMode::EncodedAccessUnits as i32
@@ -91,6 +96,14 @@ impl ProviderRegistry {
                         max_width: input.max_width,
                         max_height: input.max_height,
                         frames_per_second: temporal.frames_per_second,
+                        encoded_codecs: if temporal
+                            .modes
+                            .contains(&TemporalInputMode::EncodedAccessUnits)
+                        {
+                            encoded_codecs.to_vec()
+                        } else {
+                            Vec::new()
+                        },
                     });
                 }
             }

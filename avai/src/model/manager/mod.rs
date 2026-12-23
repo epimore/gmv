@@ -98,6 +98,7 @@ pub struct ModelManager {
     slots: Arc<RwLock<HashMap<String, CapabilitySlot>>>,
     next_generation: Arc<AtomicU64>,
     lifecycle: Arc<Mutex<()>>,
+    video_memory: Arc<AtomicU64>,
     runtime_cancellation: CancellationToken,
     observability: Arc<Observability>,
 }
@@ -127,6 +128,17 @@ struct CapabilitySlot {
     unhealthy: bool,
     active: Option<Arc<ModelGeneration>>,
     previous: Option<Arc<ModelGeneration>>,
+}
+
+pub(crate) struct VideoMemoryReservation {
+    memory: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Drop for VideoMemoryReservation {
+    fn drop(&mut self) {
+        self.memory.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
 }
 
 pub struct ActiveModel {
@@ -195,6 +207,7 @@ impl ModelManager {
             slots: Arc::new(RwLock::new(HashMap::new())),
             next_generation: Arc::new(AtomicU64::new(next_generation)),
             lifecycle: Arc::new(Mutex::new(())),
+            video_memory: Arc::new(AtomicU64::new(0)),
             runtime_cancellation,
             observability,
         };

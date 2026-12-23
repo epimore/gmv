@@ -92,6 +92,7 @@ message VideoInputContract {
   uint32 max_width = 5;
   uint32 max_height = 6;
   uint32 frames_per_second = 7;
+  repeated gmv.stream.v1.VideoCodec encoded_codecs = 8;
 }
 
 message QueryCapabilitiesResponse {
