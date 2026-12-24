@@ -24,6 +24,7 @@ pub struct WebServerConfig {
     pub allowed_origins: Vec<String>,
     pub ui_dist_dir: PathBuf,
     pub onvif_catalog: Option<crate::api::v2::http::onvif::OnvifCatalogConfig>,
+    pub(crate) rtc: Option<crate::api::v2::http::rtc::Dispatch>,
     pub analysis: Option<gmv_nodec::frame_transport::Config>,
     pub tls: Option<WebTlsConfig>,
     pub media_https_http2_verified: bool,
@@ -44,6 +45,7 @@ impl WebServerConfig {
             allowed_origins: http.origins(),
             ui_dist_dir: http.ui_dist_dir.clone(),
             onvif_catalog: http.onvif_catalog.clone(),
+            rtc: http.rtc.as_ref().map(|cfg| cfg.dispatch()).transpose()?,
             analysis: http.analysis.clone(),
             tls: http.tls.enabled.then(|| WebTlsConfig {
                 certificate_path: http.tls.certificate_path.clone(),
@@ -137,6 +139,11 @@ pub async fn serve(
     } else {
         app
     };
+    let app = if let Some(rtc) = &config.rtc {
+        app.layer(axum::Extension(rtc.clone()))
+    } else {
+        app
+    };
     let app = if let Some(analysis) = &config.analysis {
         let catalog = config
             .onvif_catalog
@@ -189,6 +196,7 @@ mod tests {
             allowed_origins: vec!["http://127.0.0.1:8080".to_string()],
             ui_dist_dir: PathBuf::from("guard/ui/dist"),
             onvif_catalog: None,
+            rtc: None,
             analysis: None,
             tls: tls.then(|| WebTlsConfig {
                 certificate_path: PathBuf::from("server.pem"),

@@ -8,6 +8,7 @@ pub mod guard_integration;
 pub mod io;
 mod media;
 mod onvif;
+mod rtc;
 pub mod state;
 
 fn main() {

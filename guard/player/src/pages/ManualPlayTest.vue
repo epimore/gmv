@@ -89,7 +89,7 @@ const cells = ref<GmvGridCell[]>(
 
 const form = reactive({
   url: '',
-  protocol: 'flv' as GmvProtocol,
+  protocol: 'flv' as Exclude<GmvProtocol, 'webrtc'>,
   codec: 'h264' as GmvCodec,
   mimeCodec: 'video/mp4; codecs="avc1.42E01E, mp4a.40.2"',
   poster: '',

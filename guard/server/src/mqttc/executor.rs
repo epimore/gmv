@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::api::v2::control::{
     BroadcastOperationOptions, BroadcastTargetOptions, BusinessControl, DeviceStreamOptions,
 };
+use crate::api::v2::http::rtc::{Dispatch, Signal};
 use crate::api::v2::http::{
     GbChannelRequest, GbDeviceRequest, LeaseResponse, NodeResponse, ai_task_summaries,
     cloud_recording_summary, gb_channel_image_response, gb_channel_records_response,
@@ -23,7 +24,7 @@ use crate::outbox::OutboxRepository;
 use crate::store::InMemoryGuardStore;
 use crate::store::model::{INTEGRATION_PLAYBACK_MAX_RENEWALS, INTEGRATION_PLAYBACK_TOKEN_TTL_MS};
 use crate::store::model::{OutboxDestinationKind, OutboxRecord, OutboxState};
-use crate::store::persistent::IntegrationRepository;
+use crate::store::persistent::{CommandRepository, IntegrationRepository};
 
 #[derive(Debug, Clone)]
 pub struct MqttCommandExecutor {
@@ -37,6 +38,7 @@ pub struct MqttCommandExecutor {
     media_https_http2_verified: bool,
     onvif: Option<crate::api::v2::http::onvif::CatalogConnection>,
     analysis: Option<crate::api::v2::control::VideoDispatch>,
+    rtc: Option<(Dispatch, CommandRepository)>,
 }
 
 impl MqttCommandExecutor {
@@ -52,6 +54,113 @@ impl MqttCommandExecutor {
             media_https_http2_verified: false,
             onvif: None,
             analysis: None,
+            rtc: None,
+        }
+    }
+
+    pub(crate) fn with_rtc(mut self, dispatch: Option<Dispatch>, repo: CommandRepository) -> Self {
+        self.rtc = dispatch.map(|d| (d, repo));
+        self
+    }
+
+    pub(super) fn rtc_enabled(&self) -> bool {
+        self.rtc.is_some()
+    }
+
+    pub(super) async fn signal(
+        &self,
+        integrations: &IntegrationRepository,
+        publisher: &super::MqttPublisher,
+        topic: &str,
+        bytes: &[u8],
+    ) {
+        use base::serde_json::{from_slice, from_value, json, to_vec};
+        let Some((dispatch, repo)) = &self.rtc else {
+            return;
+        };
+        let Some(base) = topic.strip_suffix("/rtc") else {
+            return;
+        };
+        let Ok(cmd) = from_slice::<super::MqttCommand>(bytes) else {
+            return;
+        };
+        let now = now_ms();
+        if cmd.action != "stream.output.signal"
+            || cmd.issued_at_ms > now
+            || cmd.expires_at_ms <= now
+            || cmd.expires_at_ms.saturating_sub(cmd.issued_at_ms) > 30000
+            || uuid::Uuid::parse_str(&cmd.command_id).is_err()
+        {
+            return;
+        }
+        let Ok(r) = from_value::<Signal>(cmd.payload) else {
+            return;
+        };
+        if r.peer_id != cmd.target || uuid::Uuid::parse_str(&r.peer_id).is_err() {
+            return;
+        }
+        let Ok(config) = integrations
+            .authorize_mqtt_command(base, &cmd.integration_id, "stream.start", now)
+            .await
+        else {
+            return;
+        };
+        if integrations
+            .authorize_mqtt_command(base, &cmd.integration_id, "stream.output.create", now)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let digest = hex::encode(Sha256::digest(bytes));
+        let key = format!(
+            "rtc:{}",
+            hex::encode(Sha256::digest(format!(
+                "{}\n{}",
+                cmd.integration_id, cmd.command_id
+            )))
+        );
+        // Only the digest is durable. Stream revalidates the peer on every duplicate.
+        if repo
+            .claim_http(
+                &key,
+                &cmd.integration_id,
+                &key,
+                &cmd.action,
+                &digest,
+                cmd.expires_at_ms,
+                now,
+            )
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if now_ms() >= cmd.expires_at_ms {
+            return;
+        }
+        let result = dispatch
+            .mqtt(
+                self.store.clone(),
+                self.onvif.clone(),
+                &cmd.integration_id,
+                r,
+            )
+            .await;
+        let status = if result.is_ok() { 200 } else { 403 };
+        let _ = repo.complete_http(&key, status, b"{}", now_ms()).await;
+        if now_ms() >= cmd.expires_at_ms {
+            return;
+        }
+        let response = json!({"command_id":cmd.command_id, "expires_at_ms":cmd.expires_at_ms,
+            "result":result.ok(), "status":status});
+        if let Ok(bytes) = to_vec(&response) {
+            let _ = publisher
+                .publish(
+                    &format!("{}/rtc/{}", config.result_topic, cmd.target),
+                    &bytes,
+                )
+                .await;
         }
     }
 
@@ -152,15 +261,27 @@ impl MqttCommandExecutor {
                     let device_id = payload_string(&command.payload, "device_id")
                         .unwrap_or_else(|| command.target.clone());
                     let channel_id = required_payload_string(&command.payload, "channel_id")?;
-                    self.control
+                    let mut options = device_stream_options(&command.payload);
+                    let rtc = self
+                        .rtc
+                        .as_ref()
+                        .filter(|_| !command.integration_id.is_empty() && options.token.is_empty());
+                    if rtc.is_some() {
+                        options.token = uuid::Uuid::new_v4().to_string();
+                    }
+                    let stream = self
+                        .control
                         .start_live_with_options(
                             &command.command_id,
                             &device_id,
                             &channel_id,
-                            device_stream_options(&command.payload),
+                            options,
                         )
-                        .await
-                        .and_then(command_result_value)
+                        .await?;
+                    if let Some((dispatch, _)) = rtc {
+                        dispatch.bind_mqtt(&stream, requested_by, now_ms());
+                    }
+                    command_result_value(stream)
                 }
                 CommandAction::StreamStop => self
                     .control
@@ -433,10 +554,16 @@ impl MqttCommandExecutor {
             "stream.release" => {
                 let stream_id = command_target_or_payload(command, "stream_id")?;
                 let subscription_id = required_payload_string(&command.payload, "subscription_id")?;
-                self.control
+                let result = self
+                    .control
                     .release_stream(&command.command_id, &stream_id, &subscription_id)
-                    .await
-                    .and_then(command_result_value)
+                    .await?;
+                self.store
+                    .revoke_playback_tickets_for_subscription(&stream_id, &subscription_id);
+                if let Some((dispatch, _)) = &self.rtc {
+                    dispatch.unbind_mqtt(&stream_id, &subscription_id);
+                }
+                command_result_value(result)
             }
             "stream.speed.set" => {
                 let stream_id = command_target_or_payload(command, "stream_id")?;

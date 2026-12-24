@@ -149,6 +149,7 @@ fn classify_read_frame(
 
 pub struct MediaContext {
     analysis: Option<crate::analysis::Producer>,
+    rtc: Option<crate::rtc::Producer>,
     pull_clock: Option<PullClock>,
     pub ssrc: u32,
     pub stream_id: Option<Arc<str>>,
@@ -371,6 +372,7 @@ impl MediaContext {
         let converter = stream_config.converter;
 
         let context = MediaContext {
+            rtc: crate::rtc::Producer::attach(ssrc),
             analysis: Register::stream_id_by_ssrc(ssrc).and_then(|id| {
                 crate::analysis::Producer::attach(&id, ssrc, demuxer_context.read_control.clone())
             }),
@@ -924,6 +926,14 @@ impl MediaContext {
             } else {
                 None
             };
+            if media_type.is_some()
+                && let Some(rtc) = &mut self.rtc
+            {
+                let track = &**(*self.demuxer_context.avio.fmt_ctx)
+                    .streams
+                    .add(pkt.stream_index as usize);
+                rtc.observe(pkt, &*track.codecpar, master_clock_us);
+            }
             let is_video = media_type == Some(AVMediaType_AVMEDIA_TYPE_VIDEO);
             let codec_handles_packet = self
                 .codec_context

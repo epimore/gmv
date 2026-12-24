@@ -37,6 +37,7 @@ pub enum RtpInterruptReason {
 
 pub(crate) struct PullTimeline {
     entries: parking_lot::Mutex<VecDeque<u32>>,
+    pub(crate) first_timestamp: std::sync::OnceLock<u32>,
     pub(crate) parameter_sets: Bytes,
     pub(crate) frame_ticks: i64,
     pub(crate) cancel: CancellationToken,
@@ -48,6 +49,7 @@ impl PullTimeline {
     pub(crate) fn new(parameter_sets: Bytes, frame_ticks: i64, cancel: CancellationToken) -> Self {
         Self {
             entries: parking_lot::Mutex::default(),
+            first_timestamp: Default::default(),
             parameter_sets,
             frame_ticks,
             cancel,
@@ -471,6 +473,7 @@ impl RtpPacketBuffer {
                     if let Some(timestamp) = self.au_timestamp {
                         let mut entries = timeline.entries.lock();
                         if entries.len() < 8192 {
+                            timeline.first_timestamp.get_or_init(|| timestamp);
                             entries.push_back(timestamp);
                         } else {
                             self.wait_keyframe = true;

@@ -1,3 +1,4 @@
+import type { GmvRtcSession, RtcProgress, RtcReply } from 'gmv-player';
 export type Role = 'viewer' | 'operator' | 'admin';
 export interface SessionInfo { username: string; role: Role; nickname: string; csrf_token: string; expires_at_ms: number }
 export interface ApiErrorPayload { code?: string; message?: string; user_message?: string; operation_id?: string; trace_id?: string; retryable?: boolean; details?: Record<string, string> }
@@ -257,6 +258,80 @@ export const renewOnvifPreview = (node: string, id: string, openOutput: boolean)
 export const stopOnvifPreview = (node: string, id: string) => request<OnvifLiveReply>(
   onvifPath(node) + '/live/' + encodeURIComponent(id) + '/stop', { method: 'POST', keepalive: true },
 );
+export interface RtcObservation {
+  at: number; policy: 'AUTO' | 'DIRECT_ONLY'; generation: number; connected: boolean; closed: boolean; video: number; audio: number; audio_codec: string; audio_clock: string; player: RtcProgress[];
+}
+export interface RtcOutputView {
+  player_at: number | null;
+  reconciled_at: number | null;
+  transport: Array<{
+    sequence: number; at: number; generation: number; topic: string;
+    rtt_ms: number | null; loss_per_mille: number | null; media_bytes: number;
+  }>;
+  history: RtcObservation[];
+  history_gap: boolean;
+  current: { at: number; generation: number; input_generation: number; connected: boolean; video: number; audio: number; event_sequence?: number } | null;
+}
+export const getRtcObservations = (stream: string) =>
+  request<RtcOutputView[]>('/rtc/observations/' + encodeURIComponent(stream), { cache: 'no-store' }, true, 3000);
+
+export function createRtcSession(
+  stream_id: string, subscription_id: string, session_node_id?: string, progress?: GmvRtcSession['progress'],
+): GmvRtcSession {
+  const peerId = crypto.randomUUID();
+  const progressEvents: RtcProgress[] = [];
+  const drain = () => progressEvents.splice(0).filter((event) => event.negotiation === negotiation);
+  let outputId = '';
+  let negotiation = 1;
+  let lastSequence = 0;
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await request<RtcReply>('/rtc', {
+      method: 'POST', keepalive: true,
+      body: JSON.stringify({
+        stream_id, subscription_id, session_node_id: session_node_id ?? '', peer_id: peerId,
+        policy: 'AUTO', output_id: outputId, negotiation, sequence: ++lastSequence, action: 'close', progress: drain(),
+      }),
+    }, false, 2500);
+  };
+  return {
+    peerId, close, policy: 'AUTO',
+    progress(event) {
+      if (closed) return;
+      const previous = progressEvents.at(-1);
+      if (previous?.phase === event.phase && previous.path === event.path && previous.negotiation === event.negotiation) progressEvents.pop();
+      progressEvents.push(event);
+      if (progressEvents.length > 16) progressEvents.shift();
+      progress?.(event);
+    },
+    signal(message) {
+      if (closed) return Promise.reject(new Error('WebRTC 会话已关闭'));
+      negotiation = message.negotiation;
+      const binding = {
+        stream_id, subscription_id, session_node_id: session_node_id ?? '', peer_id: peerId,
+        policy: message.policy, output_id: message.output_id || outputId,
+      };
+      if (message.action === 'answer') {
+        const query = new URLSearchParams({ ...binding, negotiation: String(negotiation) });
+        return request<RtcReply>('/rtc/answer?' + query, { cache: 'no-store' }, true, 5000).then((reply) => {
+          if (reply.output_id) outputId = reply.output_id;
+          return reply;
+        });
+      }
+      lastSequence = Math.max(lastSequence, message.sequence);
+      return request<RtcReply>('/rtc', {
+        method: 'POST', keepalive: message.action === 'close',
+        body: JSON.stringify({ ...binding, negotiation, sequence: message.sequence, action: message.action, offer: message.offer, progress: message.action === 'renew' ? drain() : undefined }),
+      }, true, 5000).then((reply) => {
+        if (reply.output_id) outputId = reply.output_id;
+        return reply;
+      });
+    },
+  };
+}
+
 export function pollEvents(afterId?: string, limit = 100, minPriority?: number, topicPrefix?: string): Promise<EventPage> { const query = new URLSearchParams({ limit: String(limit) }); if (afterId) query.set('after_id', afterId); if (minPriority) query.set('min_priority', String(minPriority)); if (topicPrefix) query.set('topic_prefix', topicPrefix); return request<EventPage>('/events?' + query); }
 export const listLeases = () => request<LeaseInfo[]>('/leases');
 export const listOutbox = (limit = 100) => request<OutboxInfo[]>('/integrations/outbox?limit=' + limit);

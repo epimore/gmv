@@ -20,8 +20,9 @@ use gmv_domain::info::{
     output::{DashFmp4Output, OutputKind},
 };
 use gmv_protocol::session::onvif::v1::{
-    BindVideoTrackRequest, DigestAlgorithm, DigestChallenge, DigestRequest, LiveState, PullBinding,
-    PullConnection, PullObservation, RtspMethod, pull_authority_client::PullAuthorityClient,
+    BindListenTrackRequest, BindVideoTrackRequest, DigestAlgorithm, DigestChallenge, DigestRequest,
+    LiveState, PullBinding, PullConnection, PullObservation, RtspMethod,
+    pull_authority_client::PullAuthorityClient,
 };
 use rtsp_types::{
     self as rtsp, HeaderName, Message, Method, Response, StatusCode, Version, headers,
@@ -323,6 +324,59 @@ impl Connection {
         ))
     }
 
+    async fn listen(
+        &mut self,
+        sdp: &sdp_types::Session,
+        base: &str,
+    ) -> Result<Option<super::listen::Track>, Status> {
+        if Register::get_server_conf().rtc.is_none() {
+            return Ok(None);
+        }
+        let Some((control, track)) = super::listen::select(sdp) else {
+            return Ok(None);
+        };
+        let Ok(approved) = self
+            .authority
+            .bind_listen_track(BindListenTrackRequest {
+                connection: Some(self.grant.clone()),
+                content_base: base.to_owned(),
+                audio_control: control.to_owned(),
+            })
+            .await
+        else {
+            return Ok(None);
+        };
+        let Ok(uri) = Url::parse(&approved.into_inner().uri) else {
+            return Ok(None);
+        };
+        let reply = self
+            .exchange(
+                Method::Setup,
+                &uri,
+                &[(headers::TRANSPORT, "RTP/AVP/TCP;unicast;interleaved=2-3")],
+            )
+            .await?;
+        let transport = header(&reply, &headers::TRANSPORT);
+        let session = header(&reply, &headers::SESSION)
+            .split(';')
+            .next()
+            .map(str::trim);
+        let mut parts = transport.split(';').map(str::trim);
+        if reply.status() != StatusCode::Ok
+            || session != self.session.as_deref()
+            || !parts
+                .next()
+                .is_some_and(|v| v.eq_ignore_ascii_case("RTP/AVP/TCP"))
+            || !parts
+                .clone()
+                .any(|v| v.eq_ignore_ascii_case("interleaved=2-3"))
+            || parts.any(|v| v.eq_ignore_ascii_case("multicast"))
+        {
+            return Ok(None);
+        }
+        Ok(Some(track))
+    }
+
     async fn video(
         &mut self,
         stream_id: &str,
@@ -441,6 +495,9 @@ impl Connection {
             ));
         }
         self.session = Some(session.to_string());
+        let mut listen = self
+            .listen(&sdp, header(&describe, &headers::CONTENT_BASE))
+            .await?;
         success(self.exchange(Method::Play, &target, &[]).await?)?;
         let fps = video
             .get_first_attribute_value("framerate")
@@ -486,7 +543,7 @@ impl Connection {
                 },
                 ..MediaExt::default()
             },
-            timeline,
+            timeline.clone(),
         )
         .map_err(|_| Status::failed_precondition("cannot register ONVIF media input"))?;
         let receiver = Register::sub_bus_mpsc_channel(&key)
@@ -500,6 +557,7 @@ impl Connection {
             let mut profile_check = tokio::time::interval(Duration::from_millis(200));
             let mut last_packet = Instant::now();
             let mut seen_ssrc = None;
+            let mut video_start = None;
             let mut ready = false;
             let startup_deadline = Instant::now() + Duration::from_secs(16);
             let receiver_ssrc = u32::from_be_bytes(
@@ -543,8 +601,33 @@ impl Connection {
                     }
                 };
                 if frame.channel_id() == 1 {
-                    if rtcp_bye(&frame.into_body()) {
+                    let body = frame.into_body();
+                    if rtcp_bye(&body) {
                         return Err(network());
+                    }
+                    if let (Some(track), Some(ssrc)) = (&mut listen, seen_ssrc) {
+                        track.video_report(&body, ssrc);
+                    }
+                    continue;
+                }
+                if frame.channel_id() == 3 {
+                    let body = frame.into_body();
+                    if rtcp_bye(&body) {
+                        listen = None;
+                    } else if let Some(track) = &mut listen {
+                        track.audio_report(&body);
+                    }
+                    continue;
+                }
+                if frame.channel_id() == 2 {
+                    if let (Some(audio), Some(start)) = (&mut listen, video_start) {
+                        audio.receive(
+                            &frame.into_body(),
+                            start,
+                            timeline.first_timestamp.get().copied(),
+                            stream_id,
+                            key,
+                        );
                     }
                     continue;
                 }
@@ -559,6 +642,7 @@ impl Connection {
                 if seen_ssrc.is_some_and(|ssrc| ssrc != packet.ssrc()) {
                     return Err(network());
                 }
+                video_start.get_or_insert_with(std::time::Instant::now);
                 seen_ssrc = Some(packet.ssrc());
                 let payload_start = packet.payload_offset();
                 let packet = RtpPacket {

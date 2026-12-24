@@ -1,4 +1,4 @@
-export type GmvProtocol = 'flv' | 'fmp4' | 'hls' | 'mp4';
+export type GmvProtocol = 'flv' | 'fmp4' | 'hls' | 'mp4' | 'webrtc';
 export type GmvCodec = 'h264' | 'h265';
 export type GmvMediaMode = 'live' | 'playback';
 export type GmvPlaybackRateMode = 'local-file' | 'remote-stream' | 'disabled';
@@ -8,9 +8,61 @@ export type GmvStreamProfileVerification = 'confirmed' | 'unverified' | 'unspeci
 export type GmvSourceAudioState = 'not_expected' | 'declared_unobserved' | 'detected_unready' | 'ready' | 'unavailable' | 'failed' | 'unspecified';
 export type GmvOutputAudioMode = 'none' | 'silent_placeholder' | 'real' | 'unspecified';
 
-export interface GmvSource {
-  protocol: GmvProtocol;
+export interface RtcSignal {
+  peer_id: string;
+  output_id: string;
+  negotiation: number;
+  sequence: number;
+  policy: 'AUTO' | 'DIRECT_ONLY';
+  action: 'offer' | 'renew' | 'answer' | 'close';
+  offer?: string;
+}
+export interface RtcReply {
+  output_id: string;
+  negotiation: number;
+  answer?: string;
+  turn?: RTCIceServer & { expires_at_ms: number };
+  connected: boolean;
+  closed: boolean;
+}
+export interface RtcProgress {
+  phase: 'connected' | 'path.changed' | 'degraded' | 'recovering' | 'recovered' | 'failed' | 'closed';
+  path?: 'DIRECT' | 'TURN_RELAY';
+  switches: number;
+  frames: number;
+  audioPackets: number;
+  audioCodec?: 'OPUS' | 'PCMA' | 'PCMU';
+  ice?: RTCIceConnectionState;
+  negotiation: number;
+  jitterMs?: number;
+  rttMs?: number;
+  firstFrameMs?: number;
+  maxFrameGapMs?: number;
+  switchMs?: number;
+  recoveryMs?: number;
+  freezes?: number;
+  freezeMs?: number;
+  videoKbps?: number;
+  retransmitPerMille?: number;
+  muted?: boolean;
+}
+export interface GmvRtcSession {
+  peerId: string;
+  signal(message: RtcSignal): Promise<RtcReply>;
+  close?(): Promise<void>;
+  progress?(event: RtcProgress): void;
+  iceServers?: RTCIceServer[];
+  policy?: 'AUTO' | 'DIRECT_ONLY' | 'RELAY_ONLY';
+}
+export type GmvSource = ({
+  protocol: Exclude<GmvProtocol, 'webrtc'>;
   url: string;
+  rtc?: never;
+} | {
+  protocol: 'webrtc';
+  url?: never;
+  rtc: GmvRtcSession;
+}) & {
   codec?: GmvCodec;
   mimeCodec?: string;
   hasAudio?: boolean;

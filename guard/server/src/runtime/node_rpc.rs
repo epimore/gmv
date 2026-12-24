@@ -26,6 +26,7 @@ use parking_lot::Mutex;
 use prost::Message;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::api::v2::http::rtc::Dispatch;
 use crate::auth::AuthState;
 use crate::core::{GuardError, HealthState, NodeIdentity, NodeKind, RouteState};
 use crate::registry::{HeartbeatReport, RegisterDecision, RegisterRequest, RegistryService};
@@ -50,6 +51,7 @@ pub struct NodeRpcTlsConfig {
 
 #[derive(Clone)]
 pub struct NodeRpcState {
+    pub(crate) rtc: Option<Dispatch>,
     pub registry: RegistryService,
     pub store: InMemoryGuardStore,
     pub auth: AuthState,
@@ -59,6 +61,7 @@ pub struct NodeRpcState {
 
 #[derive(Debug, Clone)]
 pub struct GuardNodeRpc {
+    rtc: Option<Dispatch>,
     registry: RegistryService,
     routes: RouteService,
     store: InMemoryGuardStore,
@@ -298,6 +301,7 @@ impl GuardNodeRpc {
     ) -> Self {
         Self {
             registry,
+            rtc: None,
             routes: RouteService::new(store.clone()),
             store,
             forwarder,
@@ -409,6 +413,7 @@ impl GuardNodeControl for GuardNodeRpc {
         let routes = self.routes.clone();
         let store = self.store.clone();
         let forwarder = self.forwarder.clone();
+        let rtc = self.rtc.clone();
         let control_hub = self.control_hub.clone();
         let (tx, rx) = mpsc::channel(32);
         base::tokio::spawn(async move {
@@ -445,6 +450,15 @@ impl GuardNodeControl for GuardNodeRpc {
                 }
                 if stream_owner.is_none() {
                     control_hub.attach(&message_owner, tx.clone());
+                    if message_owner.identity.kind == NodeKind::Stream
+                        && let Some(dispatch) = &rtc
+                    {
+                        dispatch.reconcile(
+                            store.clone(),
+                            message_owner.identity.clone(),
+                            message_owner.generation,
+                        );
+                    }
                     stream_owner = Some(message_owner.clone());
                 }
                 let sequence = message.sequence;
@@ -503,6 +517,21 @@ impl GuardNodeControl for GuardNodeRpc {
                         sequence,
                         snapshot,
                     ),
+                    Some(node_to_guard_message::Payload::Event(event))
+                        if event.topic.starts_with("webrtc.") =>
+                    {
+                        if message_owner.identity.kind == NodeKind::Stream
+                            && let Some(dispatch) = &rtc
+                        {
+                            dispatch.observe_event(
+                                &store,
+                                &message_owner.identity,
+                                message_owner.generation,
+                                event,
+                            );
+                        }
+                        Ok(())
+                    }
                     Some(node_to_guard_message::Payload::Event(event)) => {
                         if event.topic == "avai.task.terminal" {
                             #[derive(base::serde::Deserialize)]
@@ -581,7 +610,7 @@ pub async fn serve(
         config.bind_addr,
         config.tls.is_some()
     );
-    let node_service = GuardNodeRpc::with_control_hub(
+    let mut node_service = GuardNodeRpc::with_control_hub(
         state.registry,
         state.store.clone(),
         config.heartbeat_interval_ms,
@@ -589,6 +618,7 @@ pub async fn serve(
         state.forwarder,
         state.control_hub,
     );
+    node_service.rtc = state.rtc;
     let control_service =
         crate::runtime::control_rpc::GuardControlRpc::with_auth(state.store, state.auth);
     let mut server_config = base_rpc::RpcServerConfig::default();

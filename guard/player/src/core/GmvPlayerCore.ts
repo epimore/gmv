@@ -1,3 +1,4 @@
+import { RtcEngine } from './engines/RtcEngine';
 import { BrowserProbe } from './capability/BrowserProbe';
 import { FlvEngine } from './engines/FlvEngine';
 import { Fmp4Engine } from './engines/Fmp4Engine';
@@ -19,6 +20,7 @@ const DEFAULT_STARTUP_TIMEOUT_MS: Record<GmvProtocol, number> = {
   fmp4: 10_000,
   hls: 12_000,
   mp4: 10_000,
+  webrtc: 15_000,
 };
 
 export class GmvPlayerCore {
@@ -53,6 +55,7 @@ export class GmvPlayerCore {
       fmp4: () => new Fmp4Engine(),
       hls: () => new HlsEngine(),
       mp4: () => new Mp4Engine(),
+      webrtc: () => new RtcEngine((message) => this.emitError(GmvErrorCode.StreamReadFailed, message, this.activeSource)),
     };
     this.bindVideoEvents();
   }
@@ -119,11 +122,12 @@ export class GmvPlayerCore {
   }
 
   async switchSource(source: GmvSource): Promise<void> {
-    await this.load([source, ...this.sources.filter((item) => item.url !== source.url)]);
+    await this.load([source, ...this.sources.filter((item) => source.protocol === "webrtc" ? item.rtc?.peerId !== source.rtc.peerId : item.url !== source.url)]);
   }
 
   async reconnect(reason = 'manual'): Promise<void> {
     if (!this.activeSource || this.destroyed || this.reconnectInFlight) return;
+    if (this.engine instanceof RtcEngine) return this.engine.restart();
 
     const maxRetries = this.options.reconnect?.maxRetries ?? 3;
     if (this.reconnectRetry >= maxRetries) {
@@ -303,7 +307,7 @@ export class GmvPlayerCore {
   }
 
   private startStallWatch(): void {
-    if (this.stallWatch || !this.activeSource) return;
+    if (this.stallWatch || !this.activeSource || this.activeSource.protocol === 'webrtc') return;
 
     const startedAt = Date.now();
     this.stallCurrentTime = this.video.currentTime;
@@ -359,7 +363,7 @@ export class GmvPlayerCore {
     this.startupProgressWatch = window.setInterval(emitProgress, 1_000);
     this.startupFeedbackWatch = window.setTimeout(() => {
       this.startupFeedbackWatch = undefined;
-      if (this.destroyed || version !== this.loadVersion || this.activeSource?.url !== source.url) return;
+      if (this.destroyed || version !== this.loadVersion || this.activeSource !== source) return;
       emitProgress();
 
       if (source.protocol === 'flv' && source.hasAudio !== false) {
@@ -369,7 +373,7 @@ export class GmvPlayerCore {
     }, Math.min(STARTUP_FEEDBACK_MS, hardTimeoutMs));
     this.startupHardWatch = window.setTimeout(() => {
       this.startupHardWatch = undefined;
-      if (this.destroyed || version !== this.loadVersion || this.activeSource?.url !== source.url) return;
+      if (this.destroyed || version !== this.loadVersion || this.activeSource !== source) return;
       this.clearStartupWatch();
       this.emitError(GmvErrorCode.StreamOpenFailed, `视频启动超时（已等待 ${Math.ceil(hardTimeoutMs / 1_000)} 秒）`, source);
     }, hardTimeoutMs);

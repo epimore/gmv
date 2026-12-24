@@ -35,6 +35,8 @@ argon2.workspace = true
 rust-embed = { version = "8", optional = true }
 hex = "0.4"
 hmac = "0.12"
+sha1 = "0.10"
+base64 = "0.22"
 ipnet = "2.11"
 sha2 = "0.10"
 

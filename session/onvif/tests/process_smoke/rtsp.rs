@@ -236,6 +236,7 @@ async fn serve(state: &State, socket: TcpStream, session: &str) -> Result<()> {
     let mut frame = 0;
     let mut sequence = 100_u16;
     let mut timestamp_base = 90_000_u32;
+    let mut audio = ListenFixture::new(state.codec);
     let mut streaming = false;
     let mut tick = interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -245,7 +246,8 @@ async fn serve(state: &State, socket: TcpStream, session: &str) -> Result<()> {
             _ = tick.tick(), if streaming => {
                 let sample = &state.frames[frame];
                 let timestamp = timestamp_base.wrapping_add(9_000 * sample.presentation);
-                let bytes = sample.interleaved_rtp(timestamp, &mut sequence)?;
+                let mut bytes = sample.interleaved_rtp(timestamp, &mut sequence)?;
+                audio.append(&mut bytes,timestamp);
                 timeout(Duration::from_secs(3), output.write_all(&bytes)).await??;
                 frame += 1;
                 if frame == state.frames.len() {
@@ -280,25 +282,22 @@ async fn serve(state: &State, socket: TcpStream, session: &str) -> Result<()> {
                 )
             } else {
                 highest = count;
-                let target = if method == "SETUP" {
-                    format!("{}/trackID=1", state.uri)
-                } else {
-                    state.uri.clone()
-                };
-                ensure!(
-                    request
-                        .request_uri()
-                        .is_some_and(|uri| uri.as_str() == target),
-                    "fixture target mismatch"
-                );
+                let listen = validate_target(&request, state, session)?;
                 state.record(method);
                 let reply = Response::builder(Version::V1_0, StatusCode::Ok);
                 match method {
                     "DESCRIBE" => {
                         body = format!("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=fixture\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\na=control:*\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 {}/90000\r\na=framerate:10\r\na=control:trackID=1\r\n", state.codec.label()).into_bytes();
+                        audio.describe(&mut body);
                         reply
                             .header(headers::CONTENT_TYPE, "application/sdp")
                             .header(headers::CONTENT_BASE, format!("{}/", state.uri))
+                    }
+                    "SETUP" if listen => {
+                        audio.active = true;
+                        reply
+                            .header(headers::SESSION, session)
+                            .header(headers::TRANSPORT, "RTP/AVP/TCP;unicast;interleaved=2-3")
                     }
                     "SETUP" => reply
                         .header(headers::SESSION, format!("{session};timeout=30"))
@@ -529,4 +528,117 @@ fn payloads(nal: &[u8], codec: Codec) -> Vec<Vec<u8>> {
             payload
         })
         .collect()
+}
+
+fn validate_target(request: &Request<Vec<u8>>, state: &State, session: &str) -> Result<bool> {
+    let method = <&str>::from(request.method());
+    let audio = enabled("GMV_ONVIF_RTC");
+    let listen = audio
+        && method == "SETUP"
+        && request
+            .request_uri()
+            .is_some_and(|uri| uri.as_str().ends_with("/trackID=2"));
+    let target = if listen {
+        ensure!(
+            request
+                .header(&headers::SESSION)
+                .is_some_and(|v| v.as_str() == session),
+            "audio session mismatch"
+        );
+        format!("{}/trackID=2", state.uri)
+    } else if method == "SETUP" {
+        format!("{}/trackID=1", state.uri)
+    } else {
+        state.uri.clone()
+    };
+    ensure!(
+        request
+            .request_uri()
+            .is_some_and(|uri| uri.as_str() == target),
+        "fixture target mismatch"
+    );
+
+    Ok(listen)
+}
+
+struct ListenFixture {
+    active: bool,
+    payload: u8,
+    sequence: u16,
+    timestamp: u32,
+    remaining: u32,
+    ticks: u32,
+}
+impl ListenFixture {
+    fn new(codec: Codec) -> Self {
+        Self {
+            active: false,
+            remaining: 0,
+            ticks: 0,
+            payload: if enabled("GMV_RTC_AAC") {
+                97
+            } else if codec == Codec::H264 {
+                8
+            } else {
+                0
+            },
+            sequence: 0,
+            timestamp: u32::MAX - 800,
+        }
+    }
+    fn describe(&self, body: &mut Vec<u8>) {
+        let pt = self.payload;
+        let law = match pt {
+            8 => "PCMA/8000",
+            0 => "PCMU/8000",
+            _ => {
+                "MPEG4-GENERIC/16000/1\r\na=fmtp:97 streamtype=5;mode=AAC-hbr;config=1408;sizeLength=13;indexLength=3;indexDeltaLength=3"
+            }
+        };
+        if enabled("GMV_ONVIF_RTC") {
+            body.extend_from_slice(format!("m=audio 0 RTP/AVP {pt}\r\na=rtpmap:{pt} {law}\r\na=recvonly\r\na=control:trackID=2\r\nm=audio 0 RTP/AVP 8\r\na=sendonly\r\na=control:trackID=3\r\n").as_bytes());
+        }
+    }
+    fn append(&mut self, bytes: &mut Vec<u8>, video: u32) {
+        let pt = self.payload;
+        if self.active && enabled("GMV_RTC_SR") && self.ticks.is_multiple_of(10) {
+            let ntp = 3_900_000_000u32 + self.ticks / 10;
+            for (channel, ssrc, rtp) in [
+                (1, 123_456u32, video),
+                (3, 654_321, self.timestamp.wrapping_add(self.remaining)),
+            ] {
+                bytes.extend_from_slice(&[b'$', channel, 0, 28, 128, 200, 0, 6]);
+                bytes.extend_from_slice(&ssrc.to_be_bytes());
+                bytes.extend_from_slice(&ntp.to_be_bytes());
+                bytes.extend_from_slice(&[0; 4]);
+                bytes.extend_from_slice(&rtp.to_be_bytes());
+                bytes.extend_from_slice(&[0; 8]);
+            }
+        }
+        self.ticks += 1;
+        let silence = if pt == 8 { 0xd5 } else { 0xff };
+        if self.active && pt == 97 {
+            self.remaining += 1600;
+            while self.remaining >= 1024 {
+                self.remaining -= 1024;
+                bytes.extend_from_slice(&[b'$', 2, 0, 20, 0x80, 0x80 | pt]);
+                bytes.extend_from_slice(&self.sequence.to_be_bytes());
+                bytes.extend_from_slice(&self.timestamp.to_be_bytes());
+                bytes.extend_from_slice(&654_321_u32.to_be_bytes());
+                bytes.extend_from_slice(&[0, 16, 0, 32, 1, 24, 32, 7]);
+                self.timestamp = self.timestamp.wrapping_add(1024);
+                self.sequence = self.sequence.wrapping_add(1);
+            }
+        } else if self.active {
+            for _ in 0..5 {
+                bytes.extend_from_slice(&[b'$', 2, 0, 172, 0x80, pt]);
+                bytes.extend_from_slice(&self.sequence.to_be_bytes());
+                bytes.extend_from_slice(&self.timestamp.to_be_bytes());
+                bytes.extend_from_slice(&654_321_u32.to_be_bytes());
+                bytes.extend_from_slice(&[silence; 160]);
+                self.sequence = self.sequence.wrapping_add(1);
+                self.timestamp = self.timestamp.wrapping_add(160);
+            }
+        }
+    }
 }

@@ -72,9 +72,9 @@
       <p role="status">{{ playMessage }}</p>
       <div ref="playerHost">
         <GmvPlayerView v-if="sources.length" :sources="sources" :title="preview.title"
-          :stream-id="preview.streamId" media-mode="live" output-type="fmp4"
-          :capabilities="{ audio: false, streamSwitch: false, aiOverlay: false }"
-          :controls="{ items: ['fullscreen'] }" @playing="confirmFrame"
+          :stream-id="preview.streamId" media-mode="live" :output-type="preview.rtc ? 'webrtc' : 'fmp4'"
+          :capabilities="{ audio: preview.rtc, streamSwitch: false, aiOverlay: false }"
+          :controls="{ items: preview.rtc ? ['audio', 'fullscreen'] : ['fullscreen'] }" @playing="confirmFrame"
           @playback-error="showPlaybackError" />
       </div>
     </GlassPanel>
@@ -99,9 +99,10 @@
                 <template #default="{ row }">{{ row.width }} × {{ row.height }}</template>
               </el-table-column>
               <el-table-column prop="frame_rate" label="帧率" width="70" />
-              <el-table-column v-if="liveAvailable" label="操作" width="100">
+              <el-table-column v-if="liveAvailable" label="操作" :width="rtcAvailable ? 176 : 100">
                 <template #default="{ row }">
                   <el-button link :disabled="detail.stale || busy" @click="beginPreview(detail, channel.channel_id, row)">实时预览</el-button>
+                  <el-button v-if="rtcAvailable" link :disabled="detail.stale || busy" @click="beginPreview(detail, channel.channel_id, row, true)">WebRTC</el-button>
                 </template>
               </el-table-column>
             </el-table>
@@ -120,7 +121,7 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import {
   ApiError, discoverOnvif, enrollOnvif, errorMessage, getOnvifDevice, listNodes,
   listOnvifCredentialRefs, listOnvifDevices, refreshOnvifDevice,
-  startOnvifPreview, renewOnvifPreview, stopOnvifPreview,
+  startOnvifPreview, renewOnvifPreview, stopOnvifPreview, createRtcSession,
   type NodeInfo, type OnvifDevice, type OnvifProfile,
 } from '@/api/client';
 import GlassPanel from '@/components/GlassPanel.vue';
@@ -142,7 +143,8 @@ const detailsOpen = ref(false);
 const busy = ref(false);
 const message = ref('');
 const liveAvailable = computed(() => nodes.value.find((node) => node.node_id === nodeId.value)?.capabilities.includes('onvif.live'));
-const preview = ref<{ node: string; id: string; title: string; streamId: string }>();
+const rtcAvailable = ref(false);
+const preview = ref<{ rtc: boolean; node: string; id: string; title: string; streamId: string }>();
 const sources = ref<GmvSource[]>([]);
 const playMessage = ref('');
 const playerHost = ref<HTMLElement>();
@@ -157,7 +159,7 @@ function confirmFrame() {
   const source = sources.value[0];
   if (!video || !source) return;
   const received = () => {
-    if (serial === requestSerial && sources.value[0]?.url === source.url) {
+    if (serial === requestSerial && sources.value[0] === source) {
       firstFrame = true;
       playMessage.value = '正在播放 · 已显示首帧';
     }
@@ -175,6 +177,8 @@ function showPlaybackError(error: { message: string }) {
 
 async function stopPreview() {
   const active = preview.value;
+  const rtc = sources.value[0]?.rtc;
+  const closing = rtc?.close?.().catch(() => undefined);
   requestSerial++;
   clearTimeout(renewTimer);
   preview.value = undefined;
@@ -182,6 +186,7 @@ async function stopPreview() {
   if (!active) return;
   const pending = startRequest;
   if (pending) await pending.catch(() => undefined);
+  await closing;
   try {
     const result = await stopOnvifPreview(active.node, active.id);
     if (result.device_teardown === 'unconfirmed') {
@@ -202,7 +207,7 @@ async function maintainPreview(serial: number, initialDeadline: number) {
   const active = preview.value;
   if (!active || serial !== requestSerial) return;
   try {
-    const result = await renewOnvifPreview(active.node, active.id, !sources.value.length);
+    const result = await renewOnvifPreview(active.node, active.id, !active.rtc && !sources.value.length);
     if (serial !== requestSerial || preview.value?.id !== active.id) return;
     if (result.state === 'failed' || result.state === 'stopped') {
       await stopPreview();
@@ -221,14 +226,24 @@ async function maintainPreview(serial: number, initialDeadline: number) {
       firstFrame = false;
       playMessage.value = '媒体连接正在恢复';
     }
-    if (result.output) {
+    const codec = result.codec.toLowerCase() === 'h265' ? 'h265' : 'h264';
+    if (active.rtc && result.state === 'ready' && !sources.value.length) {
+      sources.value = [{ protocol: 'webrtc', codec, rateMode: 'disabled',
+        rtc: createRtcSession(active.streamId, active.id, active.node, (event) => {
+          if (requestSerial !== serial || preview.value !== active) return;
+          if (event.phase === 'path.changed') playMessage.value = event.path === 'TURN_RELAY' ? '播放路径已切换到中继' : '播放路径已切换到直连';
+          if (event.phase === 'degraded') playMessage.value = '播放链路质量下降，正在恢复';
+          if (event.phase === 'recovered') playMessage.value = '播放链路已恢复';
+        }) }];
+      playMessage.value = '正在等待浏览器首帧';
+    } else if (!active.rtc && result.output) {
       const mimeCodec = result.output.mime_codec;
       if (!mimeCodec || typeof MediaSource === 'undefined' || !MediaSource.isTypeSupported(mimeCodec)) {
         await stopPreview();
         message.value = '当前浏览器不支持此档位的视频编码';
         return;
       }
-      sources.value = [{ protocol: 'fmp4', rateMode: 'disabled', url: result.output.endpoint, mimeCodec, codec: result.codec.toLowerCase() === 'h265' ? 'h265' : 'h264' }];
+      sources.value = [{ protocol: 'fmp4', url: result.output.endpoint, rateMode: 'disabled', mimeCodec, codec }];
       playMessage.value = '正在等待浏览器首帧';
     }
     if (!firstFrame && sources.value.length) confirmFrame();
@@ -255,7 +270,7 @@ async function maintainPreview(serial: number, initialDeadline: number) {
   }
 }
 
-async function beginPreview(device: OnvifDevice, channel: string, profile: OnvifProfile) {
+async function beginPreview(device: OnvifDevice, channel: string, profile: OnvifProfile, rtc = false) {
   const node = nodeId.value;
   await stopPreview();
   if (node !== nodeId.value) return;
@@ -266,7 +281,7 @@ async function beginPreview(device: OnvifDevice, channel: string, profile: Onvif
   const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
   const id = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
   firstFrame = false;
-  preview.value = { node, id, title: profile.name || profile.profile_id, streamId: '' };
+  preview.value = { rtc, node, id, title: profile.name || profile.profile_id, streamId: '' };
   detailsOpen.value = false;
   playMessage.value = '正在建立 ONVIF 输入';
   try {
@@ -299,7 +314,9 @@ async function run(action: () => Promise<void>, fallback: string) {
 }
 
 onMounted(() => run(async () => {
-  nodes.value = (await listNodes()).filter((node) => node.service === 'session-onvif' && node.capabilities.includes('onvif.catalog'));
+  const all = await listNodes();
+  rtcAvailable.value = all.some((node) => node.capabilities.includes('rtc.preview'));
+  nodes.value = all.filter((node) => node.service === 'session-onvif' && node.capabilities.includes('onvif.catalog'));
   nodeId.value = nodes.value[0]?.node_id || '';
   if (nodeId.value) await loadCurrentNode();
 }, '读取 ONVIF 节点失败'));

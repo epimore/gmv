@@ -199,6 +199,23 @@ fn onvif_subscription_cleanup_has_bound_wire_contracts() {
         validate.output_type.as_deref(),
         Some(".gmv.session.onvif.v1.PullAuthorization")
     );
+    let listen = authority
+        .method
+        .iter()
+        .find(|m| m.name.as_deref() == Some("BindListenTrack"))
+        .unwrap();
+    assert_eq!(
+        listen.input_type.as_deref(),
+        Some(".gmv.session.onvif.v1.BindListenTrackRequest")
+    );
+    assert_eq!(
+        listen.output_type.as_deref(),
+        Some(".gmv.session.onvif.v1.PullTarget")
+    );
+    let request = descriptor_message(live, "BindListenTrackRequest");
+    for (name, index) in [("connection", 1), ("content_base", 2), ("audio_control", 3)] {
+        assert_eq!(descriptor_field_number(request, name), Some(index));
+    }
     let authorization = descriptor_message(live, "PullAuthorization");
     assert_eq!(
         descriptor_field_number(authorization, "expires_at_epoch_ms"),
@@ -2520,4 +2537,88 @@ fn live_video_wire_keeps_single_frame_and_video_modes_separate() {
     assert_eq!(VideoInputMode::EncodedAccessUnits as i32, 1);
     assert_eq!(VideoInputMode::DecodedFrames as i32, 2);
     assert!(VideoInputMode::try_from(71).is_err());
+}
+
+#[test]
+fn rtc_descriptions_stay_on_dedicated_exchange() {
+    use gmv_protocol::stream::v1::{RtcAction, RtcRequest};
+    let files = descriptor();
+    let file = files
+        .file
+        .iter()
+        .find(|f| f.name() == "stream/v1/control.proto")
+        .unwrap();
+    let rtc = file
+        .service
+        .iter()
+        .find(|s| s.name() == "RtcPreview")
+        .unwrap();
+    assert_eq!(rtc.method.len(), 2);
+    assert_eq!(rtc.method[0].name(), "Exchange");
+    assert_eq!(rtc.method[1].name(), "Snapshot");
+    let fields = descriptor_message(file, "RtcOutputSnapshot")
+        .field
+        .iter()
+        .map(|f| f.name())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fields,
+        [
+            "output_id",
+            "input_generation",
+            "negotiation",
+            "connected",
+            "video_packets",
+            "audio_packets",
+            "observed_at_ms",
+            "expires_at_ms",
+            "event_sequence"
+        ]
+    );
+    assert_eq!(
+        descriptor_message(file, "RtcTransportEvent")
+            .field
+            .iter()
+            .map(|f| f.name())
+            .collect::<Vec<_>>(),
+        [
+            "stream_id",
+            "subscription_id",
+            "peer_id",
+            "output",
+            "rtt_ms",
+            "loss_per_mille",
+            "media_bytes"
+        ]
+    );
+    for (message, field, number) in [
+        ("RtcRequest", "offer", 8),
+        ("RtcRequest", "owner_digest", 5),
+        ("RtcReply", "answer", 4),
+        ("RtcReply", "audio_codec", 10),
+        ("RtcReply", "audio_clock", 11),
+    ] {
+        assert_eq!(
+            descriptor_field_number(descriptor_message(file, message), field),
+            Some(number)
+        );
+    }
+    let request = RtcRequest {
+        action: 99,
+        ..Default::default()
+    };
+    assert!(
+        RtcAction::try_from(
+            RtcRequest::decode(request.encode_to_vec().as_slice())
+                .unwrap()
+                .action
+        )
+        .is_err()
+    );
+    assert!(
+        descriptor_message(file, "OutputInfo")
+            .field
+            .iter()
+            .all(|f| !matches!(f.name(), "offer" | "answer" | "candidate"))
+    );
 }

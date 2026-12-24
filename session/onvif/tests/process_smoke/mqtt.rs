@@ -64,6 +64,57 @@ impl Client {
         Ok(())
     }
 
+    pub(super) async fn rtc(&mut self, peer: &str, payload: Value) -> Result<Value> {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+        let cid = id();
+        let cmd = json!({"command_id":cid,"integration_id":self.integration,"action":"stream.output.signal",
+            "target":peer,"issued_at_ms":now,"expires_at_ms":now+15000,"payload":payload});
+        let result = self.rtc_result(peer, &cmd).await?;
+        if cmd["payload"]["action"] == "offer" {
+            let mut changed = cmd.clone();
+            changed["payload"]["action"] = json!("close");
+            changed["payload"]["sequence"] =
+                json!(cmd["payload"]["sequence"].as_u64().unwrap() + 1);
+            changed["payload"]["output_id"] = result["output_id"].clone();
+            changed["payload"].as_object_mut().unwrap().remove("offer");
+            // The next identical offer is a barrier on the same ordered QoS 1 subscription.
+            self.publish_rtc(&changed).await?;
+            let replay = self.rtc_result(peer, &cmd).await?;
+            ensure!(
+                replay["closed"] == false
+                    && replay["output_id"] == result["output_id"]
+                    && replay["expires_at_ms"] == result["expires_at_ms"],
+                "RTC MQTT replay changed binding or expiry"
+            );
+        }
+        Ok(result)
+    }
+
+    async fn publish_rtc(&self, cmd: &Value) -> Result<()> {
+        self.publisher
+            .publish(
+                format!("gmv/commands/{}/rtc", self.integration),
+                serde_json::to_vec(cmd)?,
+                MqttQos::AtLeastOnce,
+                false,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn rtc_result(&mut self, peer: &str, cmd: &Value) -> Result<Value> {
+        let reply = format!("gmv/command-results/{}/rtc/{peer}", self.integration);
+        self.publish_rtc(cmd).await?;
+        let event=self.wait(|e|matches!(e,MqttEvent::Publish{topic,payload,retain:false}
+            if topic==&reply && serde_json::from_slice::<Value>(payload).is_ok_and(|v|v["command_id"]==cmd["command_id"]))).await?;
+        let MqttEvent::Publish { payload, .. } = event else {
+            unreachable!()
+        };
+        let mut body: Value = serde_json::from_slice(&payload)?;
+        ensure!(body["status"] == 200, "RTC MQTT failed");
+        Ok(body["result"].take())
+    }
+
     async fn result(&mut self, command: &Value) -> Result<Value> {
         self.publish(command).await?;
         let event = self.wait(|event| matches!(event, MqttEvent::Publish { payload, .. }
@@ -205,10 +256,16 @@ pub(super) fn connect_client(
             last_will: None,
             reconnect: MqttReconnectPolicy::default(),
         },
-        vec![MqttSubscription {
-            topic_filter: format!("gmv/command-results/{integration}"),
-            qos: MqttQos::AtLeastOnce,
-        }],
+        vec![
+            MqttSubscription {
+                topic_filter: format!("gmv/command-results/{integration}/rtc/+"),
+                qos: MqttQos::AtLeastOnce,
+            },
+            MqttSubscription {
+                topic_filter: format!("gmv/command-results/{integration}"),
+                qos: MqttQos::AtLeastOnce,
+            },
+        ],
     )?;
     let publisher = runtime.publisher();
     let (sender, events) = mpsc::channel(32);
@@ -304,6 +361,15 @@ async fn establish_subscription(
     })
     .await??;
     assert_eq!(camera.count("connected"), 1);
+    if enabled("GMV_ONVIF_RTC") {
+        rtc::verify(
+            rtc::Binding::Mqtt(client),
+            field(&first, "stream_id"),
+            &subscription,
+            "H264",
+        )
+        .await?;
+    }
     let open = client.command(
         "stream.output.create",
         &subscription,

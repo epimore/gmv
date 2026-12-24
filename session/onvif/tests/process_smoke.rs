@@ -7,6 +7,8 @@ mod video;
 
 #[path = "process_smoke/mqtt.rs"]
 mod mqtt;
+#[path = "process_smoke/preview_driver.rs"]
+mod rtc;
 #[path = "process_smoke/rtsp.rs"]
 mod rtsp;
 #[path = "process_smoke/soap.rs"]
@@ -138,8 +140,18 @@ async fn onvif_live() -> Result<()> {
             "H265" => Codec::H265,
             _ => bail!("unknown test codec"),
         };
-        let deployment = Deployment::new(&network, true)?;
+        let mut deployment = Deployment::new(&network, true)?;
+        let relay = enabled("GMV_RTC_TURN")
+            .then(|| deployment.start_turn())
+            .transpose()?;
+        if enabled("GMV_RTC_BUS_CUT") {
+            rtc::proxy_bus(&mut deployment).await?;
+        }
         live(&deployment, codec).await?;
+        if let Some(mut child) = relay {
+            ensure!(child.try_wait()?.is_none(), "local coturn unavailable");
+            child.kill().await?;
+        }
     }
     Ok(())
 }
@@ -345,8 +357,8 @@ async fn verify_playback(
         .with_context(|| format!("RTSP camera events: {:?}", primary.events()))?;
     assert_eq!(live.renew(&second, false).await?["state"], "ready");
 
-    if codec == Codec::H264 {
-        signed_routes(live, main).await?;
+    if codec == Codec::H264 || enabled("GMV_RTC_HEVC") {
+        signed_routes(live, main, codec, deployment).await?;
         assert_eq!(primary.count("connected"), 1);
         assert_eq!(primary.count("TEARDOWN"), 0);
     }
@@ -726,7 +738,12 @@ async fn browser(deployment: &Deployment<'_>, codec: Codec, mime: &str) -> Resul
     Ok(())
 }
 
-async fn signed_routes(live: &Live<'_>, stream: &str) -> Result<()> {
+async fn signed_routes(
+    live: &Live<'_>,
+    stream: &str,
+    codec: Codec,
+    deployment: &Deployment<'_>,
+) -> Result<()> {
     let integration = live
         .guard
         .post(
@@ -764,6 +781,15 @@ async fn signed_routes(live: &Live<'_>, stream: &str) -> Result<()> {
         signed(path.clone(), Some(selection.clone()), operation.clone()).await?,
         held
     );
+    if enabled("GMV_ONVIF_RTC") {
+        rtc::verify(
+            rtc::Binding::Signed(live.guard, key, secret, deployment.bus_cut.as_ref()),
+            stream,
+            &subscription,
+            codec.label(),
+        )
+        .await?;
+    }
     let subscription_path = format!("{path}/{subscription}");
     let outputs = format!("{subscription_path}/outputs");
     assert_eq!(
@@ -823,14 +849,15 @@ async fn signed_request(
     let stamp = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).to_string();
     let nonce = id();
     let digest = format!("{:x}", Sha256::digest(&body));
+    let (route, query) = path.split_once('?').unwrap_or((&path, ""));
     let canonical = [
         "GMV-HMAC-SHA256-V1",
         key,
         &stamp,
         &nonce,
         method.as_str(),
-        &path,
-        "",
+        route,
+        query,
         &operation,
         &digest,
     ]

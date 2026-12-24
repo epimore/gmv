@@ -8,7 +8,7 @@ export class FlvEngine extends BaseEngine {
   private player?: any;
   private readonly handleLoadingComplete = () => this.video?.dispatchEvent(new Event('ended'));
 
-  async attach(video: HTMLVideoElement, source: GmvSource): Promise<void> {
+  async attach(video: HTMLVideoElement, source: Extract<GmvSource, { url: string }>): Promise<void> {
     this.video = video;
     const isLive = source.rateMode !== 'remote-stream';
 

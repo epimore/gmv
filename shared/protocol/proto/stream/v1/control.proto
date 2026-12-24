@@ -292,3 +292,71 @@ message StreamJsonResponse {
   bytes payload_json = 1;
   gmv.common.v1.ErrorDetail error = 2;
 }
+
+// Dedicated mTLS control plane. Descriptions are ephemeral and must not enter event logs.
+service RtcPreview {
+  rpc Exchange(RtcRequest) returns (RtcReply);
+  rpc Snapshot(RtcSnapshotRequest) returns (RtcSnapshot);
+}
+message RtcSnapshotRequest {
+  string stream_instance_id = 1;
+  string stream_id = 2;
+}
+message RtcSnapshot {
+  repeated RtcOutputSnapshot outputs = 1;
+}
+message RtcOutputSnapshot {
+  string output_id = 1;
+  uint64 input_generation = 2;
+  uint64 negotiation = 3;
+  bool connected = 4;
+  uint64 video_packets = 5;
+  uint64 audio_packets = 6;
+  int64 observed_at_ms = 7;
+  int64 expires_at_ms = 8;
+  uint64 event_sequence = 9;
+}
+// Ephemeral NodeEvent payload. Node identity and event kind are in the envelope.
+message RtcTransportEvent {
+  string stream_id = 1;
+  string subscription_id = 2;
+  string peer_id = 3;
+  RtcOutputSnapshot output = 4;
+  optional uint32 rtt_ms = 5;
+  optional uint32 loss_per_mille = 6;
+  uint64 media_bytes = 7;
+}
+enum RtcAction {
+  RTC_ACTION_UNSPECIFIED = 0;
+  RTC_ACTION_OFFER = 1;
+  RTC_ACTION_ANSWER = 2;
+  RTC_ACTION_RENEW = 3;
+  RTC_ACTION_CLOSE = 4;
+}
+message RtcRequest {
+  string stream_instance_id = 1;
+  string stream_id = 2;
+  string subscription_id = 3;
+  string peer_id = 4;
+  string owner_digest = 5;
+  uint64 negotiation = 6;
+  RtcAction action = 7;
+  string offer = 8;
+  int64 expires_at_ms = 9;
+  string output_id = 10;
+  uint64 sequence = 11;
+}
+message RtcReply {
+  string output_id = 1;
+  uint64 input_generation = 2;
+  uint64 negotiation = 3;
+  string answer = 4;
+  int64 expires_at_ms = 5;
+  bool connected = 6;
+  uint64 video_packets = 7;
+  uint64 audio_packets = 8;
+  bool closed = 9;
+  string audio_codec = 10;
+  // Last submitted audio timestamp source. This is not a playback sync measurement.
+  string audio_clock = 11;
+}

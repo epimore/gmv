@@ -78,6 +78,7 @@ use crate::store::model::{
 use crate::store::persistent::{CommandRepository, IntegrationRepository, UserRepository};
 
 pub(crate) mod onvif;
+pub(crate) mod rtc;
 
 const CSRF_HEADER: &str = "x-csrf-token";
 const DEFAULT_GB_DEVICE_PAGE_SIZE: u32 = 20;
@@ -315,6 +316,8 @@ pub fn router(state: HttpState) -> Router {
         )
         .route("/streams/{stream_id}/stop", post(stop_stream))
         .route("/streams/{stream_id}/release", post(release_stream))
+        .merge(rtc::router())
+        .route("/rtc/observations/{stream}", get(rtc::observations))
         .route("/streams/{stream_id}/speed", post(set_playback_speed))
         .route("/playbacks/{playback_id}/seek", post(seek_playback))
         .route(
@@ -689,6 +692,7 @@ pub fn openapi_contract() -> base::serde_json::Value {
         "x-gmv-http-mqtt-capabilities": integration_capabilities_contract()
     });
     onvif::append_live_business_contract(&mut contract);
+    rtc::openapi(&mut contract);
     contract
 }
 
@@ -3712,7 +3716,7 @@ async fn asyncapi_document(
 }
 
 pub fn asyncapi_contract() -> base::serde_json::Value {
-    base::serde_json::json!({
+    let mut contract = base::serde_json::json!({
         "asyncapi": "3.0.0",
         "info": {
             "title": "GMV Guard 三方 MQTT 接入",
@@ -3877,7 +3881,9 @@ pub fn asyncapi_contract() -> base::serde_json::Value {
         "x-gmv-action-examples": mqtt_action_examples_contract(),
         "x-gmv-event-types": integration_callback_events_contract(),
         "x-gmv-http-mqtt-capabilities": integration_capabilities_contract()
-    })
+    });
+    rtc::asyncapi(&mut contract);
+    contract
 }
 
 async fn api_manifest(
@@ -4030,6 +4036,7 @@ fn open_business_router(state: HttpState) -> Router<HttpState> {
         )
         .route("/streams/{stream_id}/stop", post(stop_stream))
         .route("/streams/{stream_id}/release", post(release_stream))
+        .merge(rtc::router())
         .route("/streams/{stream_id}/speed", post(set_playback_speed))
         .route("/playbacks/{playback_id}/seek", post(seek_playback))
         .route(
@@ -4141,7 +4148,9 @@ async fn authenticate_open_business_request_inner(
     let scope = open_business_scope(request.method(), request.uri().path())
         .ok_or_else(|| HttpError::forbidden("business API capability is not open"))?;
     if !integration.scopes.iter().any(|candidate| candidate == "*")
-        && !integration.permits(scope, now_ms)
+        && (!integration.permits(scope, now_ms)
+            || (matches!(request.uri().path(), "/rtc" | "/rtc/answer")
+                && !integration.permits("streams:write", now_ms)))
     {
         return Err(HttpError::forbidden(format!(
             "integration scope {scope} is required"
@@ -4229,6 +4238,11 @@ async fn authenticate_open_business_request_inner(
             .await?
         {
             HttpCommandClaim::Claimed { command_id, .. } => Some(command_id),
+            HttpCommandClaim::Completed { .. } | HttpCommandClaim::Pending { .. }
+                if parts.uri.path() == "/rtc" =>
+            {
+                None
+            }
             HttpCommandClaim::Pending { operation_id } => {
                 return Err(HttpError::from_operation(
                     GuardError::Conflict("request is already in progress".to_string()),
@@ -4309,6 +4323,11 @@ fn required_header(headers: &HeaderMap, name: &'static str) -> Result<String, Ht
 }
 
 fn open_business_scope(method: &Method, path: &str) -> Option<&'static str> {
+    if (path == "/rtc" && *method == Method::POST)
+        || (path == "/rtc/answer" && *method == Method::GET)
+    {
+        return Some("streams:preview");
+    }
     if let Some(onvif) = path.strip_prefix("/onvif/session-nodes/") {
         return match (method, onvif.split('/').collect::<Vec<_>>().as_slice()) {
             (&Method::POST, [_, "live"] | [_, "live", _, "renew"]) => Some("streams:preview"),

@@ -222,6 +222,8 @@ pub struct HttpConfig {
     #[serde(default)]
     pub onvif_catalog: Option<crate::api::v2::http::onvif::OnvifCatalogConfig>,
     #[serde(default)]
+    pub rtc: Option<crate::api::v2::http::rtc::Config>,
+    #[serde(default)]
     pub analysis: Option<gmv_nodec::frame_transport::Config>,
     #[serde(default = "default_bind_addr")]
     pub bind_addr: SocketAddr,
@@ -247,6 +249,7 @@ impl Default for HttpConfig {
     fn default() -> Self {
         Self {
             onvif_catalog: None,
+            rtc: None,
             analysis: None,
             bind_addr: default_bind_addr(),
             origins: default_origins(),

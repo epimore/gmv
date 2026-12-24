@@ -13,7 +13,7 @@ export class Fmp4Engine extends BaseEngine {
   private destroyed = false;
   private seekToLiveBuffer = false;
 
-  async attach(video: HTMLVideoElement, source: GmvSource): Promise<void> {
+  async attach(video: HTMLVideoElement, source: Extract<GmvSource, { url: string }>): Promise<void> {
     this.video = video;
 
     if (!BrowserProbe.canUseMse()) {

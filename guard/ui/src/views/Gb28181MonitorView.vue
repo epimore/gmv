@@ -570,6 +570,7 @@
     <el-dialog v-model="playerDialog" :title="playerDialogTitle" width="960px" class="monitor-player-dialog"
       :close-on-click-modal="false" :close-on-press-escape="false" destroy-on-close @close="stopCurrentStream">
       <div v-if="selectedChannel" class="monitor-player">
+        <el-switch v-if="rtcAvailable" v-model="rtcSelected" active-text="WebRTC" :disabled="singleOutputSwitching || singleProfileSwitching" />
         <div class="monitor-player-stage">
           <GmvPlayerView ref="singlePlayerRef" :sources="playerSources" :device-id="selectedChannel?.device_id"
             :channel-id="selectedChannel?.channel_id" :title="selectedChannelTitle" :status="playerStatus" :viewers="1"
@@ -584,7 +585,7 @@
             :controls="playerControls" :playback-duration-ms="playbackDurationMs"
             :playback-start-time-ms="playbackStartTimeMs" :playback-end-time-ms="playbackEndTimeMs"
             :confirmed-playback-rate="playerSources[0]?.rateMode === 'remote-stream' ? singlePlaybackAckRate : undefined"
-            :cloud-record-locked-range="singleCloudRecordLockedRange" :output-type="singlePlayerOutputType"
+            :cloud-record-locked-range="singleCloudRecordLockedRange" :output-type="rtcActive ? 'webrtc' : singlePlayerOutputType"
             :output-options="singlePlayerOutputOptions" :output-switching="singleOutputSwitching"
             :stream-profile="lastAction === '历史回放' ? undefined : singleCommittedProfile"
             :stream-profile-verification="lastAction === '历史回放' ? undefined : singleCommittedProfileVerification"
@@ -808,7 +809,7 @@ import {
   listGbResources,
   listStreamOutputs,
   listCloudRecordings,
-  listNodes,
+  listNodes, createRtcSession,
   queryGbChannelRecords,
   releaseStream,
   resetGbResourceConfirmation,
@@ -1488,7 +1489,7 @@ const playerControls = computed<GmvPlayerControlsConfig>(() => {
     items.push('timeline');
   }
   const overflowItems: GmvPlayerControlsConfig['items'] = [];
-  overflowItems.push('outputType');
+  if (!rtcActive.value) overflowItems.push('outputType');
   overflowItems.push('info');
   if (!playback) overflowItems.push('streamProfile');
   if (!playback && channel && canPtz(channel)) overflowItems.push('ptz');
@@ -1508,7 +1509,18 @@ const playbackEndTimeMs = computed(() => {
   const endSec = lastStream.value?.playback_end_time_sec;
   return endSec ? endSec * 1_000 : undefined;
 });
+const rtcNodes = ref<string[]>([]);
+const rtcSelected = ref(false);
+const rtcAvailable = computed(() => lastAction.value !== '历史回放' && lastStream.value?.state === 'running'
+  && !!lastStream.value.subscription_id && rtcNodes.value.includes(lastStream.value.node_id));
+const rtcActive = computed(() => rtcAvailable.value && rtcSelected.value);
+watch(playerDialog, (open) => { if (!open) rtcSelected.value = false; });
 const playerSources = computed<GmvSource[]>(() => {
+  const stream = lastStream.value;
+  if (rtcActive.value && stream?.subscription_id) {
+    return [{ protocol: 'webrtc', codec: streamCodec(stream), rateMode: 'disabled',
+      rtc: createRtcSession(stream.stream_id, stream.subscription_id) }];
+  }
   const endpoint = lastStream.value?.endpoint;
   if (!endpoint) return [];
   const protocol = streamProtocol(endpoint);
@@ -1672,7 +1684,7 @@ function multiCellControls(capabilities: GmvViewCapabilities): GmvPlayerControls
 }
 function playRequestKey(kind: 'preview' | 'playback', channel: GbChannelInfo) { return `${kind}:${channel.device_id}:${channel.channel_id}`; }
 function isPlayRequesting(kind: 'preview' | 'playback', channel: GbChannelInfo) { return playerRequesting.value && pendingPlayKey.value === playRequestKey(kind, channel); }
-function streamProtocol(endpoint: string): GmvSource['protocol'] {
+function streamProtocol(endpoint: string): Exclude<GmvSource['protocol'], 'webrtc'> {
   const path = endpoint.split('?')[0].toLowerCase();
   if (path.endsWith('.fmp4')) return 'fmp4';
   if (path.endsWith('.m3u8')) return 'hls';
@@ -3298,7 +3310,9 @@ async function handleMultiPtz(event: { index: number; payload: GmvPtzCommand }) 
 }
 
 async function loadSessionNodes() {
-  const nodes = (await listNodes()).filter(isGbSessionNode);
+  const all = await listNodes();
+  rtcNodes.value = all.filter((n) => n.capabilities.includes('rtc.preview')).map((n) => n.node_id);
+  const nodes = all.filter(isGbSessionNode);
   sessionNodes.value = nodes;
   listNodeLoading.value = true;
   try {

@@ -2174,6 +2174,21 @@ impl Register {
         Self::init_media_input(media_config, None)
     }
 
+    pub(crate) fn rtc_viewer(stream_id: &str, generation: u64, add: bool) -> bool {
+        let Some(meta) = Self::get().inner.stream_metadata_map.get(stream_id) else {
+            return false;
+        };
+        if meta.lifecycle_generation != generation || meta.closing.load(Ordering::Acquire) {
+            return false;
+        }
+        if add {
+            meta.output_count.add(OutputEnum::WebRtc);
+        } else {
+            meta.output_count.subtract(OutputEnum::WebRtc);
+        }
+        true
+    }
+
     pub fn is_pull_input(stream_id: &str) -> bool {
         let inner = &Self::get().inner;
         inner

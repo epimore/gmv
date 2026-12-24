@@ -4,8 +4,8 @@ use digest_auth::{
     Algorithm, AlgorithmType, AuthContext, Charset, HttpMethod, Qop, WwwAuthenticateHeader,
 };
 use gmv_protocol::session::onvif::v1::{
-    BindVideoTrackRequest, DigestAlgorithm, DigestChallenge, DigestRequest, DigestResponse,
-    PullAuthorization, PullConnection, PullTarget, RtspMethod,
+    BindListenTrackRequest, BindVideoTrackRequest, DigestAlgorithm, DigestChallenge, DigestRequest,
+    DigestResponse, PullAuthorization, PullConnection, PullTarget, RtspMethod,
     pull_authority_server::PullAuthority,
 };
 use sha2::{Digest as _, Sha256};
@@ -26,6 +26,7 @@ pub(super) struct Grant {
 #[derive(Default)]
 pub(super) struct Connection {
     track: Option<Url>,
+    listen: Option<Url>,
     prompt: Option<WwwAuthenticateHeader>,
     seen_nonces: Vec<String>,
     highest_request: u64,
@@ -240,6 +241,43 @@ impl PullAuthority for Live {
         Ok(Response::new(PullTarget { uri }))
     }
 
+    async fn bind_listen_track(
+        &self,
+        request: Request<BindListenTrackRequest>,
+    ) -> Result<Response<PullTarget>, Status> {
+        let input = self
+            .authorize_peer(&request, request.get_ref().connection.as_ref(), false)
+            .await?;
+        let req = request.into_inner();
+        let mut grants = self.0.contexts.lock().await;
+        let grant = grants
+            .get_mut(&input.id)
+            .ok_or_else(|| Status::permission_denied("pull grant is unavailable"))?;
+        grant.assert_generation(
+            req.connection
+                .ok_or_else(|| Status::invalid_argument("missing connection"))?
+                .connection_generation,
+        )?;
+        let track = device::track_target(&grant.target, &req.content_base, &req.audio_control)?;
+        if grant.revoking
+            || grant
+                .connection
+                .track
+                .as_ref()
+                .is_none_or(|video| video == &track)
+            || grant
+                .connection
+                .listen
+                .as_ref()
+                .is_some_and(|old| old != &track)
+        {
+            return Err(Status::permission_denied("listen track binding rejected"));
+        }
+        let uri = track.to_string();
+        grant.connection.listen = Some(track);
+        Ok(Response::new(PullTarget { uri }))
+    }
+
     async fn authorize_request(
         &self,
         request: Request<DigestRequest>,
@@ -296,9 +334,10 @@ impl Grant {
         allow_legacy_md5: bool,
     ) -> Result<Response<DigestResponse>, Status> {
         let state = &mut self.connection;
+        let mut setup = state.track.iter().chain(&state.listen);
         let (method_name, permitted_target) = match method {
             RtspMethod::Describe => ("DESCRIBE", Some(&self.target)),
-            RtspMethod::Setup => ("SETUP", state.track.as_ref()),
+            RtspMethod::Setup => ("SETUP", setup.find(|uri| uri.as_str() == req.target)),
             RtspMethod::Play if state.track.is_some() => ("PLAY", Some(&self.target)),
             RtspMethod::GetParameter if state.track.is_some() => {
                 ("GET_PARAMETER", Some(&self.target))

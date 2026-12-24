@@ -95,6 +95,37 @@
           <el-descriptions-item label="诊断原因" :span="2">{{ managementRow.diagnostic_reason || '-' }}</el-descriptions-item>
           <el-descriptions-item v-if="isDownloadDetail" label="下载格式" :span="2">{{ managementRow.output_format ? mediaFormatLabel(managementRow.output_format) : '-' }}</el-descriptions-item>
         </el-descriptions>
+        <section v-for="(item, index) in rtcHistory" :key="index" class="stream-detail-section">
+          <h4>WebRTC 连接 {{ index + 1 }} · 最近观测</h4>
+          <p v-if="item.current">Stream 快照 {{ new Date(item.current.at).toLocaleTimeString() }} · {{ item.current.connected ? '已连接' : '未连接' }} · 输入代次 {{ item.current.input_generation }} · 协商代次 {{ item.current.generation }} · 视频 {{ item.current.video }} 帧 · 音频 {{ item.current.audio }} 包 · 事件序号 {{ item.current.event_sequence ?? '未知' }}</p>
+          <p v-else>暂无当前活动快照</p>
+          <p v-if="item.reconciled_at">控制连接重连后已核对快照 · {{ new Date(item.reconciled_at).toLocaleTimeString() }}</p>
+          <p v-if="item.player_at">最近收到播放端回报 {{ new Date(item.player_at).toLocaleTimeString() }}{{ rtcNow - item.player_at > 15000 ? ' · 已过期' : '' }}</p>
+          <p v-else>暂无播放端回报</p>
+          <p v-if="item.history_gap">历史观测不完整</p>
+          <el-table v-if="item.transport.length" :data="item.transport" size="small" max-height="180">
+            <el-table-column label="Stream 事件" min-width="196"><template #default="{ row }">#{{ row.sequence }} · {{ transportLabels[row.topic] ?? row.topic }}</template></el-table-column>
+            <el-table-column label="观测时间" width="100"><template #default="{ row }">{{ new Date(row.at).toLocaleTimeString() }}</template></el-table-column>
+            <el-table-column label="协商代次" prop="generation" width="90" />
+            <el-table-column label="传输质量" min-width="240"><template #default="{ row }">
+              <span v-if="row.topic === 'webrtc.quality'">已发 {{ row.media_bytes }} 字节 · RTT {{ row.rtt_ms ?? '未知' }} ms · 丢包 {{ row.loss_per_mille ?? '未知' }} ‰</span>
+              <span v-else>—</span>
+            </template></el-table-column>
+          </el-table>
+          <el-table v-if="item.history.length" :data="item.history" size="small" max-height="240">
+            <el-table-column label="采样时间" width="100"><template #default="{ row }">{{ new Date(row.at).toLocaleTimeString() }}</template></el-table-column>
+            <el-table-column label="路径策略" width="102"><template #default="{ row }">{{ row.policy === 'AUTO' ? '自动' : '仅直连' }}</template></el-table-column>
+            <el-table-column label="协商代次" width="82"><template #default="{ row }">{{ row.generation }}</template></el-table-column>
+            <el-table-column label="Stream 状态"><template #default="{ row }">{{ row.closed ? '已关闭' : row.connected ? '已连接' : '未连接' }} · {{ row.video }} 帧 · 音频 {{ row.audio_codec || '未知编码' }} {{ row.audio }} 包 · {{ row.audio_clock === 'RTCP_SR' ? 'RTCP 时钟映射' : row.audio_clock === 'SOURCE_PTS' ? '媒体源时间戳' : '同步未确认' }}</template></el-table-column>
+            <el-table-column label="播放端观测" min-width="260"><template #default="{ row }">
+              <div v-for="(event, eventIndex) in row.player" :key="eventIndex">{{ event.phase }} · {{ event.path || '未知路径' }} · ICE {{ event.ice ?? '未知' }} · 切换 {{ event.switches }} 次 · 解码 {{ event.frames }} 帧 · 收音 {{ event.audioCodec || '未知编码' }} {{ event.audioPackets }} 包 · RTT {{ event.rttMs ?? '未知' }} ms · 抖动 {{ event.jitterMs ?? '未知' }} ms
+                <div>首帧 {{ event.firstFrameMs ?? '未知' }} ms · 选路切换 {{ event.switchMs ?? '未知' }} ms · 画面恢复 {{ event.recoveryMs ?? '未知' }} ms · {{ event.muted == null ? '静音状态未知' : event.muted ? '已静音' : '未静音' }}</div>
+                <div>视频 {{ event.videoKbps ?? '未知' }} kbps · 重传 {{ event.retransmitPerMille ?? '未知' }} ‰ · 最大帧间隔 {{ event.maxFrameGapMs ?? '未知' }} ms · 浏览器冻结 {{ event.freezes ?? '未知' }} 次 / {{ event.freezeMs ?? '未知' }} ms</div>
+              </div>
+              <span v-if="!row.player.length">暂无播放端观测</span>
+            </template></el-table-column>
+          </el-table>
+        </section>
         <el-alert v-if="managementMediaStopped" class="management-alert" type="warning" :closable="false" title="媒体已停止，会话尚未收敛，可使用强制停止完成关闭。" />
         <section v-if="!isDownloadDetail" class="stream-detail-section">
           <h4>观看概览</h4>
@@ -124,9 +155,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { ApiError, errorMessage, getActiveStreamManagement, listActiveStreamMonitor, listNodes, listStreamHistoryMonitor, stopMonitoredStream, type ActiveStreamDialogItem, type ActiveStreamMonitorItem, type NodeInfo, type StreamHistoryMonitorItem, type StreamMonitorQuery } from '@/api/client';
+import { ApiError, errorMessage, getActiveStreamManagement, getRtcObservations, listActiveStreamMonitor, listNodes, listStreamHistoryMonitor, stopMonitoredStream, type ActiveStreamDialogItem, type ActiveStreamMonitorItem, type RtcOutputView, type NodeInfo, type StreamHistoryMonitorItem, type StreamMonitorQuery } from '@/api/client';
 import GlassPanel from '@/components/GlassPanel.vue';
 import StatusPill from '@/components/StatusPill.vue';
 import { useAuthStore } from '@/stores/auth';
@@ -147,7 +178,39 @@ const historyPageSize = ref(20);
 const historyTotal = ref(0);
 const serverTimeMs = ref(Date.now());
 const managementVisible = ref(false);
+const rtcHistory = ref<RtcOutputView[]>([]);
 const managementRow = ref<ActiveStreamMonitorItem>();
+const transportLabels: Record<string, string> = {
+  'webrtc.connected': '连接就绪', 'webrtc.degraded': '连接中断', 'webrtc.recovering': '重新协商',
+  'webrtc.quality': '传输采样', 'webrtc.failed': '传输失败', 'webrtc.closed': '输出关闭',
+};
+const rtcNow = ref(Date.now());
+watch([managementVisible, managementRow, sessionNodeId], ([visible, row], _, onCleanup) => {
+  rtcHistory.value = [];
+  if (!visible || !row || !nodes.value.some((node) => node.capabilities.includes('rtc.preview'))) return;
+  let disposed = false;
+  let timer: number | undefined;
+  let warned = false;
+  const refresh = async () => {
+    try {
+      const items = await getRtcObservations(row.stream_id);
+      if (!disposed) rtcHistory.value = items;
+      warned = false;
+    } catch {
+      if (!disposed) {
+        rtcHistory.value = rtcHistory.value.map((item) => ({ ...item, current: null }));
+        if (!warned) ElMessage.warning('WebRTC 观测暂不可用');
+        warned = true;
+      }
+    }
+    if (!disposed) {
+      rtcNow.value = Date.now();
+      timer = window.setTimeout(refresh, 3000);
+    }
+  };
+  onCleanup(() => { disposed = true; window.clearTimeout(timer); });
+  void refresh();
+});
 const managementLoadingStreamId = ref('');
 const stopReason = ref('');
 const stopSubmitting = ref(false);

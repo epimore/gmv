@@ -11,6 +11,7 @@ service OnvifLive {
 service PullAuthority {
   rpc AcquireTarget(PullConnection) returns (PullTarget);
   rpc BindVideoTrack(BindVideoTrackRequest) returns (PullTarget);
+  rpc BindListenTrack(BindListenTrackRequest) returns (PullTarget);
   rpc AuthorizeRequest(DigestRequest) returns (DigestResponse);
   // Read-only check of an existing, bound connection generation.
   rpc ValidatePull(PullConnection) returns (PullAuthorization);
@@ -96,6 +97,12 @@ message BindVideoTrackRequest {
   string content_base = 2;
   string aggregate_control = 3;
   string video_control = 4;
+}
+// One additional device-to-Stream audio track on the same presentation.
+message BindListenTrackRequest {
+  PullConnection connection = 1;
+  string content_base = 2;
+  string audio_control = 3;
 }
 enum RtspMethod {
   RTSP_METHOD_UNSPECIFIED = 0;

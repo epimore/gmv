@@ -23,7 +23,7 @@ export class HlsEngine extends BaseEngine {
   private destroyed = false;
   private attaching = false;
 
-  async attach(video: HTMLVideoElement, source: GmvSource): Promise<void> {
+  async attach(video: HTMLVideoElement, source: Extract<GmvSource, { url: string }>): Promise<void> {
     this.destroyed = false;
     this.attaching = true;
     this.video = video;

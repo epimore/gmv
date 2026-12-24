@@ -108,6 +108,7 @@ impl MqttClientConfig {
 pub struct MqttRuntime {
     runtime: Option<base_mqtt::MqttRuntime>,
     pub publisher: MqttPublisher,
+    rtc_transport: bool,
 }
 
 impl MqttRuntime {
@@ -118,6 +119,11 @@ impl MqttRuntime {
         let publisher = MqttPublisher::new(runtime.publisher(), config.retry);
         Ok(Self {
             runtime: Some(runtime),
+            rtc_transport: config.tls
+                || config
+                    .host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback()),
             publisher,
         })
     }
@@ -174,6 +180,18 @@ impl MqttRuntime {
                     .to_string(),
             ));
         }
+        let mut topics = topics;
+        let rtc_topics: Vec<_> = if self.rtc_transport && executor.rtc_enabled() {
+            topics
+                .iter()
+                .filter(|t| !t.contains(['+', '#']))
+                .map(|t| format!("{t}/rtc"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        topics.extend(rtc_topics.iter().cloned());
+        let publisher = self.publisher.clone();
         let subscriptions = topics
             .into_iter()
             .map(|topic_filter| base_mqtt::MqttSubscription {
@@ -189,6 +207,8 @@ impl MqttRuntime {
         self.run_loop(
             cancel,
             Some(CommandRuntime {
+                rtc_topics,
+                publisher,
                 policy,
                 repository,
                 executor,
@@ -230,7 +250,7 @@ impl MqttRuntime {
                         Some(base_mqtt::MqttEvent::Disconnected(_)) => {
                             base::log::warn!("MQTT runtime disconnected");
                         }
-                        Some(base_mqtt::MqttEvent::Publish { topic, payload, .. }) => {
+                        Some(base_mqtt::MqttEvent::Publish { topic, payload, retain }) => {
                             if let Some(activate) = activate.take() {
                                 base::tokio::select! {
                                     biased;
@@ -239,7 +259,13 @@ impl MqttRuntime {
                                 }
                             }
                             if let Some(commands) = commands.as_mut() {
-                                commands.handle(&topic, &payload).await;
+                                if commands.rtc_topics.contains(&topic) {
+                                    if !retain && payload.len() <= 80 * 1024 {
+                                        commands.executor.signal(&commands.integrations, &commands.publisher, &topic, &payload).await;
+                                    }
+                                } else {
+                                    commands.handle(&topic, &payload).await;
+                                }
                             }
                         }
                         None => break,
@@ -254,6 +280,8 @@ impl MqttRuntime {
 }
 
 struct CommandRuntime {
+    rtc_topics: Vec<String>,
+    publisher: MqttPublisher,
     policy: MqttCommandPolicy,
     repository: CommandIdRepository,
     executor: MqttCommandExecutor,

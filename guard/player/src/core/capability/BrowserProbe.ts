@@ -38,6 +38,7 @@ export class BrowserProbe {
     if (source.protocol === 'fmp4') return this.canUseFetchStream() && this.canPlayFmp4(source);
     if (source.protocol === 'hls') return this.canUseMse() || this.canNativeHls(video);
     if (source.protocol === 'flv') return this.canPlayFlv();
+    if (source.protocol === 'webrtc') return typeof RTCPeerConnection !== 'undefined';
     if (source.protocol === 'mp4') return this.canPlayMp4(video, source);
     return false;
   }

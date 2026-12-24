@@ -74,58 +74,13 @@ async fn mixed_catalog_preview_profiles() -> Result<()> {
         vec![&mut guard, &mut onvif, &mut gb, &mut stream],
     )
     .await?;
-    let camera = Camera::start(network.camera, Codec::H264, &deployment.device_password).await?;
-    let soap = Soap::start(
-        network.camera,
-        &deployment.device_password,
-        true,
-        vec![
-            Profile {
-                id: 9,
-                source: 7,
-                codec: "H264",
-                uri: camera.uri().into(),
-            },
-            Profile {
-                id: 4,
-                source: 3,
-                codec: "H265",
-                uri: String::new(),
-            },
-        ],
-    )
-    .await?;
-    let enrolled = enroll(&client, &soap.address).await?;
-    let device = client
-        .get(&format!(
-            "{PREFIX}/devices/{}",
-            field(&enrolled, "device_id")
-        ))
-        .await?;
-    let channel = device["channels"]
-        .as_array()
-        .context("NVR channels")?
-        .iter()
-        .position(|ch| ch["profiles"][0]["encoding"] == "H264")
-        .context("H264 channel")?;
-    let profile = &device["channels"][channel]["profiles"][0];
-    assert_eq!(profile.get("bitrate_kbps"), Some(&Value::Null));
-    assert_eq!(profile.get("frame_rate"), Some(&Value::Null));
-    let live = Live {
-        guard: &client,
-        device,
+    verify_catalog_camera(&client, &network, &deployment).await?;
+    let codec = if enabled("GMV_RTC_HEVC") {
+        Codec::H265
+    } else {
+        Codec::H264
     };
-    let subscription = id();
-    live.start(&subscription, channel, 0).await?;
-    live.ready(&subscription, |_| true, false).await?;
-    assert_eq!(camera.count("PLAY"), 1);
-    assert_eq!(
-        live.stop(&subscription).await?["device_teardown"],
-        "confirmed"
-    );
-
-    let (stats, mut device) =
-        register_camera(&client, &deployment, sip_port, Codec::H264, &[]).await?;
+    let (stats, mut device) = register_camera(&client, &deployment, sip_port, codec, &[]).await?;
     let contract = client.get("/api-docs/openapi.json").await?;
     let preview = &contract["paths"]["/openapi/v1/gb28181/devices/{device_id}/channels/{channel_id}/preview"]
         ["post"];
@@ -140,7 +95,7 @@ async fn mixed_catalog_preview_profiles() -> Result<()> {
         .context("sub profile")?;
     let mut streams = Vec::new();
     for profile in [None, Some(sub)] {
-        streams.push(check_preview(&client, &deployment.origin, profile, None).await?);
+        streams.push(check_preview(&client, &deployment.origin, profile, codec, false).await?);
         timeout(Duration::from_secs(25), async {
             while stats.byes.load(Ordering::Relaxed) < streams.len() {
                 sleep(Duration::from_millis(100)).await;
@@ -152,6 +107,16 @@ async fn mixed_catalog_preview_profiles() -> Result<()> {
     assert_ne!(streams[0], streams[1]);
     assert_eq!(stats.invites.load(Ordering::Relaxed), 2);
     assert_eq!(stats.byes.load(Ordering::Relaxed), 2);
+    if enabled("GMV_ONVIF_RTC") {
+        mqtt_preview(&client, deployment.directory.path(), codec).await?;
+        timeout(Duration::from_secs(25), async {
+            while stats.byes.load(Ordering::Relaxed) < 3 {
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await?;
+        assert_eq!(stats.invites.load(Ordering::Relaxed), 3);
+    }
     device.shutdown().await;
     stream.stop().await?;
     gb.stop().await?;
@@ -274,7 +239,7 @@ async fn run_gb(
     if startup_faults.contains(&StartupFault::AuthorizationExpired) {
         check_reused_hold_failure(&client, &session_config, &stats, a_id, b_id).await?;
     }
-    check_preview(&client, &deployment.origin, Some("main"), Some(codec)).await?;
+    check_preview(&client, &deployment.origin, Some("main"), codec, true).await?;
     let before = await_window(&client, b_id, "decoded_frames", false).await?;
     assert_eq!(
         stats.invites.load(Ordering::Relaxed),
@@ -812,11 +777,117 @@ async fn await_gb_catalog(client: &Guard, device: &mut JoinSet<Result<()>>) -> R
     Ok(())
 }
 
+async fn verify_catalog_camera(
+    client: &Guard,
+    network: &Network,
+    deployment: &Deployment<'_>,
+) -> Result<()> {
+    let camera = Camera::start(network.camera, Codec::H264, &deployment.device_password).await?;
+    let soap = Soap::start(
+        network.camera,
+        &deployment.device_password,
+        true,
+        vec![
+            Profile {
+                id: 9,
+                source: 7,
+                codec: "H264",
+                uri: camera.uri().into(),
+            },
+            Profile {
+                id: 4,
+                source: 3,
+                codec: "H265",
+                uri: String::new(),
+            },
+        ],
+    )
+    .await?;
+    let enrolled = enroll(client, &soap.address).await?;
+    let device = client
+        .get(&format!(
+            "{PREFIX}/devices/{}",
+            field(&enrolled, "device_id")
+        ))
+        .await?;
+    let channel = device["channels"]
+        .as_array()
+        .context("NVR channels")?
+        .iter()
+        .position(|ch| ch["profiles"][0]["encoding"] == "H264")
+        .context("H264 channel")?;
+    let profile = &device["channels"][channel]["profiles"][0];
+    assert_eq!(profile.get("bitrate_kbps"), Some(&Value::Null));
+    assert_eq!(profile.get("frame_rate"), Some(&Value::Null));
+    let live = Live {
+        guard: client,
+        device,
+    };
+    let subscription = id();
+    live.start(&subscription, channel, 0).await?;
+    live.ready(&subscription, |_| true, false).await?;
+    assert_eq!(camera.count("PLAY"), 1);
+    assert_eq!(
+        live.stop(&subscription).await?["device_teardown"],
+        "confirmed"
+    );
+
+    Ok(())
+}
+
+async fn mqtt_preview(guard: &Guard, directory: &std::path::Path, codec: Codec) -> Result<()> {
+    let (mut client, task, mut broker) = test_broker(
+        guard,
+        directory,
+        &["streams:preview", "streams:read", "streams:write"],
+    )
+    .await?;
+    let mut start = client.command("stream.start", DEVICE, json!({}), false);
+    start["payload"] =
+        json!({"channel_id":CHANNEL,"session_node_id":PLATFORM,"output_type":"fmp4"});
+    if enabled("GMV_GB_LISTEN") {
+        start["payload"]["audio_codec"] = json!("aac");
+    }
+    let live = client.call(&start).await?;
+    let stream = field(&live, "stream_id");
+    let subscription = field(&live, "subscription_id");
+    crate::rtc::verify(
+        crate::rtc::Binding::GbMqtt(&mut client),
+        stream,
+        subscription,
+        codec.label(),
+    )
+    .await?;
+    let samples = guard
+        .get(&format!("/api/v2/rtc/observations/{stream}"))
+        .await?;
+    ensure!(
+        samples
+            .as_array()
+            .is_some_and(|items| items
+                .iter()
+                .any(|item| item["history"]
+                    .as_array()
+                    .is_some_and(|events| events.iter().any(|e| e["generation"] == 2
+                        && e["closed"] == true
+                        && e["video"].as_u64().unwrap_or_default() > 0)))),
+        "missing MQTT RTC observations"
+    );
+    let mut release = client.command("stream.release", stream, json!({}), false);
+    release["payload"] = json!({"subscription_id":subscription});
+    client.call(&release).await?;
+    client.cancel.cancel();
+    task.await??;
+    broker.kill().await?;
+    Ok(())
+}
+
 async fn check_preview(
     client: &Guard,
     origin: &str,
     profile: Option<&str>,
-    capture: Option<Codec>,
+    codec: Codec,
+    capture: bool,
 ) -> Result<String> {
     let devices = client.get("/api/v2/devices").await?;
     let device = devices
@@ -831,6 +902,9 @@ async fn check_preview(
     let mut request = json!({
         "request_id": id(), "session_node_id": device["session_node_id"], "output_type": "fmp4",
     });
+    if enabled("GMV_GB_LISTEN") {
+        request["audio_codec"] = json!("aac");
+    }
     if let Some(profile) = profile {
         request["stream_profile"] = json!(profile);
     }
@@ -874,7 +948,7 @@ async fn check_preview(
             "unverified"
         }
     );
-    let sample = capture.map(|codec| format!("gb28181-{}", codec.label()));
+    let sample = capture.then(|| format!("gb28181-{}", codec.label()));
     decode_sample(
         client,
         field(&preview, "endpoint"),
@@ -883,6 +957,15 @@ async fn check_preview(
     )
     .await?;
     let stream_id = field(&preview, "stream_id");
+    if enabled("GMV_ONVIF_RTC") && !capture {
+        crate::rtc::verify(
+            crate::rtc::Binding::Ui(client),
+            stream_id,
+            field(&preview, "subscription_id"),
+            codec.label(),
+        )
+        .await?;
+    }
     client
         .post(
             &format!("/api/v2/streams/{stream_id}/release"),
@@ -1045,6 +1128,11 @@ fn program_stream_map(stream_type: u8) -> Vec<u8> {
         0,
         0,
     ];
+    if enabled("GMV_GB_LISTEN") {
+        psm[5] += 4;
+        psm[11] += 4;
+        psm.extend_from_slice(&[if enabled("GMV_RTC_AAC") { 0x0f } else { 0x90 }, 0xc0, 0, 0]);
+    }
     let mut crc = u32::MAX;
     for &byte in &psm {
         crc ^= u32::from(byte) << 24;
@@ -1093,6 +1181,8 @@ async fn send_program_video(
     let mut interval = tokio::time::interval(Duration::from_millis(100));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let psm = program_stream_map(program.stream_type);
+    let listen = enabled("GMV_GB_LISTEN");
+    let mut next_aac = None;
     for (index, frame) in program.access_units.iter().cycle().enumerate() {
         interval.tick().await;
         let offset = (index / program.access_units.len()) as u64 * 270_000;
@@ -1109,6 +1199,21 @@ async fn send_program_video(
         timestamp(&mut pes, 0x30, frame.pts + offset);
         timestamp(&mut pes, 0x10, scr);
         pes.extend_from_slice(&frame.bytes);
+        if listen && enabled("GMV_RTC_AAC") {
+            let at = next_aac.get_or_insert(scr);
+            while *at < scr + 9000 {
+                pes.extend_from_slice(&[0, 0, 1, 0xc0, 0, 19, 0x84, 0x80, 5]);
+                timestamp(&mut pes, 0x20, *at);
+                pes.extend_from_slice(&[0xff, 0xf1, 0x60, 0x40, 1, 0x7f, 0xfc, 1, 24, 32, 7]);
+                *at += 5760;
+            }
+        } else if listen {
+            for n in 0..5 {
+                pes.extend_from_slice(&[0, 0, 1, 0xc0, 0, 168, 0x84, 0x80, 5]);
+                timestamp(&mut pes, 0x20, scr + 1800 * n);
+                pes.extend_from_slice(&[0xd5; 160]);
+            }
+        }
 
         for (fragment, payload) in pes.chunks(1200).enumerate() {
             sequence = sequence.wrapping_add(1);
@@ -1182,7 +1287,8 @@ async fn serve_device(port: u16, fixture: Arc<Program>, stats: Arc<MediaCounts>)
                             _ => bail!("unexpected live profile"),
                         };
                         let answer_ssrc = if fault == Some(StartupFault::InvalidAnswer) { ssrc + 1 } else { ssrc };
-                        let sdp = format!("v=0\r\no={DEVICE} 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 30000 RTP/AVP 96\r\na=sendonly\r\na=rtpmap:96 PS/90000\r\n{echo}y={answer_ssrc:010}\r\n");
+                        let audio=if enabled("GMV_GB_LISTEN") && enabled("GMV_RTC_AAC") {"f=v//5/10/1/256a/6/8/3\r\n"}else if enabled("GMV_GB_LISTEN") {"f=v//5/10/1/256a/1/8/1\r\n"}else{""};
+                        let sdp = format!("v=0\r\no={DEVICE} 0 0 IN IP4 127.0.0.1\r\ns=Play\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video 30000 RTP/AVP 96\r\na=sendonly\r\na=rtpmap:96 PS/90000\r\n{echo}y={answer_ssrc:010}\r\n{audio}");
                         respond(&sip, remote, message, &format!("Contact: {contact}\r\nContent-Type: application/sdp\r\n"), &sdp).await?;
                         if matches!(fault, Some(StartupFault::EarlyRegistration | StartupFault::AuthorizationExpired)) {
                             stats.startup_gate.notified().await;

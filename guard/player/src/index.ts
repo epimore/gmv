@@ -25,6 +25,7 @@ export type {
   GmvProtocol,
   GmvPtzCommand,
   GmvSource,
+  RtcSignal, RtcReply, RtcProgress, GmvRtcSession,
   GmvSourceAudioState,
   GmvStreamProfile,
   GmvStreamProfileOption,

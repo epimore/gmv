@@ -279,9 +279,9 @@ pub(crate) async fn execute_mqtt(
     })
 }
 
-struct LiveControl {
-    connection: CatalogConnection,
-    store: InMemoryGuardStore,
+pub(in crate::api::v2::http) struct LiveControl {
+    pub(in crate::api::v2::http) connection: CatalogConnection,
+    pub(in crate::api::v2::http) store: InMemoryGuardStore,
 }
 
 impl LiveControl {
@@ -325,7 +325,7 @@ impl LiveControl {
         subscription_reply(response, &expected)
     }
 
-    async fn query(
+    pub(in crate::api::v2::http) async fn query(
         &self,
         node: &str,
         owner: SubscriptionRequest,

@@ -197,9 +197,13 @@ async fn run_analysis(
         && crash_owner.is_none()
     {
         Some(
-            analysis_broker(&client, deployment.directory.path())
-                .await
-                .context("start MQTT analysis broker")?,
+            test_broker(
+                &client,
+                deployment.directory.path(),
+                &["ai:read", "ai:write"],
+            )
+            .await
+            .context("start MQTT analysis broker")?,
         )
     } else {
         None
@@ -907,9 +911,10 @@ async fn install_temporal_model(directory: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-async fn analysis_broker(
+async fn test_broker(
     client: &Guard,
     directory: &std::path::Path,
+    scopes: &[&str],
 ) -> Result<(
     mqtt::Client,
     tokio::task::JoinHandle<Result<(), base_mqtt::MqttError>>,
@@ -925,9 +930,9 @@ async fn analysis_broker(
         .post(
             "/api/v2/integrations/business",
             json!({
-                "request_id": id(), "name": "ONVIF video analysis MQTT test", "transport": "mqtt",
+                "request_id": id(), "name": "Media MQTT test", "transport": "mqtt",
                 "inbound_enabled": true, "outbound_enabled": false, "enabled": true,
-                "scopes": ["ai:read", "ai:write"],
+                "scopes": scopes,
             }),
         )
         .await?;

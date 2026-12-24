@@ -163,6 +163,7 @@ pub(super) struct Deployment<'a> {
     pub(super) guard: Value,
     session: Value,
     pub(super) stream: Value,
+    pub(super) bus_cut: Option<tokio::sync::watch::Sender<bool>>,
     pub(super) avai_fingerprint: String,
     pub admin_password: String,
     pub device_password: String,
@@ -192,18 +193,18 @@ impl<'a> Deployment<'a> {
             }))?,
         )?;
 
-        let [web, bus, catalog, stream_rpc, pull, stream_http, passive] = ports();
+        let [web, bus, catalog, stream_rpc, pull, http, passive, rtc] = ports();
         let origin = format!("http://127.0.0.1:{web}");
         let session_endpoint = format!("https://{}:{catalog}", network.session);
         let stream_endpoint = format!("https://{}:{pull}", network.stream);
-        let stream_origin = format!("http://{}:{stream_http}", network.stream);
+        let stream_origin = format!("http://{}:{http}", network.stream);
         let log = json!({"file": false, "level": "warn"});
         let guard_bus = if network.namespace.is_some() {
             "0.0.0.0"
         } else {
             "127.0.0.1"
         };
-        let guard = json!({"log": log, "guard": {
+        let mut guard = json!({"log": log, "guard": {
             "http": {"bind_addr": format!("127.0.0.1:{web}"), "origins": [origin], "tls": {"enabled": false},
                 "ui_dist_dir": root().join("guard/ui/dist"),
                 "onvif_catalog": {"ca_certificate": "ca.pem", "client_certificate": "guard.pem",
@@ -228,9 +229,9 @@ impl<'a> Deployment<'a> {
                 "allow_legacy_md5": enabled("GMV_ONVIF_LEGACY_MD5"),
                 "streams": {"stream-lab": {"endpoint": stream_endpoint, "certificate_sha256": stream_fingerprint}}});
         }
-        let stream = json!({"log": log, "stream": {}, "guard": {"endpoint": format!("http://{}:{bus}", network.session)}, "server": {
+        let mut stream = json!({"log": log, "stream": {}, "guard": {"endpoint": format!("http://{}:{bus}", network.session)}, "server": {
             "installation_id": "onvif-smoke", "name": "stream-lab",
-            "http": {"listen_addr": format!("{}:{stream_http}", network.stream), "public_url": stream_origin, "allowed_origins": [origin]},
+            "http": {"listen_addr": format!("{}:{http}", network.stream), "public_url": stream_origin, "allowed_origins": [origin]},
             "grpc": {"listen_addr": format!("{}:{stream_rpc}", network.stream), "advertised_url": format!("http://{}:{stream_rpc}", network.stream)},
             "media": {"mode": "single", "listen_ip": network.stream, "advertised_host": network.stream, "port": passive},
             "onvif_pull": {"listen": format!("{}:{pull}", network.stream), "advertised": stream_endpoint, "zone": "lab",
@@ -238,6 +239,24 @@ impl<'a> Deployment<'a> {
                 "client_certificate": "stream.pem", "client_private_key": "stream.key",
                 "sessions": {"camera-lab": {"authority": session_endpoint, "certificate_sha256": session_fingerprint}}}
         }});
+        if live && enabled("GMV_ONVIF_RTC") {
+            guard["guard"]["http"]["rtc"] = json!({
+                "ca":"ca.pem", "certificate":"guard.pem", "private_key":"guard.key",
+                "streams":{"stream-lab":format!("https://{}:{rtc}",network.stream)}
+            });
+            let media_ip: Ipv4Addr = env::var("GMV_RTC_MEDIA_IP")
+                .unwrap_or_else(|_| network.stream.to_string())
+                .parse()?;
+            ensure!(
+                media_ip.is_private() || media_ip.is_loopback(),
+                "RTC local address"
+            );
+            stream["server"]["rtc"] = json!({
+                "listen": format!("{}:{rtc}",network.stream), "media_ip":media_ip,
+                "certificate":"stream.pem", "private_key":"stream.key", "client_ca":"ca.pem",
+                "guard_certificate_sha256":guard_fingerprint
+            });
+        }
         Ok(Self {
             directory,
             origin,
@@ -248,10 +267,47 @@ impl<'a> Deployment<'a> {
             guard,
             session,
             stream,
+            bus_cut: None,
             avai_fingerprint,
             admin_password,
             device_password,
         })
+    }
+
+    pub fn start_turn(&mut self) -> Result<Child> {
+        let directory = self.directory.path();
+        let [port] = ports();
+        let ip: Ipv4Addr = field(&self.stream["server"]["rtc"], "media_ip").parse()?;
+        ensure!(
+            ip.is_private() || ip.is_loopback(),
+            "local TURN fixture only"
+        );
+        let _bound = std::net::UdpSocket::bind((ip, 0))?;
+        let loopback = if ip.is_loopback() {
+            "allow-loopback-peers\n"
+        } else {
+            ""
+        };
+        let key = format!("{}{}", id(), id());
+        write_private(&directory.join("turn.key"), key.as_bytes())?;
+        self.guard["guard"]["http"]["rtc"]["turn"] =
+            json!({"secret_file":"turn.key","address":format!("{ip}:{port}")});
+        let config = format!(
+            "no-cli\nno-tls\nno-dtls\nno-multicast-peers\nno-tcp-relay\nrealm=lab.invalid\nuse-auth-secret\nstatic-auth-secret={key}\nlistening-ip={ip}\nrelay-ip={ip}\nlistening-port={port}\n{loopback}denied-peer-ip=0.0.0.0-255.255.255.255\nallowed-peer-ip={ip}\nrelay-threads=1\ntotal-quota=8\nmin-port=21000\nmax-port=21031\npidfile=turn.pid\nlog-file=stdout\n"
+        );
+        write_private(&directory.join("turn.conf"), config.as_bytes())?;
+        let mut command = Command::new("turnserver");
+        if let Some(path) = env::var_os("GMV_TEST_TURN_LIB") {
+            command.env("LD_LIBRARY_PATH", path);
+        }
+        command
+            .args(["-c", "turn.conf"])
+            .current_dir(directory)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("start local coturn")
     }
 
     pub fn session_guard_fingerprint(&self) -> &str {

@@ -204,6 +204,7 @@ pub async fn start_guard(
     let mqtt_executor = MqttCommandExecutor::new(operations.clone(), api_store.clone())
         .with_auth(auth.clone())
         .with_onvif(catalog)
+        .with_rtc(web_config.rtc.clone(), persistent.command_repository())
         .with_analysis(analysis)
         .with_media_https_http2_verified(config.http.media_https_http2_verified)
         .with_dynamic_result_outbox(
@@ -251,6 +252,7 @@ pub async fn start_guard(
         spawn_outbox_worker(&runtime, persistent.outbox_repository(), delivery)?,
     ));
     let node_control = node_rpc::NodeControlHub::default();
+    let rtc = web_config.rtc.clone();
     let web = web::serve(
         web_config,
         listeners.web,
@@ -270,6 +272,7 @@ pub async fn start_guard(
         rpc_config,
         listeners.rpc,
         node_rpc::NodeRpcState {
+            rtc,
             registry,
             store: api_store.clone(),
             auth,

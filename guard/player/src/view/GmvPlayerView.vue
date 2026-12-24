@@ -470,7 +470,7 @@ function resetMediaStats() {
 
 function formatProtocol(protocol?: GmvSource['protocol']) {
   if (!protocol) return '-';
-  return ({ flv: 'HTTP-FLV', hls: 'HLS-fMP4', fmp4: 'HTTP-fMP4', mp4: 'MP4' } as const)[protocol];
+  return ({ flv: 'HTTP-FLV', hls: 'HLS-fMP4', fmp4: 'HTTP-fMP4', mp4: 'MP4', webrtc: 'WebRTC' } as const)[protocol];
 }
 
 function formatVideoCodec(codec?: GmvSource['codec']) {
@@ -557,7 +557,7 @@ async function mountPlayer(sources = props.sources) {
   destroyPlayerSlot(slot);
 
   let slotSource = sources[0];
-  selectedSourceUrl.value = hasActivePlayback ? selectedSourceUrl.value : sources[0].url;
+  selectedSourceUrl.value = hasActivePlayback ? selectedSourceUrl.value : sources[0].url ?? '';
   const core = new GmvPlayerCore({
     video,
     sources,
@@ -584,7 +584,7 @@ async function mountPlayer(sources = props.sources) {
     activeVideoSlot.value = slot;
     activePlaybackReady.value = true;
     activeSource.value = slotSource;
-    selectedSourceUrl.value = slotSource.url;
+    selectedSourceUrl.value = slotSource.url ?? '';
     viewState.value = 'playing';
     isLoading.value = false;
     lastError.value = '';
@@ -668,7 +668,7 @@ async function mountPlayer(sources = props.sources) {
 }
 
 function sameSourceContract(left: GmvSource | undefined, right: GmvSource): boolean {
-  return left?.url === right.url
+  return !!left && left.url === right.url && left.rtc?.peerId === right.rtc?.peerId
     && left.protocol === right.protocol
     && left.codec === right.codec
     && left.mimeCodec === right.mimeCodec

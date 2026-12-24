@@ -163,6 +163,14 @@ impl Daemon<StreamBootstrap> for App {
                     .with_media_endpoints(media_endpoints.clone())
                     .with_media_tx(tx.clone()),
             );
+            if let Some(config) = &self.conf.rtc {
+                node.endpoints.push(config.start(
+                    node.identity.clone(),
+                    &network_rt,
+                    control_rpc.clone(),
+                )?);
+                node.capabilities.push("rtc.preview".into());
+            }
             if let Some(config) = &self.conf.analysis {
                 node.endpoints
                     .push(config.start(node.identity.clone(), &network_rt)?);

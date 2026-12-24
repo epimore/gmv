@@ -5,7 +5,7 @@ import { BaseEngine } from './BaseEngine';
 export class Mp4Engine extends BaseEngine {
   readonly protocol = 'mp4' as const;
 
-  attach(video: HTMLVideoElement, source: GmvSource): void {
+  attach(video: HTMLVideoElement, source: Extract<GmvSource, { url: string }>): void {
     this.video = video;
     const mimeCodec = source.mimeCodec ?? 'video/mp4';
     if (video.canPlayType(mimeCodec) === '') {

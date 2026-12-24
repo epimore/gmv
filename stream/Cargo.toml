@@ -22,12 +22,14 @@ rsmpeg = { version = "0.14.2", default-features = false, features = [
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { workspace = true, features = ["cors"] }
 axum-server = { workspace = true, features = ["tls-rustls"] }
+opus = "0.4"
 rtp-types = "0.1"
 rtsp-types = "0.2"
 sdp-types = "0.1"
 digest_auth = "0.3"
 base64 = "0.22"
 sha2 = "0.10"
+str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
 uuid.workspace = true
 socket2 = "0.6"
 fs2 = "0.4"

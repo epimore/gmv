@@ -163,7 +163,21 @@ pub enum GuardEventPublish {
 }
 
 pub fn publish_guard_event(topic: &str, payload: impl Into<Vec<u8>>) -> GuardEventPublish {
-    let payload = payload.into();
+    let sequence = GUARD_EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    enqueue_guard_event(
+        topic,
+        format!("stream-event-{sequence}"),
+        EventPriority::P1,
+        payload.into(),
+    )
+}
+
+pub(crate) fn enqueue_guard_event(
+    topic: &str,
+    event_id: String,
+    priority: EventPriority,
+    payload: Vec<u8>,
+) -> GuardEventPublish {
     let Some(sender) = GUARD_EVENT_SENDER.get() else {
         base::log::warn!(
             "guard event outbound skipped: topic={topic}, reason=event_sender_not_initialized, payload_bytes={}",
@@ -171,12 +185,10 @@ pub fn publish_guard_event(topic: &str, payload: impl Into<Vec<u8>>) -> GuardEve
         );
         return GuardEventPublish::Unavailable;
     };
-    let sequence = GUARD_EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let event_id = format!("stream-event-{sequence}");
     let event = NodeEvent {
         event_id: event_id.clone(),
         topic: topic.to_string(),
-        priority: EventPriority::P1 as i32,
+        priority: priority as i32,
         payload,
     };
     match sender.try_send(event) {
@@ -389,6 +401,29 @@ impl StreamControlRpc {
             #[cfg(test)]
             admission_pauses: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    pub(crate) async fn watch_rtc_subscription(
+        &self,
+        stream: &str,
+        subscription: &str,
+    ) -> Option<base::tokio::sync::watch::Receiver<bool>> {
+        let mut control = self.inner.lock().await;
+        control.prune_terminal_subscriptions(now_ms());
+        let key = (stream.to_owned(), subscription.to_owned());
+        if control.terminal_subscriptions.contains_key(&key) {
+            return None;
+        }
+        control
+            .rtc_subscriptions
+            .retain(|_, tx| tx.receiver_count() > 0);
+        Some(
+            control
+                .rtc_subscriptions
+                .entry(key)
+                .or_insert_with(|| base::tokio::sync::watch::channel(false).0)
+                .subscribe(),
+        )
     }
 
     pub(crate) async fn remove_closed_pull_outputs(&self, stream_id: &str) {
@@ -613,9 +648,8 @@ impl StreamControl for StreamControlRpc {
     ) -> Result<tonic::Response<ReleaseSubscriptionOutputsResponse>, tonic::Status> {
         let request = request.into_inner();
         base::log::debug!(
-            "stream_control.release_subscription_outputs, req: stream_id={}, subscription_id={}",
-            request.stream_id,
-            request.subscription_id
+            "stream_control.release_subscription_outputs, req: stream_id={}",
+            request.stream_id
         );
         let mut control = self.inner.lock().await;
         Ok(tonic::Response::new(
@@ -862,6 +896,7 @@ pub struct StreamControlAdapter {
     streams: HashMap<String, StreamRuntime>,
     outputs: HashMap<String, OutputRuntime>,
     terminal_subscriptions: HashMap<(String, String), i64>,
+    rtc_subscriptions: HashMap<(String, String), base::tokio::sync::watch::Sender<bool>>,
     finalized_streams: HashMap<String, FinalizedStreamRuntime>,
     restart_close_watches: HashMap<String, RestartCloseWatch>,
     media_tx: Option<mpsc::Sender<crate::media::MediaDispatch>>,
@@ -985,6 +1020,7 @@ impl StreamControlAdapter {
             streams: HashMap::new(),
             outputs: HashMap::new(),
             terminal_subscriptions: HashMap::new(),
+            rtc_subscriptions: HashMap::new(),
             finalized_streams: HashMap::new(),
             restart_close_watches: HashMap::new(),
             media_tx: None,
@@ -2034,8 +2070,12 @@ impl StreamControlAdapter {
         }
         let now_ms = now_ms();
         self.prune_terminal_subscriptions(now_ms);
+        let key = (request.stream_id.clone(), request.subscription_id.clone());
+        if let Some(stop) = self.rtc_subscriptions.remove(&key) {
+            stop.send_replace(true);
+        }
         self.terminal_subscriptions.insert(
-            (request.stream_id.clone(), request.subscription_id.clone()),
+            key,
             now_ms.saturating_add(TERMINAL_SUBSCRIPTION_RETENTION_MS),
         );
         let output_ids = self
@@ -3093,6 +3133,21 @@ mod tests {
             control.create_output(request).error.unwrap().code,
             "idempotency_conflict"
         );
+    }
+
+    #[tokio::test]
+    async fn rtc_revocation_stops_only_bound_peers_and_rejects_late_offers() {
+        let rpc = StreamControlRpc::new(StreamControlAdapter::new(
+            Default::default(),
+            endpoint("rtp", "rtp", "127.0.0.1", 30000),
+        ));
+        let a = rpc.watch_rtc_subscription("live", "a").await.unwrap();
+        let b = rpc.watch_rtc_subscription("live", "b").await.unwrap();
+        let a2 = rpc.watch_rtc_subscription("live", "a").await.unwrap();
+        rpc.release_pull_outputs("live", "a").await.unwrap();
+        assert!(*a.borrow() && *a2.borrow() && !*b.borrow());
+        assert!(rpc.watch_rtc_subscription("live", "a").await.is_none());
+        assert!(rpc.watch_rtc_subscription("other", "a").await.is_some());
     }
 
     #[tokio::test]
