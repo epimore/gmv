@@ -43,6 +43,7 @@ struct StoreInner {
     command_ids: HashMap<String, i64>,
     integration_delivery_keys: HashMap<(String, String), i64>,
     playback_tickets: HashMap<String, PlaybackTicketRecord>,
+    revoked_onvif_outputs: HashMap<(String, String), i64>,
     revoked_onvif_subscriptions: HashMap<(String, String), i64>,
     stream_session_owners: HashMap<String, StreamSessionOwnerRecord>,
     stream_input_owners: HashMap<String, StreamSessionOwnerRecord>,
@@ -337,7 +338,13 @@ impl InMemoryGuardStore {
         inner
             .revoked_onvif_subscriptions
             .retain(|_, expires| *expires > now);
+        inner
+            .revoked_onvif_outputs
+            .retain(|_, expires| *expires > now);
         if ticket.expires_at_ms <= now
+            || inner
+                .revoked_onvif_outputs
+                .contains_key(&(ticket.stream_id.clone(), ticket.output_id.clone()))
             || inner
                 .revoked_onvif_subscriptions
                 .contains_key(&(ticket.stream_id.clone(), ticket.subscription_id.clone()))
@@ -346,6 +353,20 @@ impl InMemoryGuardStore {
         }
         inner.playback_tickets.insert(ticket.token.clone(), ticket);
         true
+    }
+
+    pub(crate) fn revoke_onvif_output_tickets(&self, stream_id: &str, output_id: &str, now: i64) {
+        let mut inner = self.inner.write();
+        // A create RPC may have completed before close, with ticket issuance still pending.
+        inner
+            .revoked_onvif_outputs
+            .retain(|_, expires| *expires > now);
+        inner
+            .revoked_onvif_outputs
+            .insert((stream_id.to_owned(), output_id.to_owned()), now + 120_000);
+        inner
+            .playback_tickets
+            .retain(|_, ticket| ticket.stream_id != stream_id || ticket.output_id != output_id);
     }
 
     pub fn revoke_onvif_subscription_tickets(
@@ -836,6 +857,24 @@ mod tests {
             absolute_expires_at_ms: i64::MAX,
             renewal_count: 0,
         }
+    }
+
+    #[test]
+    fn closing_output_blocks_late_tickets_but_allows_reopened_output() {
+        let store = InMemoryGuardStore::default();
+        let mut ticket = playback_ticket("viewer", "", 45_000);
+        ticket.subscription_id = "hold".into();
+        ticket.output_id = "first".into();
+        assert!(store.insert_onvif_playback_ticket(ticket.clone(), 100));
+        store.revoke_onvif_output_tickets("stream-a", "first", 200);
+        assert!(store.get_playback_ticket("viewer").is_none());
+        assert!(!store.insert_onvif_playback_ticket(ticket.clone(), 300));
+        ticket.output_id = "second".into();
+        assert!(store.insert_onvif_playback_ticket(ticket.clone(), 400));
+        store.revoke_onvif_output_tickets("stream-a", "first", 500);
+        assert!(store.get_playback_ticket("viewer").is_some());
+        store.revoke_onvif_subscription_tickets("stream-a", "hold", 600);
+        assert!(!store.insert_onvif_playback_ticket(ticket, 700));
     }
 
     #[test]

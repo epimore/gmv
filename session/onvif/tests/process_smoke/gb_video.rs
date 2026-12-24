@@ -140,7 +140,7 @@ async fn mixed_catalog_preview_profiles() -> Result<()> {
         .context("sub profile")?;
     let mut streams = Vec::new();
     for profile in [None, Some(sub)] {
-        streams.push(check_preview(&client, &deployment.origin, profile).await?);
+        streams.push(check_preview(&client, &deployment.origin, profile, None).await?);
         timeout(Duration::from_secs(25), async {
             while stats.byes.load(Ordering::Relaxed) < streams.len() {
                 sleep(Duration::from_millis(100)).await;
@@ -274,7 +274,7 @@ async fn run_gb(
     if startup_faults.contains(&StartupFault::AuthorizationExpired) {
         check_reused_hold_failure(&client, &session_config, &stats, a_id, b_id).await?;
     }
-    check_preview(&client, &deployment.origin, Some("main")).await?;
+    check_preview(&client, &deployment.origin, Some("main"), Some(codec)).await?;
     let before = await_window(&client, b_id, "decoded_frames", false).await?;
     assert_eq!(
         stats.invites.load(Ordering::Relaxed),
@@ -812,7 +812,12 @@ async fn await_gb_catalog(client: &Guard, device: &mut JoinSet<Result<()>>) -> R
     Ok(())
 }
 
-async fn check_preview(client: &Guard, origin: &str, profile: Option<&str>) -> Result<String> {
+async fn check_preview(
+    client: &Guard,
+    origin: &str,
+    profile: Option<&str>,
+    capture: Option<Codec>,
+) -> Result<String> {
     let devices = client.get("/api/v2/devices").await?;
     let device = devices
         .as_array()
@@ -869,7 +874,14 @@ async fn check_preview(client: &Guard, origin: &str, profile: Option<&str>) -> R
             "unverified"
         }
     );
-    decode_media(client, field(&preview, "endpoint"), origin).await?;
+    let sample = capture.map(|codec| format!("gb28181-{}", codec.label()));
+    decode_sample(
+        client,
+        field(&preview, "endpoint"),
+        origin,
+        sample.as_deref(),
+    )
+    .await?;
     let stream_id = field(&preview, "stream_id");
     client
         .post(
@@ -906,6 +918,12 @@ async fn create_program_video(codec: Codec, path: &std::path::Path) -> Result<Pr
             "keyint=10:bframes=2:scenecut=0:repeat-headers=1:pools=none:frame-threads=1:log-level=error",
         ),
     };
+    let low_delay = enabled("GMV_GB_NO_B_FRAMES");
+    let params = if low_delay {
+        params.replace("bframes=2", "bframes=0")
+    } else {
+        params.to_owned()
+    };
     let result = rtsp::ffmpeg()
         .args([
             "-nostdin",
@@ -924,7 +942,7 @@ async fn create_program_video(codec: Codec, path: &std::path::Path) -> Result<Pr
             "-threads",
             "1",
             options,
-            params,
+            &params,
         ])
         .arg(path)
         .output()
@@ -940,10 +958,8 @@ async fn create_program_video(codec: Codec, path: &std::path::Path) -> Result<Pr
         "GB28181 fixture is three seconds at 10 fps"
     );
     ensure!(
-        access_units
-            .windows(2)
-            .any(|pair| pair[1].pts < pair[0].pts),
-        "GB28181 fixture must contain B frames"
+        access_units.iter().map(|unit| unit.pts).is_sorted() == low_delay,
+        "unexpected GB28181 presentation order"
     );
     Ok(Program {
         stream_type: if codec == Codec::H264 { 0x1b } else { 0x24 },

@@ -1,0 +1,11 @@
+[package]
+name = "gmv-rtc-lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
+serde_json = "1"

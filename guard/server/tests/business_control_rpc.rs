@@ -865,7 +865,7 @@ fn guard_business_control_uses_registered_rpc_endpoints_for_live_ptz_and_stop() 
                 gmv_guard_server::api::v2::model::StreamOutputState::Ready
             );
             let own_outputs = control
-                .list_stream_outputs_for_subscription(&stream.stream_id, Some("viewer-output"))
+                .list_stream_outputs_for_subscription(&stream.stream_id, Some("viewer-output-ready"))
                 .await
                 .unwrap();
             assert_eq!(own_outputs.len(), 1);
@@ -2002,7 +2002,12 @@ impl StreamControl for FakeStream {
                     } else {
                         OutputState::Ready as i32
                     },
-                    subscription_id: "viewer-output".to_string(),
+                    subscription_id: if failed {
+                        "viewer-output-failed"
+                    } else {
+                        "viewer-output-ready"
+                    }
+                    .to_string(),
                     failure: failed.then(|| ErrorDetail {
                         code: "output_format_unsupported".to_string(),
                         message: "pcm_alaw is not supported in MP4".to_string(),

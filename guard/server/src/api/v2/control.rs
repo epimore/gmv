@@ -13,6 +13,7 @@ use gmv_protocol::common::v1::{
     EndpointMode, ErrorDetail, NodeIdentity as ProtoIdentity, NodeKind as ProtoNodeKind,
     OperationRef, ResourceRef,
 };
+use gmv_protocol::session::onvif::v1::{LiveState, LiveSubscription};
 use gmv_protocol::session::v1::session_control_client::SessionControlClient;
 use gmv_protocol::session::v1::{
     CloudRecordingSummary, ControlPtzRequest, CreateCloudRecordingRequest, CreateGbDeviceRequest,
@@ -55,8 +56,8 @@ use crate::lease::{LeaseRequest, LeaseService};
 use crate::route::RouteService;
 use crate::store::InMemoryGuardStore;
 use crate::store::model::{
-    BroadcastOperationRecord, BroadcastTargetRecord, EndpointModeRecord, NodeRecord, RouteRecord,
-    StreamSessionOwnerRecord,
+    BroadcastOperationRecord, BroadcastTargetRecord, EndpointModeRecord, LeaseRecord, NodeRecord,
+    RouteRecord, StreamSessionOwnerRecord,
 };
 
 mod video;
@@ -2545,7 +2546,7 @@ impl BusinessControl {
             output_type,
             audio_codec,
             subscription_id,
-            0,
+            None,
         )
         .await
     }
@@ -2557,9 +2558,14 @@ impl BusinessControl {
         output_type: &str,
         audio_codec: &str,
         subscription_id: &str,
-        subscription_expires_at_ms: i64,
+        onvif: Option<&LiveSubscription>,
     ) -> GuardResult<StreamOutputSummary> {
-        let stream = self.stream_node_for_resource(stream_id)?;
+        if onvif.is_some_and(|owner| owner.subscription_id != subscription_id) {
+            return Err(GuardError::InvalidIdentity(
+                "subscription mismatch".to_owned(),
+            ));
+        }
+        let stream = self.stream_node_for_resource(stream_id, onvif)?;
         let stream_grpc = grpc_uri(&stream)?;
         let mut client = StreamControlClient::new(connect_rpc(&stream_grpc, "stream").await?);
         let request = CreateOutputRequest {
@@ -2572,7 +2578,7 @@ impl BusinessControl {
             endpoint_mode: EndpointMode::Single as i32,
             audio_codec: audio_codec.to_string(),
             subscription_id: subscription_id.to_string(),
-            subscription_expires_at_ms,
+            subscription_expires_at_ms: onvif.map_or(0, |reply| reply.expires_at_epoch_ms),
         };
         let edge = RpcEdge::new(
             "stream",
@@ -2597,9 +2603,24 @@ impl BusinessControl {
             edge.invalid_response("output_missing");
             GuardError::Conflict("stream create_output returned no output".to_string())
         })?;
+        if output.output_id.is_empty() || output.output_id != response.output_id {
+            edge.invalid_response("output_id_mismatch");
+            return Err(GuardError::Conflict(
+                "invalid stream output identity".to_owned(),
+            ));
+        }
         let output_id = output.output_id.clone();
         let deadline = Instant::now() + STREAM_OUTPUT_READY_TIMEOUT;
         loop {
+            if output.stream_id != stream_id || output.subscription_id != subscription_id {
+                edge.invalid_response("output_owner_mismatch");
+                return Err(GuardError::Conflict(
+                    "stream output ownership changed".to_owned(),
+                ));
+            }
+            if onvif.is_some() {
+                self.stream_node_for_resource(stream_id, onvif)?;
+            }
             match OutputState::try_from(output.state).unwrap_or(OutputState::Failed) {
                 OutputState::Ready => {
                     edge.success();
@@ -2692,7 +2713,16 @@ impl BusinessControl {
         stream_id: &str,
         subscription_id: Option<&str>,
     ) -> GuardResult<Vec<StreamOutputSummary>> {
-        let stream = self.stream_node_for_resource(stream_id)?;
+        self.bound_outputs(stream_id, subscription_id, None).await
+    }
+
+    pub(crate) async fn bound_outputs(
+        &self,
+        stream_id: &str,
+        subscription_id: Option<&str>,
+        onvif: Option<&LiveSubscription>,
+    ) -> GuardResult<Vec<StreamOutputSummary>> {
+        let stream = self.stream_node_for_resource(stream_id, onvif)?;
         let stream_grpc = grpc_uri(&stream)?;
         let mut client = StreamControlClient::new(connect_rpc(&stream_grpc, "stream").await?);
         let edge = RpcEdge::new(
@@ -2709,14 +2739,24 @@ impl BusinessControl {
                 })
                 .await,
         )?;
+        if onvif.is_some() {
+            self.stream_node_for_resource(stream_id, onvif)?;
+        }
         edge.success();
         Ok(response
             .outputs
             .into_iter()
             .filter(|output| {
-                subscription_id.is_none_or(|expected| output.subscription_id == expected)
+                output.stream_id == stream_id
+                    && subscription_id.is_none_or(|expected| output.subscription_id == expected)
+                    && onvif.is_none_or(|owner| output.subscription_id == owner.subscription_id)
             })
-            .map(stream_output_summary)
+            .map(|mut output| {
+                if onvif.is_some() {
+                    output.endpoint.clear();
+                }
+                stream_output_summary(output)
+            })
             .collect())
     }
 
@@ -2725,7 +2765,7 @@ impl BusinessControl {
         stream_id: &str,
         output_type: &str,
     ) -> GuardResult<()> {
-        self.stream_node_for_resource(stream_id)?;
+        self.stream_node_for_resource(stream_id, None)?;
         if output_type.trim().eq_ignore_ascii_case("ll_hls")
             && self
                 .store
@@ -2748,7 +2788,33 @@ impl BusinessControl {
         stream_id: &str,
         output_id: &str,
     ) -> GuardResult<bool> {
-        let stream = self.stream_node_for_resource(stream_id)?;
+        self.close_bound_output(operation_id, stream_id, output_id, None)
+            .await
+    }
+
+    pub(crate) async fn close_bound_output(
+        &self,
+        operation_id: &str,
+        stream_id: &str,
+        output_id: &str,
+        onvif: Option<&LiveSubscription>,
+    ) -> GuardResult<bool> {
+        if let Some(owner) = onvif {
+            if output_id.is_empty()
+                || !self
+                    .bound_outputs(stream_id, None, Some(owner))
+                    .await?
+                    .iter()
+                    .any(|output| output.output_id == output_id)
+            {
+                return Err(GuardError::InvalidIdentity(
+                    "ONVIF output is not bound to this subscription".to_owned(),
+                ));
+            }
+            self.store
+                .revoke_onvif_output_tickets(stream_id, output_id, now_ms());
+        }
+        let stream = self.stream_node_for_resource(stream_id, onvif)?;
         let stream_grpc = grpc_uri(&stream)?;
         let mut client = StreamControlClient::new(connect_rpc(&stream_grpc, "stream").await?);
         let request = CloseOutputRequest {
@@ -2788,7 +2854,7 @@ impl BusinessControl {
         stream_id: &str,
         subscription_id: &str,
     ) -> GuardResult<()> {
-        let stream = self.stream_node_for_resource(stream_id)?;
+        let stream = self.stream_node_for_resource(stream_id, None)?;
         let stream_grpc = grpc_uri(&stream)?;
         let mut client = StreamControlClient::new(connect_rpc(&stream_grpc, "stream").await?);
         let edge = RpcEdge::new(
@@ -2825,14 +2891,44 @@ impl BusinessControl {
         Ok(())
     }
 
-    fn stream_node_for_resource(&self, stream_id: &str) -> GuardResult<NodeRecord> {
-        let (_, route) = self
+    fn stream_node_for_resource(
+        &self,
+        stream_id: &str,
+        onvif: Option<&LiveSubscription>,
+    ) -> GuardResult<NodeRecord> {
+        let (_, route) = self.output_allocation(stream_id, onvif)?;
+        self.store
+            .get_node(&route.node_id)
+            .filter(|node| node.identity.instance_id == route.instance_id)
+            .ok_or_else(|| GuardError::NotFound(format!("node {}", route.node_id)))
+    }
+
+    pub(super) fn output_allocation(
+        &self,
+        stream_id: &str,
+        onvif: Option<&LiveSubscription>,
+    ) -> GuardResult<(LeaseRecord, RouteRecord)> {
+        let (lease, route) = self
             .store
             .resolve_active_allocation(stream_id)?
             .ok_or_else(|| GuardError::NotFound(format!("stream {stream_id}")))?;
-        self.store
-            .get_node(&route.node_id)
-            .ok_or_else(|| GuardError::NotFound(format!("node {}", route.node_id)))
+        if (lease.stream_type == "onvif.pull.tcp") != onvif.is_some()
+            || onvif.is_some_and(|owner| {
+                owner.state != LiveState::Ready as i32
+                    || owner.expires_at_epoch_ms <= now_ms()
+                    || owner.subscription_id.is_empty()
+                    || owner.stream_id != stream_id
+                    || owner.lease_id != lease.lease_id
+                    || owner.route_id != route.route_id
+                    || owner.stream_node_id != route.node_id
+                    || owner.stream_instance_id != route.instance_id
+            })
+        {
+            return Err(GuardError::InvalidIdentity(
+                "stream requires a current subscription binding".to_owned(),
+            ));
+        }
+        Ok((lease, route))
     }
 
     pub async fn set_playback_speed(
@@ -4847,6 +4943,82 @@ mod tests {
     use gmv_protocol::common::v1::ErrorDetail;
 
     use super::*;
+
+    #[test]
+    fn onvif_output_requires_exact_current_binding_even_without_a_stream_prefix() {
+        let store = InMemoryGuardStore::default();
+        let owner = LiveSubscription {
+            subscription_id: Uuid::new_v4().to_string(),
+            stream_id: "opaque".into(),
+            stream_node_id: "stream".into(),
+            stream_instance_id: "current".into(),
+            lease_id: "lease".into(),
+            route_id: "route".into(),
+            state: LiveState::Ready as i32,
+            expires_at_epoch_ms: now_ms() + 45_000,
+            ..Default::default()
+        };
+        store
+            .insert_lease(LeaseRecord {
+                lease_id: owner.lease_id.clone(),
+                route_id: owner.route_id.clone(),
+                resource_id: owner.stream_id.clone(),
+                stream_type: "onvif.pull.tcp".into(),
+                node_id: owner.stream_node_id.clone(),
+                instance_id: owner.stream_instance_id.clone(),
+                idempotency_key: "allocate".into(),
+                constraints: HashMap::new(),
+                endpoints: vec![],
+                state: LeaseState::Confirmed,
+                expires_at_ms: owner.expires_at_epoch_ms,
+            })
+            .unwrap();
+        store.upsert_route(RouteRecord {
+            route_id: owner.route_id.clone(),
+            resource_id: owner.stream_id.clone(),
+            node_id: owner.stream_node_id.clone(),
+            instance_id: owner.stream_instance_id.clone(),
+            state: RouteState::Running,
+            desired_generation: 1,
+            observed_generation: 1,
+            observed_sequence: 1,
+        });
+        let control = BusinessControl::new(store);
+        assert!(control.output_allocation("opaque", Some(&owner)).is_ok());
+        assert!(control.output_allocation("opaque", None).is_err());
+        for stale in [
+            LiveSubscription {
+                state: LiveState::Stopped as i32,
+                ..owner.clone()
+            },
+            LiveSubscription {
+                expires_at_epoch_ms: now_ms(),
+                ..owner.clone()
+            },
+            LiveSubscription {
+                lease_id: "old".into(),
+                ..owner.clone()
+            },
+            LiveSubscription {
+                route_id: "old".into(),
+                ..owner.clone()
+            },
+            LiveSubscription {
+                stream_instance_id: "old".into(),
+                ..owner.clone()
+            },
+            LiveSubscription {
+                stream_node_id: "other".into(),
+                ..owner.clone()
+            },
+            LiveSubscription {
+                stream_id: "other".into(),
+                ..owner
+            },
+        ] {
+            assert!(control.output_allocation("opaque", Some(&stale)).is_err());
+        }
+    }
 
     #[test]
     fn stream_output_summary_preserves_actual_media_metadata() {

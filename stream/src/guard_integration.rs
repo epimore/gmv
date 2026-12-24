@@ -1876,9 +1876,24 @@ impl StreamControlAdapter {
                     .filter(|value| !value.is_empty())
             })
             .unwrap_or(&request.stream_id);
-        let output_id = format!("out-{output_type}-{operation_id}");
+        // ONVIF renews the same hold across close/reopen. Only reuse a live binding.
+        let output_id = if request.stream_id.starts_with("onvif-") {
+            self.outputs
+                .values()
+                .find(|existing| {
+                    existing.stream_id == request.stream_id
+                        && existing.subscription_id == request.subscription_id
+                        && existing.output_type == output_type
+                })
+                .map(|output| output.output_id.clone())
+                .unwrap_or_else(|| format!("onvif-output-{}", uuid::Uuid::new_v4()))
+        } else {
+            format!("out-{output_type}-{operation_id}")
+        };
         if let Some(mut existing) = self.outputs.get(&output_id).cloned() {
-            if existing.subscription_id != request.subscription_id {
+            if existing.stream_id != request.stream_id
+                || existing.subscription_id != request.subscription_id
+            {
                 return CreateOutputResponse {
                     output_id: String::new(),
                     endpoints: self.playback_endpoints(),
@@ -3007,6 +3022,77 @@ mod tests {
                 .any(|output| output.output_type == "fmp4")
         );
         assert_eq!(output_resource_type("hls"), output_resource_type("ll_hls"));
+    }
+
+    #[test]
+    fn onvif_reopen_fences_late_close_and_reuses_only_active_bindings() {
+        let node = StreamGuardNode::new(
+            "stream-1",
+            "inst-1",
+            "127.0.0.1",
+            "http://127.0.0.1:18080",
+            18080,
+            false,
+            30000,
+        );
+        let mut control =
+            StreamControlAdapter::new(node.identity, endpoint("rtp", "rtp", "127.0.0.1", 30000));
+        for id in ["onvif-a", "onvif-b", "gb-a", "gb-b"] {
+            control.streams.insert(
+                id.to_owned(),
+                StreamRuntime {
+                    lease_id: format!("lease-{id}"),
+                    route_id: format!("route-{id}"),
+                    endpoints: vec![],
+                    state: StreamState::Receiving,
+                    primary_output_format: String::new(),
+                },
+            );
+        }
+        let mut request = CreateOutputRequest {
+            operation: Some(operation("same")),
+            stream_id: "onvif-a".to_owned(),
+            output_type: "fmp4".to_owned(),
+            subscription_id: uuid::Uuid::new_v4().to_string(),
+            subscription_expires_at_ms: now_ms() + 30_000,
+            ..Default::default()
+        };
+        let first = control.create_output(request.clone()).output.unwrap();
+        assert_eq!(
+            control.create_output(request.clone()).output_id,
+            first.output_id
+        );
+        let close = CloseOutputRequest {
+            stream_id: request.stream_id.clone(),
+            output_id: first.output_id.clone(),
+            ..Default::default()
+        };
+        assert!(control.close_output(close.clone()).closed);
+        let second = control.create_output(request.clone()).output.unwrap();
+        assert_ne!(first.output_id, second.output_id);
+        assert!(!control.close_output(close).closed);
+        assert!(control.outputs.contains_key(&second.output_id));
+        request.stream_id = "onvif-b".to_owned();
+        assert_ne!(
+            control
+                .create_output(request.clone())
+                .output
+                .unwrap()
+                .output_id,
+            second.output_id
+        );
+        request.subscription_expires_at_ms = now_ms() - 1;
+        assert_eq!(
+            control.create_output(request.clone()).error.unwrap().code,
+            "subscription_terminal"
+        );
+        request.stream_id = "gb-a".to_owned();
+        assert!(control.create_output(request.clone()).error.is_none());
+        request.stream_id = "gb-b".to_owned();
+        assert_eq!(
+            control.create_output(request).error.unwrap().code,
+            "idempotency_conflict"
+        );
     }
 
     #[tokio::test]

@@ -367,10 +367,17 @@ async fn verify_playback(
     assert!(field(&output, "mime_codec").contains(codec.mime()));
     let endpoint = field(&output, "endpoint");
     assert!(endpoint.starts_with(&deployment.stream_origin));
-    decode_media(live.guard, endpoint, &deployment.origin).await?;
+    decode_sample(
+        live.guard,
+        endpoint,
+        &deployment.origin,
+        Some(&format!("onvif-{}", codec.label())),
+    )
+    .await?;
     if enabled("GMV_ONVIF_BROWSER") {
         browser(deployment, codec, field(&output, "mime_codec")).await?;
     }
+    verify_output_binding(live, &second, &first, &output).await?;
     revoke_first(live, &first).await?;
     assert_eq!(primary.count("connected"), 1);
     assert_eq!(primary.count("TEARDOWN"), 0);
@@ -517,9 +524,74 @@ async fn verify_profile_changes(live: &Live<'_>, fixture: &Soap) -> Result<()> {
     Ok(())
 }
 
+async fn verify_output_binding(
+    live: &Live<'_>,
+    held: &str,
+    other: &str,
+    output: &Value,
+) -> Result<()> {
+    let stream_id = field(output, "stream_id");
+    let output_id = field(output, "output_id");
+    assert_eq!(
+        live.renew(held, true).await?["output"]["output_id"],
+        output_id
+    );
+    for path in [
+        format!("{PREFIX}/live/{other}/outputs/{output_id}/close"),
+        format!("{PREFIX}/live/{held}/outputs/out-fmp4-{held}/close"),
+    ] {
+        assert_eq!(
+            live.guard.post_status(&path, json!({})).await?,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        live.guard
+            .post_status(
+                &format!("/api/v2/streams/{stream_id}/outputs/{output_id}/close"),
+                json!({})
+            )
+            .await?,
+        StatusCode::BAD_REQUEST
+    );
+    Ok(())
+}
+
+async fn reopen_output(live: &Live<'_>, held: &str, output_id: &str) -> Result<Value> {
+    assert_eq!(
+        live.guard
+            .post(
+                &format!("{PREFIX}/live/{held}/outputs/{output_id}/close"),
+                json!({}),
+            )
+            .await?["closed"],
+        true
+    );
+    let reopened = live.renew(held, true).await?;
+    assert_ne!(reopened["output"]["output_id"], output_id);
+    assert_eq!(
+        live.guard
+            .post_status(
+                &format!("{PREFIX}/live/{held}/outputs/{output_id}/close"),
+                json!({})
+            )
+            .await?,
+        StatusCode::FORBIDDEN
+    );
+    Ok(reopened)
+}
+
 async fn revoke_first(live: &Live<'_>, first: &str) -> Result<()> {
-    let output = live.renew(first, true).await?["output"].clone();
-    let endpoint = field(&output, "endpoint");
+    let original = live.renew(first, true).await?;
+    let reopened = reopen_output(live, first, field(&original["output"], "output_id")).await?;
+    assert!(
+        live.guard
+            .media(field(&original["output"], "endpoint"))
+            .await?
+            .status()
+            .is_client_error()
+    );
+    let endpoint = field(&reopened["output"], "endpoint");
     let mut media = live.guard.media(endpoint).await?;
     let mut init = Vec::new();
     while init.len() < 1024 {
@@ -554,14 +626,25 @@ async fn revoke_first(live: &Live<'_>, first: &str) -> Result<()> {
 }
 
 async fn decode_media(guard: &Guard, endpoint: &str, origin: &str) -> Result<()> {
+    decode_sample(guard, endpoint, origin, None).await
+}
+
+async fn decode_sample(
+    guard: &Guard,
+    endpoint: &str,
+    origin: &str,
+    sample: Option<&str>,
+) -> Result<()> {
     let mut response = guard.media(endpoint).await?;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
         origin
     );
+    let capture = sample.zip(env::var_os("GMV_RTC_LAB_SAMPLES"));
     let mut data = Vec::new();
-    while data.len() < 48 * 1024 {
+    let minimum = if capture.is_some() { 96 } else { 48 };
+    while data.len() < minimum * 1024 {
         data.extend(
             response
                 .chunk()
@@ -606,6 +689,12 @@ async fn decode_media(guard: &Guard, endpoint: &str, origin: &str) -> Result<()>
         output.stdout.len() >= 5 * 192 * 128 * 3 / 2,
         "fewer than five decoded frames"
     );
+    if let Some((name, directory)) = capture {
+        let path = std::path::PathBuf::from(directory).join(format!("{name}.mp4"));
+        let mut file = tokio::fs::File::create_new(path).await?;
+        file.write_all(&data).await?;
+        file.flush().await?;
+    }
     Ok(())
 }
 
@@ -1015,17 +1104,7 @@ async fn expired_hold(
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert!(live.guard.media(endpoint).await?.status().is_client_error());
-    let output_id = field(&other["output"], "output_id");
-    assert_eq!(
-        live.guard
-            .post(
-                &format!("{PREFIX}/live/{held}/outputs/{output_id}/close"),
-                json!({}),
-            )
-            .await?["closed"],
-        true
-    );
-    let reopened = live.renew(&held, true).await?;
+    let reopened = reopen_output(live, &held, field(&other["output"], "output_id")).await?;
     let next = id();
     live.start(&next, 0, 0).await?;
     live.renew(&next, true).await?;

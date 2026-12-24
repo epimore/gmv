@@ -112,7 +112,7 @@ pub(super) async fn renew(
             &reply.subscription_id,
             &session_token,
             &principal,
-            Some(reply.expires_at_epoch_ms),
+            Some(&reply),
         )?)
     } else {
         None
@@ -144,11 +144,7 @@ pub(super) async fn outputs(
     let reply = control
         .query(&node, owner(subscription_id, &principal))
         .await?;
-    let mut outputs = control.outputs(&reply).await?;
-    for output in &mut outputs {
-        output.endpoint.clear();
-    }
-    Ok(Json(outputs))
+    Ok(Json(control.outputs(&reply).await?))
 }
 
 pub(super) async fn close_output(
@@ -200,13 +196,13 @@ pub(crate) async fn execute_mqtt(
         .ok_or_else(|| GuardError::NotFound("ONVIF catalog is not configured".to_owned()))?;
     let control = LiveControl { connection, store };
     let result: Result<Value, HttpError> = async {
-        if command.target.is_empty() {
+        if command.target.trim().is_empty() {
             return Err(HttpError::bad_request("ONVIF command target is required"));
         }
         if command.action.as_str() == "stream.start" {
             let payload: MqttStart = from_value(command.payload.clone())
                 .map_err(|_| HttpError::bad_request("invalid ONVIF MQTT start payload"))?;
-            if payload.protocol != "onvif" {
+            if payload.protocol != "onvif" || payload.session_node_id.trim().is_empty() {
                 return Err(HttpError::bad_request("unsupported MQTT source protocol"));
             }
             let reply = control.start(&payload.session_node_id, StartPreview {
@@ -222,6 +218,15 @@ pub(crate) async fn execute_mqtt(
             .map_err(|_| HttpError::bad_request("invalid ONVIF MQTT subscription payload"))?;
         if payload.protocol != "onvif" || uuid::Uuid::parse_str(&command.target).is_err() {
             return Err(HttpError::bad_request("invalid ONVIF MQTT subscription target"));
+        }
+        let action = command.action.as_str();
+        if (action != "stream.output.create"
+            && (command.payload.get("output_type").is_some() || command.payload.get("audio_codec").is_some()))
+            || (action != "stream.output.close" && command.payload.get("output_id").is_some())
+            || command.payload.get("audio_codec").is_some_and(Value::is_null)
+            || payload.session_node_id.trim().is_empty()
+        {
+            return Err(HttpError::bad_request("unexpected ONVIF MQTT subscription fields"));
         }
         let owner = SubscriptionRequest {
             subscription_id: command.target.clone(),
@@ -240,17 +245,14 @@ pub(crate) async fn execute_mqtt(
                 let output = issue_stream_output_ticket(
                     &control.store, auth, output, &reply.subscription_id, "",
                     &RequestPrincipal { username: consumer_id, role: Role::Viewer, ui_session: None },
-                    Some(reply.expires_at_epoch_ms),
+                    Some(&reply),
                 )?;
                 Ok(base::serde_json::to_value(output)
                     .map_err(|_| HttpError::internal("cannot encode ONVIF output"))?)
             }
             "stream.output.list" => {
                 let reply = control.query(node, owner).await?;
-                let mut outputs = control.outputs(&reply).await?;
-                for output in &mut outputs {
-                    output.endpoint.clear();
-                }
+                let outputs = control.outputs(&reply).await?;
                 Ok(base::serde_json::to_value(outputs)
                     .map_err(|_| HttpError::internal("cannot encode ONVIF outputs"))?)
             }
@@ -304,6 +306,7 @@ impl LiveControl {
         consumer_id: String,
     ) -> Result<LiveSubscription, HttpError> {
         let (channel, instance) = self.connection.connect(&self.store, node).await?;
+        let expected = payload.subscription_id.clone();
         let response = OnvifLiveClient::new(channel)
             .start_live(request(
                 StartLiveRequest {
@@ -319,9 +322,7 @@ impl LiveControl {
                 &instance,
             )?)
             .await;
-        Ok(response
-            .map_err(|error| rpc_error(error.code()))?
-            .into_inner())
+        subscription_reply(response, &expected)
     }
 
     async fn query(
@@ -330,12 +331,11 @@ impl LiveControl {
         owner: SubscriptionRequest,
     ) -> Result<LiveSubscription, HttpError> {
         let (channel, instance) = self.connection.connect(&self.store, node).await?;
+        let expected = owner.subscription_id.clone();
         let response = OnvifLiveClient::new(channel)
             .query_live(request(owner, &instance)?)
             .await;
-        Ok(response
-            .map_err(|error| rpc_error(error.code()))?
-            .into_inner())
+        subscription_reply(response, &expected)
     }
 
     async fn renew(
@@ -344,12 +344,11 @@ impl LiveControl {
         owner: SubscriptionRequest,
     ) -> Result<LiveSubscription, HttpError> {
         let (channel, instance) = self.connection.connect(&self.store, node).await?;
+        let expected = owner.subscription_id.clone();
         let response = OnvifLiveClient::new(channel)
             .renew_live(request(owner, &instance)?)
             .await;
-        let reply = response
-            .map_err(|error| rpc_error(error.code()))?
-            .into_inner();
+        let reply = subscription_reply(response, &expected)?;
         self.store.update_onvif_ticket_hold(
             &reply.stream_id,
             &reply.subscription_id,
@@ -365,12 +364,11 @@ impl LiveControl {
         owner: SubscriptionRequest,
     ) -> Result<LiveSubscription, HttpError> {
         let (channel, instance) = self.connection.connect(&self.store, node).await?;
+        let expected = owner.subscription_id.clone();
         let response = OnvifLiveClient::new(channel)
             .stop_live(request(owner, &instance)?)
             .await;
-        Ok(response
-            .map_err(|error| rpc_error(error.code()))?
-            .into_inner())
+        subscription_reply(response, &expected)
     }
 
     async fn open_output(
@@ -383,7 +381,6 @@ impl LiveControl {
             return Err(rpc_error(tonic::Code::FailedPrecondition));
         }
         let control = BusinessControl::new(self.store.clone());
-        control.validate_stream_output_target(&reply.stream_id, format)?;
         Ok(control
             .create_stream_output_until(
                 &reply.subscription_id,
@@ -391,7 +388,7 @@ impl LiveControl {
                 format,
                 audio_codec,
                 &reply.subscription_id,
-                reply.expires_at_epoch_ms,
+                Some(reply),
             )
             .await?)
     }
@@ -404,7 +401,7 @@ impl LiveControl {
             return Ok(Vec::new());
         }
         Ok(BusinessControl::new(self.store.clone())
-            .list_stream_outputs_for_subscription(&reply.stream_id, Some(&reply.subscription_id))
+            .bound_outputs(&reply.stream_id, None, Some(reply))
             .await?)
     }
 
@@ -413,20 +410,32 @@ impl LiveControl {
         reply: &LiveSubscription,
         output_id: &str,
     ) -> Result<bool, HttpError> {
-        let owned = ["fmp4", "flv", "hls", "ll_hls"]
-            .iter()
-            .any(|format| output_id == format!("out-{format}-{}", reply.subscription_id));
-        if !owned {
-            return Err(HttpError::forbidden(
-                "ONVIF output belongs to a different subscription",
-            ));
-        }
-        self.store
-            .revoke_playback_tickets_for_output(&reply.stream_id, output_id);
-        Ok(BusinessControl::new(self.store.clone())
-            .close_stream_output(&reply.subscription_id, &reply.stream_id, output_id)
-            .await?)
+        BusinessControl::new(self.store.clone())
+            .close_bound_output(
+                &reply.subscription_id,
+                &reply.stream_id,
+                output_id,
+                Some(reply),
+            )
+            .await
+            .map_err(|error| match error {
+                GuardError::InvalidIdentity(message) => HttpError::forbidden(message),
+                other => other.into(),
+            })
     }
+}
+
+fn subscription_reply(
+    response: Result<tonic::Response<LiveSubscription>, tonic::Status>,
+    expected: &str,
+) -> Result<LiveSubscription, HttpError> {
+    let reply = response
+        .map_err(|error| rpc_error(error.code()))?
+        .into_inner();
+    if reply.subscription_id != expected {
+        return Err(rpc_error(tonic::Code::FailedPrecondition));
+    }
+    Ok(reply)
 }
 
 fn owner(subscription_id: String, principal: &RequestPrincipal) -> SubscriptionRequest {

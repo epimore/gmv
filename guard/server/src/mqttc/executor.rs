@@ -130,6 +130,23 @@ impl MqttCommandExecutor {
                 )
                 .await;
             }
+            let target_key = match command.action.as_str() {
+                "stream.start" => Some("device_id"),
+                "stream.release" | "stream.output.list" | "stream.output.create" => {
+                    Some("stream_id")
+                }
+                "stream.output.close" => Some("output_id"),
+                _ => None,
+            };
+            if let Some(key) = target_key
+                && !command.target.trim().is_empty()
+                && let Some(value) = command.payload.get(key)
+                && value.as_str() != Some(command.target.as_str())
+            {
+                return Err(GuardError::InvalidConfig(format!(
+                    "conflicting MQTT {key} and target"
+                )));
+            }
             match command.action {
                 CommandAction::StreamStart => {
                     let device_id = payload_string(&command.payload, "device_id")
@@ -431,11 +448,6 @@ impl MqttCommandExecutor {
             }
             "stream.output.list" => {
                 let stream_id = command_target_or_payload(command, "stream_id")?;
-                if stream_id.starts_with("onvif-") {
-                    return Err(GuardError::InvalidIdentity(
-                        "ONVIF outputs require a subscription".to_owned(),
-                    ));
-                }
                 self.control
                     .list_stream_outputs(&stream_id)
                     .await
@@ -463,11 +475,6 @@ impl MqttCommandExecutor {
             }
             "stream.output.close" => {
                 let stream_id = required_payload_string(&command.payload, "stream_id")?;
-                if stream_id.starts_with("onvif-") {
-                    return Err(GuardError::InvalidIdentity(
-                        "ONVIF outputs require a subscription".to_owned(),
-                    ));
-                }
                 let output_id = command_target_or_payload(command, "output_id")?;
                 let closed = self
                     .control

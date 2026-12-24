@@ -64,14 +64,18 @@ impl Client {
         Ok(())
     }
 
-    pub(super) async fn call(&mut self, command: &Value) -> Result<Value> {
+    async fn result(&mut self, command: &Value) -> Result<Value> {
         self.publish(command).await?;
         let event = self.wait(|event| matches!(event, MqttEvent::Publish { payload, .. }
             if serde_json::from_slice::<Value>(payload).is_ok_and(|result| result["command_id"] == command["command_id"]))).await.with_context(|| format!("waiting for MQTT result for {}", command["action"]))?;
         let MqttEvent::Publish { payload, .. } = event else {
             unreachable!()
         };
-        let result: Value = serde_json::from_slice(&payload)?;
+        Ok(serde_json::from_slice(&payload)?)
+    }
+
+    pub(super) async fn call(&mut self, command: &Value) -> Result<Value> {
+        let result = self.result(command).await?;
         ensure!(
             result["state"] == "succeeded",
             "ONVIF MQTT {} failed with {}",
@@ -307,6 +311,26 @@ async fn establish_subscription(
         false,
     );
     let output = client.call(&open).await?;
+    let mut wrong = client.command(
+        "stream.output.close",
+        &subscription,
+        json!({"output_id": output["output_id"]}),
+        false,
+    );
+    wrong["payload"]["protocol"] = json!("gb28181");
+    assert_eq!(client.result(&wrong).await?["state"], "failed");
+    let mut conflict = client.command("stream.output.close", "different-output", json!({}), false);
+    conflict["payload"] =
+        json!({"output_id": output["output_id"], "stream_id": output["stream_id"]});
+    assert_eq!(client.result(&conflict).await?["state"], "failed");
+    for extra in [
+        json!({"output_id": output["output_id"]}),
+        json!({"output_id": null}),
+        json!({"audio_codec": null}),
+    ] {
+        let invalid = client.command("stream.release", &subscription, extra, false);
+        assert_eq!(client.result(&invalid).await?["state"], "failed");
+    }
     let token_url = field(&output, "endpoint");
     assert!(guard_client.media(token_url).await?.status().is_success());
     let list = client.command("stream.output.list", &subscription, json!({}), false);
@@ -503,6 +527,13 @@ async fn verify_playback_revocation(
             open_output(client, a, format).await?,
             open_output(client, b, format).await?,
         );
+        let close_other = client.command(
+            "stream.output.close",
+            a,
+            json!({"output_id": output_b["output_id"]}),
+            false,
+        );
+        assert_eq!(client.result(&close_other).await?["state"], "failed");
         let (body_a, body_b) = tokio::try_join!(
             PlaybackBody::open(guard, field(&output_a, "endpoint"), format),
             PlaybackBody::open(guard, field(&output_b, "endpoint"), format),

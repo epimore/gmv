@@ -410,22 +410,17 @@ pub(super) fn ffmpeg() -> Command {
 }
 
 async fn sample(codec: Codec) -> Result<Vec<Frame>> {
+    let b_frames = std::env::var("GMV_ONVIF_B_FRAMES").unwrap_or_else(|_| "0".to_owned());
+    let count = b_frames.parse::<u8>()?;
+    let hevc_params = format!("aud=1:repeat-headers=1:pools=1:frame-threads=1:bframes={count}");
     let (encoder, format, params) = match codec {
         Codec::H264 => (
             "libx264",
             "h264",
             ["-x264-params", "aud=1:repeat-headers=1"],
         ),
-        Codec::H265 => (
-            "libx265",
-            "hevc",
-            [
-                "-x265-params",
-                "aud=1:repeat-headers=1:pools=1:frame-threads=1",
-            ],
-        ),
+        Codec::H265 => ("libx265", "hevc", ["-x265-params", hevc_params.as_str()]),
     };
-    let b_frames = std::env::var("GMV_ONVIF_B_FRAMES").unwrap_or_else(|_| "0".to_owned());
     let sample = timeout(
         Duration::from_secs(15),
         ffmpeg()
@@ -490,8 +485,8 @@ async fn sample(codec: Codec) -> Result<Vec<Frame>> {
         "generated access units match timestamps"
     );
     ensure!(
-        b_frames == "0" || !presentation.is_sorted(),
-        "B-frame sample must reorder presentation timestamps"
+        (count == 0) == presentation.is_sorted(),
+        "unexpected presentation order for requested B-frame count"
     );
     Ok(presentation
         .into_iter()

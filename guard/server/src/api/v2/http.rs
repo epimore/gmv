@@ -3251,7 +3251,7 @@ fn mqtt_action_payload_schemas() -> base::serde_json::Value {
         (
             "stream.start",
             base::serde_json::json!({
-                "subscription_id": {"type": "string", "format": "uuid"},
+                "subscription_id": {"type": "string", "format": "uuid", "example": mqtt_target_example("stream.renew")},
                 "channel_id": {"type": "string"},
                 "profile_id": {"type": "string"},
                 "catalog_revision": {"type": "integer", "format": "int64"}
@@ -3277,7 +3277,7 @@ fn mqtt_action_payload_schemas() -> base::serde_json::Value {
         (
             "stream.output.close",
             base::serde_json::json!({
-                "output_id": {"type": "string"}
+                "output_id": {"type": "string", "minLength": 1, "description": "使用本次创建返回的不透明 ID，关闭重开后需重新获取。"}
             }),
             &["output_id"][..],
         ),
@@ -3285,7 +3285,7 @@ fn mqtt_action_payload_schemas() -> base::serde_json::Value {
         let name = mqtt_payload_schema_name(action);
         let mut properties = base::serde_json::json!({
             "protocol": {"const": "onvif"},
-            "session_node_id": {"type": "string", "minLength": 1}
+            "session_node_id": {"type": "string", "minLength": 1, "example": "onvif-session-001"}
         });
         properties
             .as_object_mut()
@@ -3295,7 +3295,8 @@ fn mqtt_action_payload_schemas() -> base::serde_json::Value {
             .into_iter()
             .chain(required.iter().copied())
             .collect::<Vec<_>>();
-        let onvif = base::serde_json::json!({
+        let mut onvif = base::serde_json::json!({
+            "x-gmv-target": if action == "stream.start" { "device_id" } else { "subscription_id" },
             "type": "object",
             "description": if action == "stream.start" {
                 "ONVIF 输入订阅。target 为设备 ID，需传当前目录修订。"
@@ -3306,6 +3307,7 @@ fn mqtt_action_payload_schemas() -> base::serde_json::Value {
             "required": required,
             "additionalProperties": false
         });
+        onvif["x-gmv-command-example"] = mqtt_command_example(action, schema_example(&onvif));
         if action == "stream.renew" {
             object.insert(name, onvif);
             object.insert(mqtt_result_schema_name(action), subscription.clone());
@@ -3519,14 +3521,36 @@ fn mqtt_command_examples() -> base::serde_json::Value {
     examples
 }
 
-fn mqtt_command_example(action: &str, payload: base::serde_json::Value) -> base::serde_json::Value {
+fn mqtt_command_example(
+    action: &str,
+    mut payload: base::serde_json::Value,
+) -> base::serde_json::Value {
+    let onvif = payload["protocol"] == "onvif";
+    let target = if onvif && action != "stream.start" {
+        mqtt_target_example("stream.renew")
+    } else {
+        mqtt_target_example(action)
+    };
+    if !onvif
+        && matches!(
+            action,
+            "stream.start"
+                | "stream.release"
+                | "stream.output.create"
+                | "stream.output.list"
+                | "stream.output.close"
+        )
+        && let Some(field) = payload.get_mut(mqtt_target_field(action))
+    {
+        *field = base::serde_json::json!(target);
+    }
     base::serde_json::json!({
         "integration_id": "partner-a",
-        "command_id": format!("cmd-{}-001", action.replace('.', "-")),
+        "command_id": format!("cmd-{}{}-001", if onvif { "onvif-" } else { "" }, action.replace('.', "-")),
         "issued_at_ms": 1700000000000_i64,
         "expires_at_ms": 1700000060000_i64,
         "action": action,
-        "target": mqtt_target_example(action),
+        "target": target,
         "payload": payload
     })
 }
@@ -6963,19 +6987,14 @@ fn issue_stream_output_ticket(
     subscription_id: &str,
     ui_session_token: &str,
     session: &RequestPrincipal,
-    hold_expiry: Option<i64>,
+    onvif: Option<&gmv_protocol::session::onvif::v1::LiveSubscription>,
 ) -> Result<StreamOutputSummary, HttpError> {
     if output.endpoint.is_empty() {
         return Ok(output);
     }
-    let route = store
-        .routes()
-        .into_iter()
-        .find(|route| route.resource_id == output.stream_id);
-    let lease = store
-        .leases()
-        .into_iter()
-        .find(|lease| lease.resource_id == output.stream_id);
+    let (lease, route) =
+        BusinessControl::new(store.clone()).output_allocation(&output.stream_id, onvif)?;
+    let hold_expiry = onvif.map(|owner| owner.expires_at_epoch_ms);
     let token = Uuid::new_v4().to_string();
     let now_ms = http_now_ms()?;
     let ui_session_token = playback_session_token(auth, ui_session_token, session)?;
@@ -6987,8 +7006,8 @@ fn issue_stream_output_ticket(
         playback_end_time_sec: 0,
         output_id: output.output_id.clone(),
         subscription_id: subscription_id.to_string(),
-        lease_id: lease.map(|lease| lease.lease_id).unwrap_or_default(),
-        route_id: route.map(|route| route.route_id).unwrap_or_default(),
+        lease_id: lease.lease_id,
+        route_id: route.route_id,
         username: session.username.clone(),
         ui_session_token,
         required_role: Role::Viewer,
@@ -11915,6 +11934,27 @@ mod tests {
             assert_eq!(onvif["properties"]["protocol"]["const"], "onvif");
             assert_eq!(onvif["required"][1], "session_node_id");
             assert_eq!(onvif["additionalProperties"], false);
+            let command = &onvif["x-gmv-command-example"];
+            assert_eq!(command["action"], action);
+            assert_eq!(command["payload"]["protocol"], "onvif");
+            if action == "stream.start" {
+                assert_eq!(onvif["x-gmv-target"], "device_id");
+                assert_eq!(command["target"], "device-001");
+                assert_eq!(
+                    command["payload"]["subscription_id"],
+                    super::mqtt_target_example("stream.renew")
+                );
+            } else {
+                assert_eq!(onvif["x-gmv-target"], "subscription_id");
+                uuid::Uuid::parse_str(command["target"].as_str().unwrap()).unwrap();
+            }
+            if action != "stream.renew" {
+                let legacy = &asyncapi["x-gmv-action-examples"][action]["request"];
+                assert!(legacy["payload"].get("protocol").is_none());
+                if let Some(target) = legacy["payload"].get(super::mqtt_target_field(action)) {
+                    assert_eq!(target, &legacy["target"]);
+                }
+            }
         }
         assert_eq!(
             schemas["OnvifStreamSubscription"]["properties"]["expires_at_ms"]["type"],
