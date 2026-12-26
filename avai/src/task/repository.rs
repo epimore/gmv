@@ -98,32 +98,40 @@ impl TaskRepository {
         )
         .map_err(|error| TaskError::internal("configure_database", error))?;
         base_db::sqlx::query(
-            "CREATE TABLE IF NOT EXISTS avai_task (\
-             task_id TEXT PRIMARY KEY NOT NULL,\
-             idempotency_key TEXT NOT NULL UNIQUE,\
-             request_hash TEXT NOT NULL,\
-             request BLOB NOT NULL,\
-             capability TEXT NOT NULL,\
-             route_id TEXT NOT NULL,\
-             state INTEGER NOT NULL,\
-             execution_binding BLOB NULL,\
-             result BLOB NULL,\
-             error_code TEXT NULL,\
-             error_message TEXT NULL,\
-             created_at_ms INTEGER NOT NULL,\
-             updated_at_ms INTEGER NOT NULL,\
-             terminal_at_ms INTEGER NULL\
+            "CREATE TABLE IF NOT EXISTS avai_task (
+             task_id TEXT PRIMARY KEY NOT NULL,
+             idempotency_key TEXT UNIQUE,
+             request_hash TEXT,
+             request BLOB,
+             capability TEXT,
+             route_id TEXT,
+             state INTEGER,
+             execution_binding BLOB,
+             result BLOB,
+             error_code TEXT,
+             error_message TEXT,
+             created_at_ms INTEGER,
+             updated_at_ms INTEGER,
+             terminal_at_ms INTEGER,
+             fenced INTEGER NOT NULL DEFAULT 0,
+             CHECK ((fenced=1 AND idempotency_key IS NULL AND request_hash IS NULL AND request IS NULL
+             AND capability IS NULL AND route_id IS NULL AND state IS NULL AND execution_binding IS NULL
+             AND result IS NULL AND error_code IS NULL AND error_message IS NULL AND created_at_ms IS NULL
+             AND updated_at_ms IS NULL AND terminal_at_ms IS NULL) OR
+             (fenced=0 AND idempotency_key IS NOT NULL AND request_hash IS NOT NULL AND request IS NOT NULL
+             AND capability IS NOT NULL AND route_id IS NOT NULL AND state IS NOT NULL
+             AND created_at_ms IS NOT NULL AND updated_at_ms IS NOT NULL))
              )",
         )
         .execute(&pool)
         .await
         .map_err(|error| TaskError::internal("initialize_schema", error))?;
         base_db::sqlx::query(
-            "CREATE TABLE IF NOT EXISTS avai_video_submission_fence (task_id TEXT PRIMARY KEY NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS avai_task_state_order ON avai_task(state,created_at_ms,task_id) WHERE fenced=0",
         )
         .execute(&pool)
         .await
-        .map_err(|error| TaskError::internal("initialize_video_fence", error))?;
+        .map_err(|error| TaskError::internal("initialize_task_index", error))?;
         Ok(Self {
             pool,
             observability,
@@ -131,26 +139,30 @@ impl TaskRepository {
     }
 
     pub(super) async fn recover_interrupted(&self) -> Result<(), TaskError> {
-        base_db::sqlx::query("UPDATE avai_task SET state=?, updated_at_ms=? WHERE state=?")
-            .bind(AiTaskState::Pending as i32)
-            .bind(now_epoch_ms())
-            .bind(AiTaskState::Running as i32)
-            .execute(&self.pool)
-            .await
-            .map_err(|error| TaskError::internal("recover_interrupted", error))?;
-        base_db::sqlx::query("UPDATE avai_task SET state=?, updated_at_ms=? WHERE state=?")
-            .bind(AiTaskState::Releasing as i32)
-            .bind(now_epoch_ms())
-            .bind(AiTaskState::Cancelling as i32)
-            .execute(&self.pool)
-            .await
-            .map_err(|error| TaskError::internal("recover_video_cancellation", error))?;
+        base_db::sqlx::query(
+            "UPDATE avai_task SET state=?, updated_at_ms=? WHERE fenced=0 AND state=?",
+        )
+        .bind(AiTaskState::Pending as i32)
+        .bind(now_epoch_ms())
+        .bind(AiTaskState::Running as i32)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| TaskError::internal("recover_interrupted", error))?;
+        base_db::sqlx::query(
+            "UPDATE avai_task SET state=?, updated_at_ms=? WHERE fenced=0 AND state=?",
+        )
+        .bind(AiTaskState::Releasing as i32)
+        .bind(now_epoch_ms())
+        .bind(AiTaskState::Cancelling as i32)
+        .execute(&self.pool)
+        .await
+        .map_err(|error| TaskError::internal("recover_video_cancellation", error))?;
         Ok(())
     }
 
     pub(super) async fn pending_task_ids(&self) -> Result<Vec<String>, TaskError> {
         let rows = base_db::sqlx::query(
-            "SELECT task_id FROM avai_task WHERE state=? ORDER BY created_at_ms, task_id",
+            "SELECT task_id FROM avai_task WHERE fenced=0 AND state=? ORDER BY created_at_ms, task_id",
         )
         .bind(AiTaskState::Pending as i32)
         .fetch_all(&self.pool)
@@ -166,7 +178,7 @@ impl TaskRepository {
 
     pub(super) async fn nonterminal_task_count(&self) -> Result<usize, TaskError> {
         let count: i64 = base_db::sqlx::query_scalar(
-            "SELECT COUNT(*) FROM avai_task WHERE state IN (?, ?, ?, ?)",
+            "SELECT COUNT(*) FROM avai_task WHERE fenced=0 AND state IN (?, ?, ?, ?)",
         )
         .bind(AiTaskState::Pending as i32)
         .bind(AiTaskState::Running as i32)
@@ -187,7 +199,7 @@ impl TaskRepository {
         let operation = request.operation.as_ref().expect("validated operation");
         let encoded = request.encode_to_vec();
         let inserted = base_db::sqlx::query(
-            "INSERT OR IGNORE INTO avai_task(task_id,idempotency_key,request_hash,request,capability,route_id,state,created_at_ms,updated_at_ms) SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM avai_video_submission_fence WHERE task_id=?)",
+            "INSERT OR IGNORE INTO avai_task(task_id,idempotency_key,request_hash,request,capability,route_id,state,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?)",
         )
         .bind(&request.task_id)
         .bind(&operation.idempotency_key)
@@ -198,7 +210,6 @@ impl TaskRepository {
         .bind(AiTaskState::Pending as i32)
         .bind(now_epoch_ms)
         .bind(now_epoch_ms)
-        .bind(&request.task_id)
         .execute(&self.pool)
         .await
         .map_err(|error| TaskError::internal("insert_task", error))?;
@@ -391,9 +402,8 @@ impl TaskRepository {
         task_id: &str,
     ) -> Result<Option<TaskRecord>, TaskError> {
         base_db::sqlx::query(
-            "INSERT OR IGNORE INTO avai_video_submission_fence(task_id) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM avai_task WHERE task_id=?)",
+            "INSERT INTO avai_task(task_id,fenced) VALUES (?,1) ON CONFLICT(task_id) DO NOTHING",
         )
-        .bind(task_id)
         .bind(task_id)
         .execute(&self.pool)
         .await
@@ -545,9 +555,9 @@ pub(super) fn existing_outcome(
     }
 }
 
-const SELECT_TASK_BY_ID: &str = "SELECT task_id,idempotency_key,request_hash,request,capability,route_id,state,execution_binding,result,error_code,error_message,created_at_ms,terminal_at_ms FROM avai_task WHERE task_id=?";
+const SELECT_TASK_BY_ID: &str = "SELECT task_id,idempotency_key,request_hash,request,capability,route_id,state,execution_binding,result,error_code,error_message,created_at_ms,terminal_at_ms FROM avai_task WHERE task_id=? AND fenced=0";
 const SELECT_TASK_BY_IDEMPOTENCY: &str = "SELECT task_id,idempotency_key,request_hash,request,capability,route_id,state,execution_binding,result,error_code,error_message,created_at_ms,terminal_at_ms FROM avai_task WHERE idempotency_key=?";
-const SELECT_ALL_TASKS: &str = "SELECT task_id,idempotency_key,request_hash,request,capability,route_id,state,execution_binding,result,error_code,error_message,created_at_ms,terminal_at_ms FROM avai_task ORDER BY created_at_ms,task_id";
+const SELECT_ALL_TASKS: &str = "SELECT task_id,idempotency_key,request_hash,request,capability,route_id,state,execution_binding,result,error_code,error_message,created_at_ms,terminal_at_ms FROM avai_task WHERE fenced=0 ORDER BY created_at_ms,task_id";
 
 fn decode_task_row(row: base_db::sqlx::sqlite::SqliteRow) -> Result<TaskRecord, TaskError> {
     let state: i32 = row

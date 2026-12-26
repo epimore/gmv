@@ -317,11 +317,26 @@ impl FeedbackManager {
             },
         )
         .map_err(FeedbackError::storage)?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS avai_feedback_outbox (feedback_id TEXT PRIMARY KEY NOT NULL, content_hash TEXT NOT NULL, task_id TEXT NOT NULL, package BLOB NOT NULL, evidence_sha256 TEXT NOT NULL, evidence_size_bytes INTEGER NOT NULL, evidence_media_type TEXT NOT NULL, state TEXT NOT NULL, created_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL)")
+        sqlx::query("CREATE TABLE IF NOT EXISTS avai_feedback_outbox (
+            feedback_id TEXT NOT NULL, created_at_ms INTEGER, expires_at_ms INTEGER NOT NULL,
+            package BLOB, content_hash TEXT NOT NULL, is_receipt INTEGER NOT NULL DEFAULT 0,
+            task_id TEXT, evidence_sha256 TEXT, evidence_size_bytes INTEGER, evidence_media_type TEXT, state TEXT,
+            terminal_outcome INTEGER, acked_at_ms INTEGER, PRIMARY KEY(feedback_id,is_receipt),
+            CHECK ((is_receipt=0 AND task_id IS NOT NULL AND package IS NOT NULL AND evidence_sha256 IS NOT NULL
+                AND evidence_size_bytes IS NOT NULL AND evidence_media_type IS NOT NULL AND state IS NOT NULL
+                AND created_at_ms IS NOT NULL AND terminal_outcome IS NULL AND acked_at_ms IS NULL)
+              OR (is_receipt=1 AND terminal_outcome IS NOT NULL AND acked_at_ms IS NOT NULL
+                AND task_id IS NULL AND package IS NULL AND evidence_sha256 IS NULL AND evidence_size_bytes IS NULL
+                AND evidence_media_type IS NULL AND state IS NULL AND created_at_ms IS NULL))
+            )")
             .execute(&pool).await.map_err(FeedbackError::storage)?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS avai_feedback_pending_order ON avai_feedback_outbox(state,created_at_ms,feedback_id)")
+        sqlx::query("CREATE INDEX IF NOT EXISTS avai_feedback_quota ON avai_feedback_outbox(evidence_size_bytes) WHERE is_receipt=0")
             .execute(&pool).await.map_err(FeedbackError::storage)?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS avai_feedback_ack_receipt (feedback_id TEXT PRIMARY KEY NOT NULL, content_hash TEXT NOT NULL, terminal_outcome INTEGER NOT NULL, acked_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL)")
+        sqlx::query("CREATE INDEX IF NOT EXISTS avai_feedback_pending_order ON avai_feedback_outbox(created_at_ms,feedback_id) WHERE state='PENDING'")
+            .execute(&pool).await.map_err(FeedbackError::storage)?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS avai_feedback_ack_order ON avai_feedback_outbox(acked_at_ms,feedback_id) WHERE is_receipt=1")
+            .execute(&pool).await.map_err(FeedbackError::storage)?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS avai_feedback_expiry ON avai_feedback_outbox(expires_at_ms)")
             .execute(&pool).await.map_err(FeedbackError::storage)?;
         let manager = Self {
             config: Arc::new(config),
@@ -353,20 +368,16 @@ impl FeedbackManager {
     }
 
     async fn cleanup(&self) -> FeedbackResult<()> {
+        let cutoff = now_ms();
         let expired = sqlx::query(
-            "SELECT feedback_id,evidence_sha256 FROM avai_feedback_outbox WHERE expires_at_ms<=?",
+            "SELECT feedback_id,evidence_sha256 FROM avai_feedback_outbox WHERE is_receipt=0 AND expires_at_ms<=?",
         )
-        .bind(now_ms())
+        .bind(cutoff)
         .fetch_all(&self.pool)
         .await
         .map_err(FeedbackError::storage)?;
         sqlx::query("DELETE FROM avai_feedback_outbox WHERE expires_at_ms<=?")
-            .bind(now_ms())
-            .execute(&self.pool)
-            .await
-            .map_err(FeedbackError::storage)?;
-        sqlx::query("DELETE FROM avai_feedback_ack_receipt WHERE expires_at_ms<=?")
-            .bind(now_ms())
+            .bind(cutoff)
             .execute(&self.pool)
             .await
             .map_err(FeedbackError::storage)?;
@@ -392,7 +403,7 @@ impl FeedbackManager {
             .try_lock()
             .map_err(|_| FeedbackError::new("feedback_lane_busy"))?;
         self.cleanup().await?;
-        let rows = sqlx::query("SELECT o.feedback_id,o.content_hash,o.task_id,o.package,o.evidence_sha256,o.state,t.state AS task_state,t.execution_binding,t.result,t.capability,t.route_id FROM avai_feedback_outbox o LEFT JOIN avai_task t ON t.task_id=o.task_id")
+        let rows = sqlx::query("SELECT o.feedback_id,o.content_hash,o.task_id,o.package,o.evidence_sha256,o.state,t.state AS task_state,t.execution_binding,t.result,t.capability,t.route_id FROM avai_feedback_outbox o LEFT JOIN avai_task t ON t.task_id=o.task_id WHERE o.is_receipt=0")
             .fetch_all(&self.pool).await.map_err(FeedbackError::storage)?;
         let mut live_files = HashSet::new();
         for row in rows {
@@ -403,11 +414,13 @@ impl FeedbackManager {
             let path = match self.evidence_path(&id, &sha) {
                 Ok(path) => path,
                 Err(_) => {
-                    sqlx::query("DELETE FROM avai_feedback_outbox WHERE feedback_id=?")
-                        .bind(&id)
-                        .execute(&self.pool)
-                        .await
-                        .map_err(FeedbackError::storage)?;
+                    sqlx::query(
+                        "DELETE FROM avai_feedback_outbox WHERE is_receipt=0 AND feedback_id=?",
+                    )
+                    .bind(&id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(FeedbackError::storage)?;
                     continue;
                 }
             };
@@ -484,11 +497,13 @@ impl FeedbackManager {
                 }
                 live_files.insert(path);
             } else {
-                sqlx::query("DELETE FROM avai_feedback_outbox WHERE feedback_id=?")
-                    .bind(&id)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(FeedbackError::storage)?;
+                sqlx::query(
+                    "DELETE FROM avai_feedback_outbox WHERE is_receipt=0 AND feedback_id=?",
+                )
+                .bind(&id)
+                .execute(&self.pool)
+                .await
+                .map_err(FeedbackError::storage)?;
                 remove_regular_file(&path).await;
             }
         }
@@ -610,12 +625,13 @@ impl FeedbackManager {
             return Err(FeedbackError::new("feedback_metadata_too_large"));
         }
         package.content_hash = package_hash(&package);
-        if let Some(existing) =
-            sqlx::query("SELECT content_hash FROM avai_feedback_outbox WHERE feedback_id=?")
-                .bind(&id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(FeedbackError::storage)?
+        if let Some(existing) = sqlx::query(
+            "SELECT content_hash FROM avai_feedback_outbox WHERE is_receipt=0 AND feedback_id=?",
+        )
+        .bind(&id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(FeedbackError::storage)?
         {
             let hash: String = existing
                 .try_get("content_hash")
@@ -626,7 +642,7 @@ impl FeedbackManager {
                 Err(FeedbackError::new("feedback_identity_conflict"))
             };
         }
-        let limits = sqlx::query("SELECT COUNT(*) AS items, COALESCE(SUM(evidence_size_bytes),0) AS bytes FROM avai_feedback_outbox")
+        let limits = sqlx::query("SELECT COUNT(*) AS items, COALESCE(SUM(evidence_size_bytes),0) AS bytes FROM avai_feedback_outbox WHERE is_receipt=0")
             .fetch_one(&self.pool).await.map_err(FeedbackError::storage)?;
         let items: i64 = limits.try_get("items").map_err(FeedbackError::storage)?;
         let bytes: i64 = limits.try_get("bytes").map_err(FeedbackError::storage)?;
@@ -675,14 +691,14 @@ impl FeedbackManager {
 
     pub async fn discard(&self, id: &str) -> FeedbackResult<()> {
         let _guard = self.lane.lock().await;
-        let row = sqlx::query("SELECT evidence_sha256 FROM avai_feedback_outbox WHERE feedback_id=? AND state='PREPARED'")
+        let row = sqlx::query("SELECT evidence_sha256 FROM avai_feedback_outbox WHERE is_receipt=0 AND feedback_id=? AND state='PREPARED'")
             .bind(id).fetch_optional(&self.pool).await.map_err(FeedbackError::storage)?;
         if let Some(row) = row {
             let sha: String = row
                 .try_get("evidence_sha256")
                 .map_err(FeedbackError::storage)?;
             sqlx::query(
-                "DELETE FROM avai_feedback_outbox WHERE feedback_id=? AND state='PREPARED'",
+                "DELETE FROM avai_feedback_outbox WHERE is_receipt=0 AND feedback_id=? AND state='PREPARED'",
             )
             .bind(id)
             .execute(&self.pool)
@@ -757,7 +773,7 @@ impl FeedbackManager {
     }
 
     async fn read(&self, request: rpc::ReadFeedbackEvidenceRequest) -> FeedbackResult<fs::File> {
-        let row = sqlx::query("SELECT content_hash,evidence_sha256,evidence_size_bytes FROM avai_feedback_outbox WHERE feedback_id=? AND state='PENDING' AND expires_at_ms>?")
+        let row = sqlx::query("SELECT content_hash,evidence_sha256,evidence_size_bytes FROM avai_feedback_outbox WHERE is_receipt=0 AND feedback_id=? AND state='PENDING' AND expires_at_ms>?")
             .bind(&request.feedback_id).bind(now_ms()).fetch_optional(&self.pool).await.map_err(FeedbackError::storage)?
             .ok_or(FeedbackError::new("feedback_not_found"))?;
         let hash: String = row
@@ -794,7 +810,7 @@ impl FeedbackManager {
         let _guard = self.lane.lock().await;
         self.cleanup().await?;
         let mut transaction = self.pool.begin().await.map_err(FeedbackError::storage)?;
-        let receipt = sqlx::query("SELECT content_hash,terminal_outcome FROM avai_feedback_ack_receipt WHERE feedback_id=?")
+        let receipt = sqlx::query("SELECT content_hash,terminal_outcome FROM avai_feedback_outbox WHERE is_receipt=1 AND feedback_id=?")
             .bind(&request.feedback_id).fetch_optional(&mut *transaction).await.map_err(FeedbackError::storage)?;
         if let Some(receipt) = receipt {
             let hash: String = receipt
@@ -809,7 +825,7 @@ impl FeedbackManager {
                 Err(FeedbackError::new("feedback_identity_conflict"))
             };
         }
-        let row = sqlx::query("SELECT content_hash,evidence_sha256 FROM avai_feedback_outbox WHERE feedback_id=? AND state='PENDING' AND expires_at_ms>?")
+        let row = sqlx::query("SELECT content_hash,evidence_sha256 FROM avai_feedback_outbox WHERE is_receipt=0 AND feedback_id=? AND state='PENDING' AND expires_at_ms>?")
             .bind(&request.feedback_id).bind(now_ms()).fetch_optional(&mut *transaction).await.map_err(FeedbackError::storage)?
             .ok_or(FeedbackError::new("feedback_not_found"))?;
         let hash: String = row
@@ -821,15 +837,15 @@ impl FeedbackManager {
         if hash != request.content_hash {
             return Err(FeedbackError::new("feedback_identity_conflict"));
         }
-        sqlx::query("DELETE FROM avai_feedback_ack_receipt WHERE feedback_id IN (SELECT feedback_id FROM avai_feedback_ack_receipt ORDER BY acked_at_ms,feedback_id LIMIT MAX((SELECT COUNT(*) FROM avai_feedback_ack_receipt) - ?, 0))")
+        sqlx::query("DELETE FROM avai_feedback_outbox WHERE is_receipt=1 AND feedback_id IN (SELECT feedback_id FROM avai_feedback_outbox WHERE is_receipt=1 ORDER BY acked_at_ms,feedback_id LIMIT MAX((SELECT COUNT(*) FROM avai_feedback_outbox WHERE is_receipt=1) - ?, 0))")
             .bind(i64::from(self.config.ack_receipt_capacity).saturating_sub(1))
             .execute(&mut *transaction).await.map_err(FeedbackError::storage)?;
         let now = now_ms();
-        sqlx::query("INSERT INTO avai_feedback_ack_receipt(feedback_id,content_hash,terminal_outcome,acked_at_ms,expires_at_ms) VALUES(?,?,?,?,?)")
+        sqlx::query("INSERT INTO avai_feedback_outbox(is_receipt,feedback_id,content_hash,terminal_outcome,acked_at_ms,expires_at_ms) VALUES(1,?,?,?,?,?)")
             .bind(&request.feedback_id).bind(&hash).bind(request.terminal_outcome).bind(now)
             .bind(now.saturating_add(self.config.ack_receipt_retention_ms))
             .execute(&mut *transaction).await.map_err(FeedbackError::storage)?;
-        sqlx::query("DELETE FROM avai_feedback_outbox WHERE feedback_id=?")
+        sqlx::query("DELETE FROM avai_feedback_outbox WHERE is_receipt=0 AND feedback_id=?")
             .bind(&request.feedback_id)
             .execute(&mut *transaction)
             .await

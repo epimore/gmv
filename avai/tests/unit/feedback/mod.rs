@@ -922,20 +922,22 @@ async fn ack_receipts_are_capacity_and_retention_bounded() {
                 .replayed
         );
     }
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM avai_feedback_ack_receipt")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM avai_feedback_outbox WHERE is_receipt=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(count, 1);
-    sqlx::query("UPDATE avai_feedback_ack_receipt SET expires_at_ms=1")
+    sqlx::query("UPDATE avai_feedback_outbox SET expires_at_ms=1 WHERE is_receipt=1")
         .execute(&pool)
         .await
         .unwrap();
     manager.sweep().await.unwrap();
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM avai_feedback_ack_receipt")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM avai_feedback_outbox WHERE is_receipt=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(count, 0);
 }
 
@@ -991,7 +993,7 @@ async fn stable_pagination_and_feedback_rows_exclude_grant_proof() {
         expected_ids.push(id);
     }
     expected_ids.sort();
-    let rows = sqlx::query("SELECT package FROM avai_feedback_outbox")
+    let rows = sqlx::query("SELECT package FROM avai_feedback_outbox WHERE is_receipt=0")
         .fetch_all(&pool)
         .await
         .unwrap();
@@ -1207,11 +1209,11 @@ async fn ack_commit_before_file_delete_replays_after_orphan_cleanup() {
         .join(format!("{}_{}.evidence", id, package.evidence_sha256));
     assert!(path.exists());
     let mut transaction = pool.begin().await.unwrap();
-    sqlx::query("INSERT INTO avai_feedback_ack_receipt(feedback_id,content_hash,terminal_outcome,acked_at_ms,expires_at_ms) VALUES(?,?,?,?,?)")
+    sqlx::query("INSERT INTO avai_feedback_outbox(is_receipt,feedback_id,content_hash,terminal_outcome,acked_at_ms,expires_at_ms) VALUES(1,?,?,?,?,?)")
         .bind(&id).bind(&package.content_hash).bind(rpc::FeedbackTerminalOutcome::Accepted as i32)
         .bind(1_800_000_000_000i64).bind(1_900_000_000_000i64)
         .execute(&mut *transaction).await.unwrap();
-    sqlx::query("DELETE FROM avai_feedback_outbox WHERE feedback_id=?")
+    sqlx::query("DELETE FROM avai_feedback_outbox WHERE is_receipt=0 AND feedback_id=?")
         .bind(&id)
         .execute(&mut *transaction)
         .await
