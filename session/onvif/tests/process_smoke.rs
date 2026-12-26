@@ -1172,8 +1172,8 @@ async fn expired_hold(
 async fn inject_lost_release_confirmation(db: &sqlx::SqlitePool, subscription: &str) -> Result<()> {
     sqlx::raw_sql(
         "CREATE TABLE test_lost_confirmation (id TEXT PRIMARY KEY);
-         CREATE TRIGGER lose_release_confirmation BEFORE INSERT ON onvif_hold_released
-         WHEN NEW.subscription_id IN (SELECT id FROM test_lost_confirmation)
+         CREATE TRIGGER lose_release_confirmation BEFORE UPDATE OF released ON onvif_hold
+         WHEN NEW.released = 1 AND NEW.id IN (SELECT id FROM test_lost_confirmation)
          BEGIN SELECT RAISE(ABORT, 'injected confirmation loss'); END;",
     )
     .execute(db)
@@ -1299,7 +1299,7 @@ async fn recover_release(
     let mut stream = StreamClient::connect(deployment.stream_rpc.clone()).await?;
     let reconciled = || async {
         sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM onvif_hold_released WHERE subscription_id = ?)",
+            "SELECT EXISTS (SELECT 1 FROM onvif_hold WHERE id = ? AND released = 1)",
         )
         .bind(expired)
         .fetch_one(db)
@@ -1406,7 +1406,7 @@ async fn independent_devices(
         assert_eq!(renewed["state"], "ready");
         assert_eq!(stopped["state"], "stopped");
         while !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM onvif_hold_released WHERE subscription_id = ?)",
+            "SELECT EXISTS (SELECT 1 FROM onvif_hold WHERE id = ? AND released = 1)",
         )
         .bind(&expiring_d)
         .fetch_one(&db)

@@ -148,12 +148,11 @@ impl Live {
             CREATE UNIQUE INDEX IF NOT EXISTS onvif_input_source ON onvif_input(device_id, profile_id) WHERE state IN (1, 2, 5);
             CREATE TABLE IF NOT EXISTS onvif_hold (
                 id TEXT PRIMARY KEY, consumer TEXT NOT NULL, input_id TEXT NOT NULL REFERENCES onvif_input(id),
-                expires INTEGER NOT NULL, stopped INTEGER NOT NULL DEFAULT 0
+                expires INTEGER NOT NULL, stopped INTEGER NOT NULL DEFAULT 0,
+                released INTEGER NOT NULL DEFAULT 0 CHECK(released IN (0, 1))
             );
             CREATE INDEX IF NOT EXISTS onvif_hold_input ON onvif_hold(input_id, stopped, expires);
-            CREATE TABLE IF NOT EXISTS onvif_hold_released (
-                subscription_id TEXT PRIMARY KEY REFERENCES onvif_hold(id)
-            );
+            CREATE INDEX IF NOT EXISTS onvif_hold_release ON onvif_hold(input_id, expires) WHERE released = 0;
             UPDATE onvif_input SET state = 5 WHERE state IN (1, 2);
         ").execute(catalog.catalog.pool()).await.map_err(db_error)?;
         let live = Self(Arc::new(Inner {
@@ -488,7 +487,7 @@ impl Live {
     }
     async fn reclaim_hold(&self, input: &Input, subscription_id: &str) -> Result<(), Status> {
         let released: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM onvif_hold_released WHERE subscription_id = ?)",
+            "SELECT EXISTS (SELECT 1 FROM onvif_hold WHERE id = ? AND released = 1)",
         )
         .bind(subscription_id)
         .fetch_one(self.pool())
@@ -514,13 +513,11 @@ impl Live {
                 })
                 .await?;
         }
-        sqlx::query(
-            "INSERT INTO onvif_hold_released (subscription_id) VALUES (?) ON CONFLICT DO NOTHING",
-        )
-        .bind(subscription_id)
-        .execute(self.pool())
-        .await
-        .map_err(db_error)?;
+        sqlx::query("UPDATE onvif_hold SET released = 1 WHERE id = ? AND released = 0")
+            .bind(subscription_id)
+            .execute(self.pool())
+            .await
+            .map_err(db_error)?;
         Ok(())
     }
 
@@ -529,7 +526,7 @@ impl Live {
         let now = now_ms();
         let expired: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM onvif_hold h WHERE input_id = ? AND (stopped = 1 OR expires <= ?)
-             AND NOT EXISTS (SELECT 1 FROM onvif_hold_released r WHERE r.subscription_id = h.id)",
+             AND h.released = 0",
         )
         .bind(id)
         .bind(now)
@@ -564,7 +561,7 @@ impl Live {
              (i.state IN (1, 2) AND NOT EXISTS (SELECT 1 FROM onvif_hold h
                WHERE h.input_id = i.id AND h.stopped = 0 AND h.expires > ?)) OR
              EXISTS (SELECT 1 FROM onvif_hold h WHERE h.input_id = i.id AND (h.stopped = 1 OR h.expires <= ?)
-               AND NOT EXISTS (SELECT 1 FROM onvif_hold_released r WHERE r.subscription_id = h.id))
+               AND h.released = 0)
              ORDER BY i.id DESC",
         )
         .bind(now_ms())
