@@ -377,7 +377,7 @@ impl MediaContext {
                 crate::analysis::Producer::attach(&id, ssrc, demuxer_context.read_control.clone())
             }),
             pull_clock: stream_config.pull_timeline.map(PullClock::new),
-            codec_context: CodecContext::init(converter.codec, converter.transcode),
+            codec_context: CodecContext::init(converter.transcode),
             filter_context: FilterContext::init(converter.filter),
             ssrc,
             stream_id: Register::stream_id_by_ssrc(ssrc),

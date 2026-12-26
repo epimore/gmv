@@ -4138,7 +4138,7 @@ impl BusinessControl {
             .to_owned();
         let release = intent
             .as_ref()
-            .and_then(video::LiveAiIntent::release)
+            .map(video::LiveAiIntent::release)
             .or_else(|| self.store.live_ai_release(task_id));
         let live_video_present = live_video.is_some();
         edge.success();

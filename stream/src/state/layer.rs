@@ -310,7 +310,6 @@ pub mod output_layer {
 }
 
 pub mod converter_layer {
-    use crate::state::layer::codec_layer::CodecLayer;
     use crate::state::layer::filter_layer::FilterLayer;
     use crate::state::layer::muxer_layer::MuxerLayer;
     use gmv_domain::info::codec::Codec;
@@ -321,7 +320,6 @@ pub mod converter_layer {
     #[derive(Clone)]
     pub struct ConverterLayer {
         pub codec_config: Option<Codec>,
-        pub codec: Option<CodecLayer>,
         pub transcode: Option<TranscodeConfig>,
         pub muxer: MuxerLayer,
         pub filter_config: Filter,
@@ -338,11 +336,8 @@ pub mod converter_layer {
             let muxer = MuxerLayer::new(output);
             let filter_config = filter.clone();
             let filter = FilterLayer::new(filter);
-            let codec_config = codec.clone();
-            let codec = codec.map(CodecLayer::new);
             Self {
-                codec_config,
-                codec,
+                codec_config: codec,
                 transcode,
                 muxer,
                 filter_config,
@@ -620,58 +615,6 @@ pub mod muxer_layer {
         pub fn layer(_hls_ts: HlsTs) -> Self {
             warn!("stream hls-ts layer is not wired yet; returning inert layer");
             Self {}
-        }
-    }
-}
-pub mod codec_layer {
-    use gmv_domain::info::codec::Codec;
-
-    #[derive(Clone)]
-    pub enum CodecLayer {
-        //video
-        Mpeg4,
-        H264,
-        SvacVideo,
-        H265,
-        //audio
-        G711a,
-        G711u,
-        G7221,
-        G7231,
-        G729,
-        SvacAudio,
-        Aac,
-    }
-    impl CodecLayer {
-        pub fn new(codec: Codec) -> Self {
-            match codec {
-                Codec::Mpeg4 => CodecLayer::Mpeg4,
-                Codec::H264 => CodecLayer::H264,
-                Codec::SvacVideo => CodecLayer::SvacVideo,
-                Codec::H265 => CodecLayer::H265,
-                Codec::G711a => CodecLayer::G711a,
-                Codec::G711u => CodecLayer::G711u,
-                Codec::G7221 => CodecLayer::G7221,
-                Codec::G7231 => CodecLayer::G7231,
-                Codec::G729 => CodecLayer::G729,
-                Codec::SvacAudio => CodecLayer::SvacAudio,
-                Codec::Aac => CodecLayer::Aac,
-            }
-        }
-        pub fn to_string(&self) -> String {
-            match self {
-                CodecLayer::Mpeg4 => "mpeg4".to_string(),
-                CodecLayer::H264 => "h264".to_string(),
-                CodecLayer::SvacVideo => "svac_video".to_string(),
-                CodecLayer::H265 => "h265".to_string(),
-                CodecLayer::G711a => "g711a".to_string(),
-                CodecLayer::G711u => "g711u".to_string(),
-                CodecLayer::G7221 => "g7221".to_string(),
-                CodecLayer::G7231 => "g7231".to_string(),
-                CodecLayer::G729 => "g729".to_string(),
-                CodecLayer::SvacAudio => "svac_audio".to_string(),
-                CodecLayer::Aac => "aac".to_string(),
-            }
         }
     }
 }

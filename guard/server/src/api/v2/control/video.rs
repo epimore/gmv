@@ -105,7 +105,6 @@ pub(crate) struct LiveAiIntent {
     capability: String,
     request: LiveAiRequest,
     deadline: i64,
-    #[serde(default)]
     submission_check_until_ms: i64,
     held: Option<HeldInput>,
     grant: Vec<u8>,
@@ -123,8 +122,6 @@ enum LivePhase {
     Authorized,
     Submitting,
     Active,
-    #[serde(rename = "held")]
-    LegacyHeld,
     #[serde(rename = "source_release_unconfirmed")]
     Releasing,
     SourcesReleased,
@@ -136,11 +133,7 @@ impl LivePhase {
     fn may_have_task(self) -> bool {
         matches!(
             self,
-            Self::Submitting
-                | Self::Active
-                | Self::LegacyHeld
-                | Self::Releasing
-                | Self::SourcesReleased
+            Self::Submitting | Self::Active | Self::Releasing | Self::SourcesReleased
         )
     }
 }
@@ -150,11 +143,11 @@ impl LiveAiIntent {
         self.held.as_ref().map(|held| held.stream_id.as_str())
     }
 
-    pub(super) fn release(&self) -> Option<&'static str> {
+    pub(super) fn release(&self) -> &'static str {
         match self.phase {
-            LivePhase::Done | LivePhase::SourcesReleased => Some("released"),
-            LivePhase::Releasing => Some("source_release_unconfirmed"),
-            _ => Some("held"),
+            LivePhase::Done | LivePhase::SourcesReleased => "released",
+            LivePhase::Releasing => "source_release_unconfirmed",
+            _ => "held",
         }
     }
 
@@ -1009,9 +1002,8 @@ impl BusinessControl {
         updated.phase = phase;
         self.live_ai_repository()?.save(&updated, now_ms()).await?;
         *intent = updated;
-        if let Some(release) = intent.release() {
-            self.store.observe_live_ai_release(&intent.task_id, release);
-        }
+        self.store
+            .observe_live_ai_release(&intent.task_id, intent.release());
         Ok(())
     }
 
@@ -1447,4 +1439,44 @@ async fn live_video_checkpoint(stage: &str) {
         base::log::warn!("live video fault checkpoint: {stage}");
         std::future::pending::<()>().await;
     }
+}
+
+#[test]
+fn live_ai_recovery_distinguishes_phase_from_release_status() {
+    use base::serde_json::{from_value, json, to_value};
+
+    let mut row = json!({
+        "task_id": "task", "capability": "video", "deadline": 100,
+        "request": {
+            "source": {"protocol": "gb28181", "session_node_id": "session", "device_id": "device", "channel_id": "channel"},
+            "mode": "encoded_access_units", "model_id": "model", "model_version": "1",
+            "model_revision": "r1", "duration_ms": 100
+        },
+        "submission_check_until_ms": 80, "held": null, "grant": [], "key": []
+    });
+    for (phase, release, may_have_task) in [
+        ("input_held", "held", false),
+        ("submitting", "held", true),
+        ("active", "held", true),
+        (
+            "source_release_unconfirmed",
+            "source_release_unconfirmed",
+            true,
+        ),
+        ("sources_released", "released", true),
+        ("released", "released", false),
+    ] {
+        row["release"] = json!(phase);
+        let intent: LiveAiIntent = from_value(row.clone()).unwrap();
+        assert_eq!(intent.release(), release);
+        assert_eq!(intent.phase.may_have_task(), may_have_task);
+        assert_eq!(to_value(intent).unwrap()["release"], phase);
+    }
+    row["release"] = json!("held");
+    assert!(from_value::<LiveAiIntent>(row.clone()).is_err());
+    row["release"] = json!("submitting");
+    row.as_object_mut()
+        .unwrap()
+        .remove("submission_check_until_ms");
+    assert!(from_value::<LiveAiIntent>(row).is_err());
 }

@@ -1,6 +1,3 @@
-// Phase 1 keeps packetization isolated from the production sender until Phase 4 negotiation lands.
-#![allow(dead_code)]
-
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
@@ -31,7 +28,6 @@ pub(crate) enum PsPacketizerError {
     InvalidFrameDuration(u16),
     InvalidMaxPayloadLen(usize),
     InvalidFrameLength { expected: usize, actual: usize },
-    Finished,
 }
 
 impl Display for PsPacketizerError {
@@ -50,7 +46,6 @@ impl Display for PsPacketizerError {
                 formatter,
                 "invalid PCMA frame length: expected {expected}, got {actual}"
             ),
-            Self::Finished => formatter.write_str("PS/RTP packetizer is already finished"),
         }
     }
 }
@@ -76,7 +71,6 @@ pub(crate) struct PsRtpPacketizer {
     max_rtp_payload_len: usize,
     frame_index: u64,
     ps_buffer: Vec<u8>,
-    finished: bool,
 }
 
 impl PsRtpPacketizer {
@@ -112,14 +106,10 @@ impl PsRtpPacketizer {
             max_rtp_payload_len: config.max_rtp_payload_len,
             frame_index: 0,
             ps_buffer: Vec::with_capacity(512),
-            finished: false,
         })
     }
 
     pub fn packetize(&mut self, pcma: &[u8]) -> Result<Vec<PacketizedRtp>, PsPacketizerError> {
-        if self.finished {
-            return Err(PsPacketizerError::Finished);
-        }
         if pcma.len() != self.frame_len {
             return Err(PsPacketizerError::InvalidFrameLength {
                 expected: self.frame_len,
@@ -162,33 +152,6 @@ impl PsRtpPacketizer {
             (self.timeline_90k + u64::from(self.timestamp_step)) & ((1_u64 << 33) - 1);
         self.frame_index += 1;
         Ok(packets)
-    }
-
-    pub fn finish(&mut self) -> Vec<PacketizedRtp> {
-        if self.finished {
-            return Vec::new();
-        }
-        self.finished = true;
-        if self.frame_index == 0 {
-            return Vec::new();
-        }
-
-        let payload = [0x00, 0x00, 0x01, 0xb9];
-        let packet = PacketizedRtp {
-            sequence: self.sequence,
-            timestamp: self.timestamp,
-            marker: true,
-            bytes: build_rtp_packet(
-                self.payload_type,
-                self.ssrc,
-                self.sequence,
-                self.timestamp,
-                true,
-                &payload,
-            ),
-        };
-        self.sequence = self.sequence.wrapping_add(1);
-        vec![packet]
     }
 
     #[cfg(test)]
@@ -416,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_frame_contract_and_has_idempotent_end() {
+    fn validates_frame_contract() {
         assert!(matches!(
             PsRtpPacketizer::new(PsRtpPacketizerConfig {
                 payload_type: 128,
@@ -432,15 +395,6 @@ mod tests {
                 actual: 159
             })
         ));
-        packetizer.packetize(&[0; 160]).unwrap();
-        let end = packetizer.finish();
-        assert_eq!(end.len(), 1);
-        assert_eq!(payload(&end[0]), [0x00, 0x00, 0x01, 0xb9]);
-        assert!(packetizer.finish().is_empty());
-        assert_eq!(
-            packetizer.packetize(&[0; 160]),
-            Err(PsPacketizerError::Finished)
-        );
     }
 
     #[test]
@@ -467,9 +421,6 @@ mod tests {
             for packet in packetizer.packetize(&[0xd5; 160]).unwrap() {
                 ps.extend_from_slice(payload(&packet));
             }
-        }
-        for packet in packetizer.finish() {
-            ps.extend_from_slice(payload(&packet));
         }
 
         let unique = SystemTime::now()

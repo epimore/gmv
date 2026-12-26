@@ -2,7 +2,6 @@ use crate::media::context::format::demuxer::{DemuxerContext, SYNTHETIC_AUDIO_PAC
 use crate::media::context::format::{
     OUTPUT_AAC_BIT_RATE, OUTPUT_AAC_CHANNELS, OUTPUT_AAC_SAMPLE_RATE,
 };
-use crate::state::layer::codec_layer::CodecLayer;
 use base::err::BaseErrorCode;
 use base::exception::{GlobalError, GlobalResult};
 use base::log::{error, warn};
@@ -27,7 +26,6 @@ pub(crate) const AUDIO_STALL_GRACE_US: i64 = 500_000;
 const AUDIO_RECOVERY_FRAMES: usize = 8;
 
 pub struct CodecContext {
-    target_audio: Option<OutputAudioCodec>,
     audio: Option<AacTranscoder>,
     silent: Option<SilentAacSource>,
     last_real_audio_us: Option<i64>,
@@ -37,25 +35,14 @@ pub struct CodecContext {
 }
 
 impl CodecContext {
-    pub fn init(
-        _legacy_codec: Option<CodecLayer>,
-        transcode: Option<TranscodeConfig>,
-    ) -> Option<Self> {
-        let target_audio = transcode.and_then(|config| config.audio_codec);
-        target_audio.map(|target_audio| Self {
-            target_audio: Some(target_audio),
-            audio: None,
-            silent: None,
-            last_real_audio_us: None,
-            recovery_frames: 0,
-            rejected_audio_stream: None,
-            source_audio_parameters: None,
-        })
+    pub fn init(transcode: Option<TranscodeConfig>) -> Option<Self> {
+        match transcode?.audio_codec? {
+            OutputAudioCodec::Aac => Some(Self::fixed_aac()),
+        }
     }
 
     pub fn fixed_aac() -> Self {
         Self {
-            target_audio: Some(OutputAudioCodec::Aac),
             audio: None,
             silent: None,
             last_real_audio_us: None,
@@ -106,9 +93,6 @@ impl CodecContext {
                 }
             }
 
-            if self.target_audio != Some(OutputAudioCodec::Aac) {
-                return Ok(());
-            }
             let Some((stream_index, stream)) = audio_stream else {
                 if audio_expected {
                     self.silent = silent_aac_or_warn(SYNTHETIC_AUDIO_PACKET_INDEX);
@@ -881,12 +865,9 @@ mod tests {
                 )),
                 output_plan: Default::default(),
             };
-            let mut codec = CodecContext::init(
-                None,
-                Some(TranscodeConfig {
-                    audio_codec: Some(OutputAudioCodec::Aac),
-                }),
-            )
+            let mut codec = CodecContext::init(Some(TranscodeConfig {
+                audio_codec: Some(OutputAudioCodec::Aac),
+            }))
             .unwrap();
             codec.prepare(&mut demuxer, true, &[true]).unwrap();
             assert_eq!((*codecpar).codec_id, AVCodecID_AV_CODEC_ID_PCM_ALAW);
