@@ -74,7 +74,11 @@ test('流监控识别 GB28181 Session 并使用中文状态', async ({ page }) =
       publisher_instance_id: 'edge-a', receiver_instance_id: 'public-a', source_generation: 2,
       media: { authorized_until_ms: Date.now() + 10000, negotiation: 1, connected: true, receiving: true,
         video_codec: 'H264', video_frames: 92, path: 'direct', first_decoded_at_ms: Date.now(), last_media_at_ms: Date.now(),
-        viewers: [{ output_id: 'viewer-1', connected: true, video_frames: 20, player: null, player_at: null }] },
+        viewers: [{ output_id: 'viewer-1', connected: true, video_frames: 20, player: null, player_at: null },
+          { output_id: 'viewer-2', connected: true, negotiation: 1, player_at: Date.now(), player: { negotiation: 1, frames: 9, path: 'DIRECT' } },
+          { output_id: 'viewer-3', connected: true, negotiation: 2, player_at: Date.now(), player: { negotiation: 2, frames: 12, firstFrameMs: 0, phase: 'recovering' } },
+          { output_id: 'viewer-4', connected: true, negotiation: 2, player_at: Date.now(), player: { negotiation: 1, frames: 19, firstFrameMs: 42, path: 'DIRECT' } },
+          { output_id: 'viewer-5', connected: true, negotiation: 1, player_at: Date.now() - 16000, player: { negotiation: 1, frames: 23, firstFrameMs: 36, path: 'DIRECT' } }] },
     };
     else if (path === '/api/v2/nodes') body = [offlineSessionNode, node, streamNode];
     else if (path === '/api/v2/gb28181/streams') {
@@ -192,8 +196,44 @@ test('流监控识别 GB28181 Session 并使用中文状态', async ({ page }) =
   await page.getByPlaceholder('发布 ID', { exact: true }).fill('public-1');
   await page.getByRole('button', { name: '查看发布' }).click();
   await expect(page.getByText('持续接收 · 92 帧')).toBeVisible();
-  await expect(page.getByText('观看连接 · 1')).toBeVisible();
+  await expect(page.getByText('观看连接 · 5')).toBeVisible();
   await expect(page.getByRole('row').filter({ hasText: 'viewer-1' })).toContainText('未知');
+  await expect(page.getByRole('row').filter({ hasText: 'viewer-2' })).toContainText('解码 9 帧 · 首帧未确认');
+  await expect(page.getByRole('row').filter({ hasText: 'viewer-3' })).toContainText('首帧 0 ms · 等待恢复');
+  for (const id of ['viewer-4', 'viewer-5']) {
+    const row = page.getByRole('row').filter({ hasText: id });
+    await expect(row).not.toContainText('DIRECT');
+    await expect(row).not.toContainText('首帧');
+  }
   await page.getByPlaceholder('发布 ID', { exact: true }).fill('');
   await expect(page.getByText('持续接收 · 92 帧')).toHaveCount(0);
+});
+
+test('公网发布在 Guard 短暂断连后回查原目标，终态停止轮询', async ({ page }) => {
+  let reads = 0;
+  await page.route('**/api/v2/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith('/auth/session')) return route.fulfill({ json: {
+      username: 'admin', role: 'admin', nickname: 'Operator', csrf_token: 'stream-test', expires_at_ms: Date.now() + 60_000,
+    } });
+    if (path !== '/api/v2/rtc/publications/lab/recover') return route.fulfill({ json: [] });
+    reads++;
+    if (reads === 2) return route.fulfill({ status: 503, json: { retryable: true } });
+    return route.fulfill({ json: {
+      publish_id: 'recover', target_id: 'lab', publisher_instance_id: 'edge', receiver_instance_id: 'receiver',
+      state: reads === 1 ? 'reserved' : 'closed', observed_at_ms: Date.now(), expires_at_ms: Date.now() + 15000,
+      source_generation: 3, media: null,
+    } });
+  });
+  await page.goto('/streams');
+  await page.getByRole('tab', { name: '公网发布' }).click();
+  await page.getByPlaceholder('逻辑目标 ID').fill('lab');
+  await page.getByPlaceholder('发布 ID', { exact: true }).fill('recover');
+  await page.getByRole('button', { name: '查看发布' }).click();
+  await expect(page.getByText(/已预留 ·/)).toBeVisible();
+  await expect(page.getByText('当前发布状态未知，正在重新查询')).toBeVisible();
+  await expect(page.getByText(/已预留 ·/)).toHaveCount(0);
+  await expect(page.getByText(/已撤销 ·/)).toBeVisible();
+  await page.waitForTimeout(2200);
+  expect(reads).toBe(3);
 });

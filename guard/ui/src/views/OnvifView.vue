@@ -171,28 +171,35 @@ function confirmFrame() {
   }
 }
 
-function showPlaybackError(error: { message: string }) {
-  playMessage.value = error.message;
+function showPlaybackError(error: { message: string; source?: GmvSource }) {
+  const source = sources.value[0];
+  if (!source || (error.source && (error.source.rtc?.peerId !== source.rtc?.peerId || error.source.url !== source.url))) return;
+  message.value = error.message;
+  void stopPreview();
 }
 
 async function stopPreview() {
   const active = preview.value;
   const rtc = sources.value[0]?.rtc;
-  const closing = rtc?.close?.().catch(() => undefined);
-  requestSerial++;
+  const closing = rtc?.close?.().catch(() => false);
+  const serial = ++requestSerial;
   clearTimeout(renewTimer);
   preview.value = undefined;
   sources.value = [];
   if (!active) return;
   const pending = startRequest;
+  startRequest = undefined;
   if (pending) await pending.catch(() => undefined);
-  await closing;
+  const closed = await closing;
   try {
     const result = await stopOnvifPreview(active.node, active.id);
+    if (serial !== requestSerial) return;
+    if (closed === false) ElMessage.warning('WebRTC 输出关闭待确认，已释放预览订阅');
     if (result.device_teardown === 'unconfirmed') {
       ElMessage.warning('本地预览已停止，设备尚未确认关闭会话');
     }
   } catch (error) {
+    if (serial !== requestSerial) return;
     message.value = errorMessage(error, '预览停止待确认，订阅到期后自动释放');
   }
 }
@@ -272,8 +279,11 @@ async function maintainPreview(serial: number, initialDeadline: number) {
 
 async function beginPreview(device: OnvifDevice, channel: string, profile: OnvifProfile, rtc = false) {
   const node = nodeId.value;
-  await stopPreview();
-  if (node !== nodeId.value) return;
+  const stopping = stopPreview();
+  const stoppedAt = requestSerial;
+  await stopping;
+  if (node !== nodeId.value || stoppedAt !== requestSerial) return;
+  message.value = '';
   const serial = ++requestSerial;
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   bytes[6] = (bytes[6] & 15) | 64;
@@ -296,7 +306,7 @@ async function beginPreview(device: OnvifDevice, channel: string, profile: Onvif
     await stopPreview();
     message.value = errorMessage(error, '无法启动 ONVIF 预览');
   } finally {
-    startRequest = undefined;
+    if (serial === requestSerial) startRequest = undefined;
   }
 }
 

@@ -105,9 +105,18 @@
               <h4>观看连接 · {{ publication.media.viewers.length }}</h4>
               <el-table :data="publication.media.viewers" empty-text="暂无观看连接">
                 <el-table-column prop="output_id" label="观看输出" min-width="220" />
-                <el-table-column label="下行路径"><template #default="{ row }">{{ row.player?.path || '未知' }}</template></el-table-column>
+                <el-table-column label="下行路径"><template #default="{ row }">{{ currentReport(row)?.path || '未知' }}</template></el-table-column>
                 <el-table-column label="传输"><template #default="{ row }">{{ row.connected ? '已连接' : '未连接' }} · {{ row.video_frames }} 帧</template></el-table-column>
-                <el-table-column label="播放端回报"><template #default="{ row }">{{ row.player && row.player_at && publication.observed_at_ms - row.player_at < 15000 ? row.player.frames + ' 帧' : '未知' }}</template></el-table-column>
+                <el-table-column label="播放端回报" min-width="210">
+                  <template #default="{ row }">
+                    <template v-if="currentReport(row)">
+                      解码 {{ row.player.frames }} 帧 · {{ row.player.firstFrameMs == null ? '首帧未确认' : '首帧 ' + row.player.firstFrameMs + ' ms' }}
+                      <span v-if="row.player.phase === 'degraded' || row.player.phase === 'recovering'"> · 等待恢复</span>
+                      <span v-else-if="row.player.phase === 'recovered' && row.player.recoveryMs != null"> · 恢复 {{ row.player.recoveryMs }} ms</span>
+                    </template>
+                    <template v-else>未知</template>
+                  </template>
+                </el-table-column>
               </el-table>
             </template>
             <el-empty v-else description="暂无媒体观测" />
@@ -133,7 +142,8 @@
         </el-descriptions>
         <section v-for="(item, index) in rtcHistory" :key="index" class="stream-detail-section">
           <h4>WebRTC 连接 {{ index + 1 }} · 最近观测</h4>
-          <p v-if="item.current">Stream 快照 {{ new Date(item.current.at).toLocaleTimeString() }} · {{ item.current.connected ? '已连接' : '未连接' }} · 输入代次 {{ item.current.input_generation }} · 协商代次 {{ item.current.generation }} · 视频 {{ item.current.video }} 帧 · 音频 {{ item.current.audio }} 包 · 事件序号 {{ item.current.event_sequence ?? '未知' }}</p>
+          <p v-if="item.current && Math.abs(rtcNow - item.current.at) < 5_000">Stream 快照 {{ new Date(item.current.at).toLocaleTimeString() }} · {{ item.current.connected ? '已连接' : '未连接' }} · 输入代次 {{ item.current.input_generation }} · 协商代次 {{ item.current.generation }} · 视频 {{ item.current.video }} 帧 · 音频 {{ item.current.audio }} 包 · 事件序号 {{ item.current.event_sequence ?? '未知' }}</p>
+          <p v-else-if="item.current">Stream 快照 {{ new Date(item.current.at).toLocaleTimeString() }} · 观测已过期，状态未知</p>
           <p v-else>暂无当前活动快照</p>
           <p v-if="item.reconciled_at">控制连接重连后已核对快照 · {{ new Date(item.reconciled_at).toLocaleTimeString() }}</p>
           <p v-if="item.player_at">最近收到播放端回报 {{ new Date(item.player_at).toLocaleTimeString() }}{{ rtcNow - item.player_at > 15000 ? ' · 已过期' : '' }}</p>
@@ -206,6 +216,11 @@ const publishId = ref('');
 const publication = ref<PublicationView>();
 const publicationError = ref('');
 const inspection = ref(0);
+function currentReport(viewer: NonNullable<PublicationView['media']>['viewers'][number]) {
+  if (!publication.value || viewer.player_at == null || Math.abs(publication.value.observed_at_ms - viewer.player_at) >= 15_000
+    || viewer.player?.negotiation !== viewer.negotiation) return;
+  return viewer.player;
+}
 function inspectPublication() {
   if (targetId.value && publishId.value) inspection.value++;
 }
@@ -214,18 +229,23 @@ watch(inspection, (run, _, onCleanup) => {
   if (!run) return;
   let disposed = false;
   let timer: number;
+  let failures = 0;
   async function refresh() {
     try {
       const result = await getPublication(targetId.value, publishId.value);
       if (disposed) return;
+      failures = 0;
       publication.value = result;
       publicationError.value = '';
       if (result.state !== 'reserved') return;
-    } catch {
+    } catch (error) {
       if (disposed) return;
       publication.value = undefined;
-      publicationError.value = '当前发布状态未知，请核对目标、发布 ID 和接收节点';
-      return;
+      if (!(error instanceof ApiError && error.retryable) || ++failures > 3) {
+        publicationError.value = '当前发布状态未知，请核对目标、发布 ID 和接收节点';
+        return;
+      }
+      publicationError.value = '当前发布状态未知，正在重新查询';
     }
     timer = window.setTimeout(refresh, 2000);
   }

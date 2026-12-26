@@ -332,7 +332,7 @@ impl Dispatch {
             json!({"publish_id":id,"target_id":target_id,"receiver_instance_id":instance,
             "publisher_instance_id":publisher.instance_id,"source_generation":actual.source_generation,
             "expires_at_ms":actual.expires_at_ms,"observed_at_ms":observed,"state":state,
-            "media":self.media(reply.media,observed)}),
+            "media":self.media(reply.media,observed,state == "reserved")}),
         )
     }
 }
@@ -367,7 +367,7 @@ struct EdgeContext<'a> {
     deadline: i64,
 }
 impl Dispatch {
-    fn media(&self, media: Option<PublishMedia>, at: i64) -> Value {
+    fn media(&self, media: Option<PublishMedia>, at: i64, reserved: bool) -> Value {
         let Some(m) = media else { return Value::Null };
         let samples = self.samples.lock();
         let viewers=m.viewers.iter().map(|v|{
@@ -384,7 +384,8 @@ impl Dispatch {
             "video_frames":m.video_frames,"video_bytes":m.video_bytes,"last_media_at_ms":m.last_media_at_ms,
             "first_decoded_at_ms":m.first_decoded_at_ms,"reason":m.reason,
             "path":if m.connected{Some("direct")}else{None},
-            "receiving":m.connected && m.first_decoded_at_ms>0 && at.abs_diff(m.last_media_at_ms)<3000 && m.reason.is_empty(),
+            "receiving":reserved && m.connected && m.authorized_until_ms > at && m.first_decoded_at_ms > 0
+                && m.first_decoded_at_ms <= m.last_media_at_ms && at.abs_diff(m.last_media_at_ms) < 3000 && m.reason.is_empty(),
             "viewers":viewers})
     }
 
@@ -619,7 +620,7 @@ impl Dispatch {
         };
         Ok(
             json!({"publish_id":id,"target_id":r.target_id,"publisher_instance_id":r.publisher_instance_id,"receiver_instance_id":r.receiver_instance_id,
-            "source_generation":r.source_generation,"expires_at_ms":r.expires_at_ms,"observed_at_ms":reply.observed_at_ms,"state":state,"media":self.media(reply.media,reply.observed_at_ms)}),
+            "source_generation":r.source_generation,"expires_at_ms":r.expires_at_ms,"observed_at_ms":reply.observed_at_ms,"state":state,"media":self.media(reply.media,reply.observed_at_ms,false)}),
         )
     }
 }

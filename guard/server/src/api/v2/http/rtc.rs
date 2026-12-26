@@ -620,7 +620,10 @@ impl Dispatch {
                 if r.sequence > sample.seq {
                     sample.truncated |= r.sequence > sample.seq + 1 || sample.history.len() >= 16;
                     sample.seq = r.sequence;
-                    sample.generation = sample.generation.max(reply.negotiation);
+                    if reply.negotiation > sample.generation {
+                        sample.generation = reply.negotiation;
+                        sample.player_at = None;
+                    }
                     if !r.progress.is_empty() {
                         sample.player_at = Some(now);
                     }

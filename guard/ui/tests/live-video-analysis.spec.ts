@@ -71,3 +71,66 @@ for (const width of [1280, 390]) {
     await expect(page.getByText('CANCELLED', { exact: true })).toBeVisible();
   });
 }
+
+for (const width of [1280, 390]) {
+  test(`国标实时分析在 ${width}px 可选择第二页设备，重开后重新选模`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.addInitScript(() => localStorage.setItem('gmv.preview.experimental_features.admin', 'true'));
+    let models = 0;
+    const requests: string[] = [];
+    await page.route('**/api/v2/**', route => {
+      const url = new URL(route.request().url());
+      const reply = (json: unknown) => route.fulfill({ json });
+      if (url.pathname.endsWith('/auth/session')) return reply({
+        username: 'admin', role: 'admin', nickname: 'Operator', csrf_token: 'video-test', expires_at_ms: Date.now() + 60_000,
+      });
+      if (url.pathname.endsWith('/nodes')) return reply([{ node_id: 'gb', service: 'session-gb28181' }]);
+      if (url.pathname.endsWith('/video-models')) return reply([{
+        node_id: 'avai-1', capability: 'video.test', model_id: 'temporal', version: '1', revision: 'r' + (++models), modes: ['encoded_access_units'],
+      }]);
+      if (url.pathname.endsWith('/devices')) {
+        expect(url.searchParams.get('session_node_id')).toBe('gb');
+        const current = Number(url.searchParams.get('page'));
+        return reply({ page: current, page_size: 100, total: 101, items: [{ device_id: current === 2 ? 'dev101' : 'dev1', alias: 'NVR' }] });
+      }
+      if (url.pathname.endsWith('/dev101/channels')) return reply([{ channel_id: 'cam101', name: '入口' }]);
+      if (url.pathname.endsWith('/ai/tasks') && route.request().method() === 'POST') {
+        const body = route.request().postDataJSON();
+        expect(body.live_video).toMatchObject({ model_revision: 'r1', mode: 'encoded_access_units',
+          source: { protocol: 'gb28181', session_node_id: 'gb', device_id: 'dev101', channel_id: 'cam101', profile: 'sub' } });
+        requests.push(body.request_id);
+        if (requests.length === 1) return route.fulfill({ status: 503, json: { user_message: '本次提交待确认' } });
+        return reply({ task_id: 'video-retry' });
+      }
+      return reply([]);
+    });
+    await page.goto('/ai');
+    const start = page.getByRole('button', { name: '创建实时分析' });
+    await start.click();
+    const dialog = page.getByRole('dialog', { name: '创建实时视频分析' });
+    const choose = async (label: string, value: string) => {
+      await dialog.getByRole('combobox', { name: label, exact: true }).press('Enter');
+      await page.getByRole('option', { name: value }).click();
+    };
+    await dialog.getByText('GB28181', { exact: true }).click();
+    await choose('Session 节点', 'gb');
+    await dialog.locator('.el-pagination .btn-next').click();
+    await choose('设备', 'dev101');
+    await choose('通道', 'cam101');
+    await choose('码流档位', '子码流');
+    await choose('活动时序模型', 'temporal 1/r1');
+    await choose('视频输入模式', '编码视频');
+    const submit = dialog.getByRole('button', { name: '创建任务' });
+    await submit.click();
+    await expect(dialog).toContainText('本次提交待确认');
+    await submit.click();
+    await expect(dialog).toBeHidden();
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toBeTruthy();
+    expect(requests[1]).toBe(requests[0]);
+    await start.click();
+    await expect(dialog.getByRole('combobox', { name: '视频输入模式' })).toBeDisabled();
+    await expect(submit).toBeDisabled();
+    await choose('活动时序模型', 'temporal 1/r2');
+  });
+}

@@ -85,7 +85,7 @@ export class RtcEngine implements GmvEngine {
       if (!media.getTracks().some((track) => track.id === event.track.id)) media.addTrack(event.track);
       event.track.onended = () => {
         if (this.peer !== peer || this.destroyed || event.track.kind === 'audio') return;
-        this.report('WebRTC 媒体轨道已结束');
+        this.fail();
       };
     };
     peer.oniceconnectionstatechange = () => {
@@ -121,7 +121,19 @@ export class RtcEngine implements GmvEngine {
       this.frameWatch = video.requestVideoFrameCallback(onFrame);
     };
     this.frameWatch = video.requestVideoFrameCallback?.(onFrame);
-    this.statsTimer = window.setInterval(() => { void this.sampleStats(peer).catch(() => undefined); }, 1_000);
+    let sampling: number | undefined;
+    this.statsTimer = window.setInterval(() => {
+      if (this.peer !== peer) return;
+      if (!this.recovering && this.frameWatch !== undefined && !video.paused && performance.now() - this.lastFrame > 5000) {
+        void this.restart();
+      }
+      const generation = this.negotiation;
+      if (this.restartInFlight || sampling === generation) return;
+      sampling = generation;
+      void this.sampleStats(peer).catch(() => undefined).finally(() => {
+        if (sampling === generation) sampling = undefined;
+      });
+    }, 1_000);
     this.renewTimer = window.setInterval(() => {
       const generation = this.negotiation;
       void this.renew().catch(() => { if (this.peer === peer && this.negotiation === generation) this.fail(); });
@@ -337,10 +349,7 @@ export class RtcEngine implements GmvEngine {
       window.clearTimeout(this.recoveryTimer);
       this.recoveryMs = Math.round((this.recoveryFrameAt ?? performance.now()) - this.recoveringSince);
       this.progress('recovered');
-    } else if (this.lastPath) this.progress(this.phase);
-    if (!this.recovering && this.frameWatch !== undefined && !this.video?.paused && performance.now() - this.lastFrame > 5000) {
-      void this.restart();
-    }
+    } else if (selected && this.lastPath) this.progress(this.phase);
   }
 
   private progress(phase: RtcProgress['phase']): void {

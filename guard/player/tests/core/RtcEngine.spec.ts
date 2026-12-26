@@ -205,6 +205,28 @@ describe('RtcEngine', () => {
     expect(progress).toHaveBeenLastCalledWith(expect.objectContaining({phase:'closed'}));
   });
 
+  it('detects frozen video independently of a stalled stats call and bounds work per generation', async () => {
+    vi.useFakeTimers();
+    const failed = vi.fn();
+    const engine = new RtcEngine(failed);
+    const video = document.createElement('video');
+    Object.defineProperty(video, 'paused', { get: () => false });
+    video.requestVideoFrameCallback = vi.fn(() => 1);
+    await engine.attach(video, source);
+    const peer = (engine as unknown as {peer: FakePeer}).peer;
+    peer.getStats.mockImplementation(() => new Promise<Map<string, unknown>>(() => {}));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(peer.getStats).toHaveBeenCalledTimes(1);
+    expect(peer.createOffer).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(peer.createOffer).toHaveBeenCalledTimes(2);
+    expect(peer.getStats).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(failed).toHaveBeenCalledOnce();
+    expect(source.rtc!.close).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('expires recovery even if the browser never resolves getStats', async () => {
     vi.useFakeTimers();
     const failed = vi.fn();

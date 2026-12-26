@@ -60,22 +60,34 @@ test('ONVIF 真实首帧、停播、离页释放和编码兼容提示', async ({
         actions.push(action + '-' + response.status());
       }
     });
-    await page.getByRole('row').filter({ hasText: 'Video-1' }).getByRole('button', { name: 'WebRTC' }).click();
-    try {
+    const rtcPreview = page.getByRole('row').filter({ hasText: 'Video-1' }).getByRole('button', { name: 'WebRTC' });
+    for (const ending of ['stop', 'track-ended']) {
+      actions.length = 0;
+      await rtcPreview.click();
       await expect(page.getByText('正在播放 · 已显示首帧')).toBeVisible({ timeout: 8000 });
       await expect.poll(() => page.locator('video').evaluateAll((videos) => videos.some((v) =>
         v.srcObject instanceof MediaStream && v.videoWidth > 0 && v.getVideoPlaybackQuality().totalVideoFrames > 2))).toBe(true);
-      await expect.poll(() => actions.includes('renew-200'), { timeout: 9000 }).toBe(true);
-      await page.getByRole('button', { name: '停止预览' }).click();
+      const released = page.waitForResponse(response => response.url().endsWith('/stop'));
+      if (ending === 'stop') {
+        await expect.poll(() => actions.includes('renew-200'), { timeout: 9000 }).toBe(true);
+        await page.getByRole('button', { name: '停止预览' }).click();
+      } else {
+        await page.locator('video').evaluateAll(videos => {
+          const stream = videos.find(v => v.srcObject instanceof MediaStream)?.srcObject as MediaStream;
+          stream.getVideoTracks()[0].dispatchEvent(new Event('ended'));
+        });
+        await expect(page.getByText('WebRTC 连接已结束，请重新预览')).toBeVisible();
+      }
+      expect((await released).ok()).toBe(true);
       await expect(page.locator('video')).toHaveCount(0);
-      await expect.poll(() => actions.includes('close-200')).toBe(true);
-      expect(actions).toEqual(['offer-200', 'answer-200', 'renew-200', 'close-200']);
-    } finally {
-      process.stdout.write('RTC lab ' + actions.join(',') + '\n');
+      expect(actions).toEqual(ending === 'stop'
+        ? ['offer-200', 'answer-200', 'renew-200', 'close-200']
+        : ['offer-200', 'answer-200', 'close-200']);
+      process.stdout.write('RTC lab ' + ending + ' ' + actions.join(',') + '\n');
+      await page.getByRole('button', { name: '详情' }).click();
+      const sensor = page.getByRole('button', { name: 'sensor-1' });
+      if (await sensor.getAttribute('aria-expanded') !== 'true') await sensor.click();
     }
-    await page.getByRole('button', { name: '详情' }).click();
-    const sensor = page.getByRole('button', { name: 'sensor-1' });
-    if (await sensor.getAttribute('aria-expanded') !== 'true') await sensor.click();
   }
   await preview.click();
   try {

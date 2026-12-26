@@ -147,6 +147,7 @@ impl Link {
         m.connected
             && now < self.until()
             && m.first_decoded_at_ms > 0
+            && m.first_decoded_at_ms <= m.last_media_at_ms
             && now.abs_diff(m.last_media_at_ms) < 3000
             && m.reason.is_empty()
     }
@@ -504,6 +505,9 @@ impl Transport {
                         if !matches!(decoded, Ok(true)) {
                             continue;
                         }
+                        if !link.running() || link.until() <= now_ms() {
+                            return Err("expired");
+                        }
                         let mut m = link.media.lock();
                         if m.first_decoded_at_ms == 0 {
                             m.first_decoded_at_ms = now_ms();
@@ -588,6 +592,8 @@ mod tests {
             media.last_media_at_ms = now;
         }
         assert!(link.subscribe(&view).is_err());
+        link.media.lock().first_decoded_at_ms = now + 1;
+        assert!(!link.ready(now));
         link.media.lock().first_decoded_at_ms = now;
         assert!(link.ready(now));
         assert!(!link.ready(now + 3000));

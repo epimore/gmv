@@ -299,22 +299,21 @@ export function createRtcSession(
   let outputId = '';
   let negotiation = 1;
   let lastSequence = 0;
-  let closed = false;
-  const close = async () => {
-    if (closed) return;
-    closed = true;
-    await request<RtcReply>('/rtc', {
+  let closing: Promise<void> | undefined;
+  const close = () => {
+    closing ??= request<RtcReply>('/rtc', {
       method: 'POST', keepalive: true,
       body: JSON.stringify({
         stream_id, subscription_id, session_node_id: session_node_id ?? '', peer_id: peerId,
         policy: 'AUTO', output_id: outputId, negotiation, sequence: ++lastSequence, action: 'close', progress: drain(),
       }),
-    }, false, 2500);
+    }, false, 2500).then(() => undefined);
+    return closing;
   };
   return {
     peerId, close, policy: 'AUTO',
     progress(event) {
-      if (closed) return;
+      if (closing) return;
       const previous = progressEvents.at(-1);
       if (previous?.phase === event.phase && previous.path === event.path && previous.negotiation === event.negotiation) progressEvents.pop();
       progressEvents.push(event);
@@ -322,7 +321,7 @@ export function createRtcSession(
       progress?.(event);
     },
     signal(message) {
-      if (closed) return Promise.reject(new Error('WebRTC 会话已关闭'));
+      if (closing) return Promise.reject(new Error('WebRTC 会话已关闭'));
       negotiation = message.negotiation;
       const binding = {
         stream_id, subscription_id, session_node_id: session_node_id ?? '', peer_id: peerId,
