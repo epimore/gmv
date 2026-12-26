@@ -69,6 +69,13 @@ test('流监控识别 GB28181 Session 并使用中文状态', async ({ page }) =
     const path = new URL(route.request().url()).pathname;
     let body: unknown = [];
     if (path === '/api/v2/auth/session') body = session;
+    else if (path === '/api/v2/rtc/publications/lab/public-1') body = {
+      publish_id: 'public-1', target_id: 'lab', state: 'reserved', observed_at_ms: Date.now(),
+      publisher_instance_id: 'edge-a', receiver_instance_id: 'public-a', source_generation: 2,
+      media: { authorized_until_ms: Date.now() + 10000, negotiation: 1, connected: true, receiving: true,
+        video_codec: 'H264', video_frames: 92, path: 'direct', first_decoded_at_ms: Date.now(), last_media_at_ms: Date.now(),
+        viewers: [{ output_id: 'viewer-1', connected: true, video_frames: 20, player: null, player_at: null }] },
+    };
     else if (path === '/api/v2/nodes') body = [offlineSessionNode, node, streamNode];
     else if (path === '/api/v2/gb28181/streams') {
       activeListRequests += 1;
@@ -179,4 +186,14 @@ test('流监控识别 GB28181 Session 并使用中文状态', async ({ page }) =
   await expect(historyPanel.locator('.el-pagination__total')).toBeVisible();
   await expect(historyPanel.locator('.el-pagination__sizes')).toBeVisible();
   await expect(historyPanel.locator('.el-pagination__jump')).toBeVisible();
+
+  await page.getByRole('tab', { name: '公网发布' }).click();
+  await page.getByPlaceholder('逻辑目标 ID').fill('lab');
+  await page.getByPlaceholder('发布 ID', { exact: true }).fill('public-1');
+  await page.getByRole('button', { name: '查看发布' }).click();
+  await expect(page.getByText('持续接收 · 92 帧')).toBeVisible();
+  await expect(page.getByText('观看连接 · 1')).toBeVisible();
+  await expect(page.getByRole('row').filter({ hasText: 'viewer-1' })).toContainText('未知');
+  await page.getByPlaceholder('发布 ID', { exact: true }).fill('');
+  await expect(page.getByText('持续接收 · 92 帧')).toHaveCount(0);
 });

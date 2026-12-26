@@ -1,18 +1,31 @@
 use super::{NodeIdentity, NodeKind, StreamControlRpc, now_ms};
-use gmv_protocol::stream::v1::{
-    PublishBinding, PublishKey, PublishSnapshot, PublishState,
-    publish_control_server::PublishControl,
+use crate::rtc::{
+    authenticate,
+    uplink::{Link, Remote},
 };
-use std::collections::HashMap;
+use base::utils::rt::GlobalRuntime;
+use gmv_protocol::stream::v1::{
+    PublishAnswer, PublishBinding, PublishCheck, PublishKey, PublishOffer, PublishOutputAction,
+    PublishOutputRequest, PublishPermit, PublishRenewal, PublishSnapshot, PublishState,
+    publish_control_server::PublishControl, publish_ingress_server::PublishIngress,
+};
+use std::{collections::HashMap, net::Ipv4Addr};
 use tonic::{Request, Response, Status};
 
+#[derive(Clone)]
 pub(crate) struct PublishRpc {
     pub guard: String,
     pub control: StreamControlRpc,
+    pub runtime: GlobalRuntime,
+    pub media_ip: Ipv4Addr,
+    pub remotes: HashMap<String, Remote>,
+    pub publishers: HashMap<String, String>,
 }
-
 #[derive(Clone, Default)]
-pub(super) struct Reservations(HashMap<String, (PublishBinding, PublishState)>);
+pub(super) struct Reservations(
+    HashMap<String, (PublishBinding, PublishState)>,
+    HashMap<String, Link>,
+);
 
 fn invalid() -> Status {
     Status::invalid_argument("invalid_publish_binding")
@@ -42,28 +55,55 @@ fn check_key(key: &PublishKey, receiver: &NodeIdentity) -> Result<(), Status> {
 
 impl Reservations {
     fn expire(&mut self, now: i64) {
-        self.0.retain(|_, (binding, state)| {
-            if *state == PublishState::Reserved && now >= binding.expires_at_ms {
+        self.1.retain(|_, link| {
+            if now >= link.until() {
+                link.stop("expired");
+            }
+            if link
+                .answer
+                .as_ref()
+                .is_some_and(|(_, _, at)| at.elapsed().as_secs() >= 20 || !link.running())
+            {
+                link.answer = None;
+            }
+            now < link.until().saturating_add(90_000)
+        });
+        self.0.retain(|id, (binding, state)| {
+            let deadline = self.1.get(id).map_or(binding.expires_at_ms, Link::until);
+            if *state == PublishState::Reserved && now >= deadline {
                 *state = PublishState::Expired;
             }
-            now < binding.expires_at_ms.saturating_add(90_000)
+            now < deadline.saturating_add(90_000)
         });
     }
 
     pub(super) fn active(&mut self, now: i64) -> bool {
         self.expire(now);
-        self.0
-            .values()
-            .any(|(_, state)| *state == PublishState::Reserved)
+        self.1.values().any(Link::running)
+            || self
+                .0
+                .values()
+                .any(|(_, state)| *state == PublishState::Reserved)
     }
 
     pub(super) fn drain(&mut self, now: i64) {
         self.expire(now);
+        for link in self.1.values() {
+            link.stop("draining");
+        }
         for (_, state) in self.0.values_mut() {
             if *state == PublishState::Reserved {
                 *state = PublishState::Closed;
             }
         }
+    }
+
+    pub(crate) fn viewer(&mut self, id: &str, now: i64) -> Option<Link> {
+        self.expire(now);
+        let (binding, state) = self.0.get(id)?;
+        let link = self.1.get(id)?;
+        (*state == PublishState::Reserved && &link.binding == binding && link.ready(now))
+            .then(|| link.clone())
     }
 
     fn query(
@@ -81,6 +121,7 @@ impl Reservations {
             .ok_or_else(|| Status::not_found("publish_unknown"))?;
         Ok(PublishSnapshot {
             binding: Some(binding.clone()),
+            media: self.1.get(&key.publish_id).map(Link::snapshot),
             state: *state as i32,
             observed_at_ms: now,
         })
@@ -120,7 +161,7 @@ impl Reservations {
             if binding.expires_at_ms <= now {
                 return Err(Status::deadline_exceeded("publish_lease_expired"));
             }
-            if self.0.len() >= 2048 {
+            if self.1.contains_key(&key.publish_id) || self.0.len() >= 2048 {
                 return Err(Status::resource_exhausted("publish_record_limit"));
             }
             if !close {
@@ -150,7 +191,12 @@ impl Reservations {
                 .insert(key.publish_id.clone(), (binding.clone(), state));
             state
         };
+        let link = self.1.get(&key.publish_id);
+        if close && let Some(link) = link {
+            link.stop("revoked");
+        }
         Ok(PublishSnapshot {
+            media: link.map(Link::snapshot),
             binding: Some(binding),
             state: state as i32,
             observed_at_ms: now,
@@ -198,10 +244,282 @@ impl PublishControl for PublishRpc {
         crate::rtc::authenticate(&self.guard, &request)?;
         let mut control = self.control.inner.lock().await;
         let receiver = control.identity.clone();
-        control
+        let key = request.get_ref().key.clone().ok_or_else(invalid)?;
+        let result = control
             .publications
-            .apply(request.into_inner(), &receiver, true, now_ms())
-            .map(Response::new)
+            .apply(request.into_inner(), &receiver, true, now_ms())?;
+        let link = control.publications.1.get(&key.publish_id).cloned();
+        drop(control);
+        if let Some(link) = link {
+            link.wait_closed().await?;
+        }
+        Ok(Response::new(result))
+    }
+    async fn renew_publish(
+        &self,
+        request: Request<PublishRenewal>,
+    ) -> Result<Response<PublishSnapshot>, Status> {
+        authenticate(&self.guard, &request)?;
+        let _permit = self
+            .control
+            .admission
+            .acquire()
+            .ok_or_else(|| Status::unavailable("component_draining"))?;
+        let r = request.into_inner();
+        let binding = r.binding.ok_or_else(invalid)?;
+        let key = binding.key.as_ref().ok_or_else(invalid)?;
+        let mut c = self.control.inner.lock().await;
+        let node = c.identity.clone();
+        let registry = &mut c.publications;
+        let current = registry.query(key, &node, now_ms())?;
+        if current.state() != PublishState::Reserved || current.binding.as_ref() != Some(&binding) {
+            return Err(invalid());
+        }
+        registry
+            .1
+            .get(&key.publish_id)
+            .ok_or_else(invalid)?
+            .renew(r.negotiation, r.renew_until_ms)?;
+        registry.query(key, &node, now_ms()).map(Response::new)
+    }
+    async fn publish_output(
+        &self,
+        request: Request<PublishOutputRequest>,
+    ) -> Result<Response<PublishSnapshot>, Status> {
+        authenticate(&self.guard, &request)?;
+        let r = request.into_inner();
+        let action = PublishOutputAction::try_from(r.action).map_err(|_| invalid())?;
+        let binding = r.binding.ok_or_else(invalid)?;
+        let key = binding.key.as_ref().ok_or_else(invalid)?;
+        check_key(key, key.receiver.as_ref().ok_or_else(invalid)?)?;
+        let id = &key.publish_id;
+        let now = now_ms();
+        if r.negotiation == 0
+            || action == PublishOutputAction::Unspecified
+            || r.stream_id.is_empty()
+            || r.subscription_id.is_empty()
+            || binding.expires_at_ms > now + 30000
+            || binding.source_generation == 0
+        {
+            return Err(invalid());
+        }
+        let start = action == PublishOutputAction::Start;
+        let renew = action == PublishOutputAction::Renew;
+        let _permit = if start || renew {
+            Some(
+                self.control
+                    .admission
+                    .acquire()
+                    .ok_or_else(|| Status::unavailable("component_draining"))?,
+            )
+        } else {
+            None
+        };
+        let watch = if start {
+            if binding.expires_at_ms <= now || binding.expires_at_ms > r.subscription_expires_at_ms
+            {
+                return Err(invalid());
+            }
+            Some(
+                self.control
+                    .watch_rtc_subscription(&r.stream_id, &r.subscription_id)
+                    .await
+                    .ok_or_else(invalid)?,
+            )
+        } else {
+            None
+        };
+        let mut c = self.control.inner.lock().await;
+        if binding.publisher.as_ref() != Some(&c.identity)
+            || key.receiver.as_ref() == Some(&c.identity)
+        {
+            return Err(invalid());
+        }
+        let input = Some((r.stream_id, r.subscription_id));
+        let registry = &mut c.publications;
+        registry.expire(now_ms());
+        let links = &mut registry.1;
+        let old = links.get(id);
+        if old.is_some_and(|v| {
+            v.binding != binding || v.input != input || r.negotiation < v.negotiation
+        }) {
+            return Err(invalid());
+        }
+        if renew {
+            let link = old.ok_or_else(invalid)?;
+            if r.renew_until_ms > r.subscription_expires_at_ms {
+                return Err(invalid());
+            }
+            link.renew(r.negotiation, r.renew_until_ms)?;
+        }
+        if old.is_none_or(|v| v.negotiation != r.negotiation) {
+            if action == PublishOutputAction::Inspect || binding.expires_at_ms <= now_ms() {
+                return Err(Status::not_found("publish_output_unknown"));
+            }
+            if let Some(v) = old {
+                if !start
+                    || v.running()
+                    || v.cancelled
+                    || v.negotiation.checked_add(1) != Some(r.negotiation)
+                {
+                    return Err(invalid());
+                }
+            } else if links.len() >= 2048 || r.negotiation != 1 || registry.0.contains_key(id) {
+                return Err(invalid());
+            }
+            let link = Link::new(binding.clone(), r.negotiation, input);
+            if let Some(watch) = watch {
+                if links.values().filter(|v| v.running()).count() >= 64
+                    || links.values().any(|v| {
+                        v.running()
+                            && v.binding
+                                .key
+                                .as_ref()
+                                .is_some_and(|k| k.target_id == key.target_id)
+                    })
+                {
+                    return Err(Status::resource_exhausted("publish_target_busy"));
+                }
+                link.send(
+                    &self.runtime,
+                    self.media_ip,
+                    self.remotes
+                        .get(&key.target_id)
+                        .ok_or_else(invalid)?
+                        .clone(),
+                    watch,
+                )?;
+            }
+            links.insert(id.clone(), link);
+        }
+        let link = links.get_mut(id).ok_or_else(invalid)?;
+        if action == PublishOutputAction::Stop {
+            link.cancelled = true;
+            link.stop("stopped");
+        }
+        let link = link.clone();
+        drop(c);
+        if link.until() <= now_ms() {
+            link.stop("expired");
+        }
+        let media = link.snapshot();
+        let state = if media.reason.is_empty() {
+            PublishState::Reserved
+        } else {
+            link.wait_closed().await?;
+            if media.reason == "expired" {
+                PublishState::Expired
+            } else {
+                PublishState::Closed
+            }
+        };
+        Ok(Response::new(PublishSnapshot {
+            binding: Some(binding),
+            media: Some(media),
+            state: state as i32,
+            observed_at_ms: now_ms(),
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl PublishIngress for PublishRpc {
+    async fn check(
+        &self,
+        request: Request<PublishCheck>,
+    ) -> Result<Response<PublishPermit>, Status> {
+        let r = request.get_ref();
+        let mut b = r.binding.clone().ok_or_else(invalid)?;
+        let key = b.key.as_mut().ok_or_else(invalid)?;
+        authenticate(
+            self.publishers.get(&key.target_id).ok_or_else(invalid)?,
+            &request,
+        )?;
+        let c = self.control.inner.lock().await;
+        let link = c.publications.1.get(&key.publish_id).ok_or_else(invalid)?;
+        key.owner_digest
+            .clone_from(&link.binding.key.as_ref().ok_or_else(invalid)?.owner_digest);
+        if b != link.binding
+            || link.input.is_some()
+            || r.negotiation != link.negotiation
+            || !link.running()
+            || link.until() <= now_ms()
+        {
+            return Err(invalid());
+        }
+        Ok(Response::new(PublishPermit {
+            negotiation: link.negotiation,
+            authorized_until_ms: link.until(),
+        }))
+    }
+
+    async fn accept(
+        &self,
+        request: Request<PublishOffer>,
+    ) -> Result<Response<PublishAnswer>, Status> {
+        use sha2::{Digest, Sha256};
+        let r = request.get_ref();
+        let binding = r.binding.as_ref().ok_or_else(invalid)?;
+        let key = binding.key.as_ref().ok_or_else(invalid)?;
+        authenticate(
+            self.publishers.get(&key.target_id).ok_or_else(invalid)?,
+            &request,
+        )?;
+        let _permit = self
+            .control
+            .admission
+            .acquire()
+            .ok_or_else(|| Status::unavailable("component_draining"))?;
+        let mut control = self.control.inner.lock().await;
+        let node = control.identity.clone();
+        let registry = &mut control.publications;
+        let mut authorized = binding.clone();
+        let id = &key.publish_id;
+        // Each deployment has its own integration identity. Only the receiver owns its reservation.
+        let (actual, state) = registry.0.get(id).ok_or_else(invalid)?;
+        authorized.key.as_mut().ok_or_else(invalid)?.owner_digest = actual
+            .key
+            .as_ref()
+            .ok_or_else(invalid)?
+            .owner_digest
+            .clone();
+        if &authorized != actual
+            || *state != PublishState::Reserved
+            || key.receiver.as_ref() != Some(&node)
+            || binding.expires_at_ms <= now_ms()
+            || r.negotiation == 0
+        {
+            return Err(invalid());
+        }
+        let old = registry.1.get(id);
+        let answer = if let Some(link) = old
+            && link.negotiation == r.negotiation
+        {
+            let (hash, answer, at) = link.answer.as_ref().ok_or_else(invalid)?;
+            if !link.running()
+                || at.elapsed().as_secs() >= 20
+                || Sha256::digest(&r.offer)[..] != hash[..]
+            {
+                return Err(invalid());
+            }
+            answer.clone()
+        } else {
+            if old.is_some_and(|v| v.binding != authorized || v.negotiation >= r.negotiation) {
+                return Err(invalid());
+            }
+            let mut link = Link::new(authorized, r.negotiation, None);
+            let answer = link.receive(&self.runtime, self.media_ip, &r.offer)?;
+            if let Some(v) = old {
+                v.stop("superseded")
+            }
+            registry.1.insert(id.clone(), link);
+            answer
+        };
+        Ok(Response::new(PublishAnswer {
+            publish_id: id.clone(),
+            negotiation: r.negotiation,
+            answer,
+        }))
     }
 }
 

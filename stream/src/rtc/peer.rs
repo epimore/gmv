@@ -395,7 +395,7 @@ impl Peer {
                     let result=self.command(r,&mut rtc);
                     if result.is_ok() && !self.state.closed {
                         if first {
-                            if !Register::rtc_viewer(&self.id,self.state.input_generation,true){let _=reply.send(Err(deny()));break}
+                            if !self.id.starts_with("publish:") && !Register::rtc_viewer(&self.id,self.state.input_generation,true){let _=reply.send(Err(deny()));break}
                             self.counted=true;
                         }
                         sample_at=Instant::now();
@@ -429,7 +429,9 @@ impl Peer {
 impl Drop for Peer {
     fn drop(&mut self) {
         if self.counted {
-            Register::rtc_viewer(&self.id, self.state.input_generation, false);
+            if !self.id.starts_with("publish:") {
+                Register::rtc_viewer(&self.id, self.state.input_generation, false);
+            }
             self.state.connected = false;
             self.emit_event("webrtc.closed");
         }

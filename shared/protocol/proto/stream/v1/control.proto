@@ -366,6 +366,8 @@ service PublishControl {
   rpc ReservePublish(PublishBinding) returns (PublishSnapshot);
   rpc QueryPublish(PublishKey) returns (PublishSnapshot);
   rpc ClosePublish(PublishBinding) returns (PublishSnapshot);
+  rpc RenewPublish(PublishRenewal) returns (PublishSnapshot);
+  rpc PublishOutput(PublishOutputRequest) returns (PublishSnapshot);
 }
 
 message PublishKey {
@@ -396,4 +398,62 @@ message PublishSnapshot {
   PublishBinding binding = 1;
   PublishState state = 2;
   int64 observed_at_ms = 3;
+  PublishMedia media = 4;
+}
+
+// Separate from Guard authority. Only a configured edge certificate may negotiate.
+service PublishIngress {
+  rpc Accept(PublishOffer) returns (PublishAnswer);
+  rpc Check(PublishCheck) returns (PublishPermit);
+}
+message PublishCheck {
+  PublishBinding binding = 1;
+  uint64 negotiation = 2;
+}
+message PublishPermit {
+  uint64 negotiation = 1;
+  int64 authorized_until_ms = 2;
+}
+message PublishOffer {
+  PublishBinding binding = 1;
+  uint64 negotiation = 2;
+  string offer = 3;
+}
+message PublishAnswer {
+  string publish_id = 1;
+  uint64 negotiation = 2;
+  string answer = 3;
+}
+message PublishRenewal {
+  PublishBinding binding = 1;
+  uint64 negotiation = 2;
+  int64 renew_until_ms = 3;
+}
+message PublishOutputRequest {
+  PublishBinding binding = 1;
+  string stream_id = 2;
+  string subscription_id = 3;
+  uint64 negotiation = 4;
+  PublishOutputAction action = 5;
+  int64 subscription_expires_at_ms = 6;
+  int64 renew_until_ms = 7;
+}
+enum PublishOutputAction {
+  PUBLISH_OUTPUT_ACTION_UNSPECIFIED = 0;
+  PUBLISH_OUTPUT_ACTION_START = 1;
+  PUBLISH_OUTPUT_ACTION_STOP = 2;
+  PUBLISH_OUTPUT_ACTION_INSPECT = 3;
+  PUBLISH_OUTPUT_ACTION_RENEW = 4;
+}
+message PublishMedia {
+  uint64 negotiation = 1;
+  bool connected = 2;
+  uint64 video_frames = 3;
+  uint64 video_bytes = 4;
+  int64 last_media_at_ms = 5;
+  int64 first_decoded_at_ms = 6;
+  string video_codec = 7;
+  string reason = 8;
+  repeated RtcOutputSnapshot viewers = 9;
+  int64 authorized_until_ms = 10;
 }

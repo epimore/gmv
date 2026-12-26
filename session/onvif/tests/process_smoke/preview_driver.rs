@@ -109,6 +109,9 @@ async fn verify_before_close(
         request["negotiation"] == generation && generation == if unreachable { 1 } else { 2 },
         "wrong closing generation"
     );
+    if stream.starts_with("publish:") {
+        return Ok(true);
+    }
     if let Binding::Signed(client, ..) | Binding::Ui(client) = binding {
         let observations = format!("/api/v2/rtc/observations/{stream}");
         let deadline = Instant::now() + Duration::from_millis(1500);
@@ -184,6 +187,9 @@ impl Playback {
             self.generation = result["negotiation"].as_u64().unwrap_or_default();
         }
         self.stopped = result["closed"] == true;
+        if field(r, "stream_id").starts_with("publish:") {
+            ensure!(result["audio_packets"] == 0, "unexpected public audio");
+        }
         if self.mode != "video" && self.stopped {
             ensure!(
                 result["audio_codec"] == self.mode
@@ -224,8 +230,10 @@ pub(super) async fn verify(
     codec: &str,
 ) -> Result<()> {
     let peer = id();
-    let onvif = matches!(binding, Binding::Signed(..) | Binding::Mqtt(_));
-    let listen = onvif || enabled("GMV_GB_LISTEN");
+    let public = stream.starts_with("publish:");
+    let subscription = if public { &peer } else { subscription };
+    let onvif = !public && matches!(binding, Binding::Signed(..) | Binding::Mqtt(_));
+    let listen = onvif || (!public && enabled("GMV_GB_LISTEN"));
     let (mode, clock) = playback_profile(onvif, listen, codec);
     let mut child = Command::new("node")
         .current_dir(root().join("guard/ui"))
@@ -313,10 +321,8 @@ pub(super) async fn verify(
         println!("RTC lab all paths unavailable, bounded failure and close passed");
         return Ok(());
     }
-    let cut = enabled("GMV_RTC_CUT");
-    let relay = enabled("GMV_RTC_TURN");
     println!(
-        "RTC lab {codec} listen={mode} clock={clock} cut={cut} relay={relay} real frames, ICE restart, recovery and close passed"
+        "RTC lab {codec} listen={mode} clock={clock} real frames, ICE restart, recovery and close passed"
     );
     Ok(())
 }
@@ -507,7 +513,9 @@ async fn exchange(
         }
         Binding::Mqtt(client) | Binding::GbMqtt(client) => client.rtc(peer, r.clone()).await?,
     };
-    if let Some(client) = snapshot_client {
+    if let Some(client) = snapshot_client
+        && !field(r, "stream_id").starts_with("publish:")
+    {
         verify_close_snapshot(
             client,
             &observations,

@@ -917,6 +917,7 @@ fn lease(binding: &PullBinding) -> LeaseRequest {
 }
 fn subscription(input: &Input, id: String, expires: i64) -> LiveSubscription {
     let mut value = LiveSubscription {
+        source: Some(input.source.clone()),
         stream_id: input.id.clone(),
         subscription_id: id,
         state: if input.state == 5 {

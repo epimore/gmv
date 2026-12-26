@@ -1,6 +1,7 @@
 mod aac;
 mod feed;
 mod peer;
+pub(crate) mod uplink;
 pub(crate) use feed::{ListenCodec, Producer};
 
 use crate::guard_integration::StreamControlRpc;
@@ -42,6 +43,10 @@ pub struct Config {
     private_key: PathBuf,
     client_ca: PathBuf,
     guard_certificate_sha256: String,
+    #[serde(default)]
+    publish_remotes: HashMap<String, uplink::Destination>,
+    #[serde(default)]
+    publisher_certificates: HashMap<String, String>,
 }
 
 impl Config {
@@ -66,6 +71,12 @@ impl Config {
             || self.listen.port() == 0
             || self.media_ip.is_unspecified()
             || self.media_ip.is_multicast()
+            || self.publisher_certificates.iter().any(|(id, fp)| {
+                id.is_empty()
+                    || fp.len() != 64
+                    || !fp.bytes().all(|x| x.is_ascii_hexdigit())
+                    || fp.eq_ignore_ascii_case(&self.guard_certificate_sha256)
+            })
             || self.guard_certificate_sha256.len() != 64
             || !self
                 .guard_certificate_sha256
@@ -93,6 +104,18 @@ impl Config {
         let publish = crate::guard_integration::publish::PublishRpc {
             guard: self.guard_certificate_sha256.to_ascii_lowercase(),
             control: control.clone(),
+            runtime: runtime.clone(),
+            media_ip: self.media_ip,
+            publishers: self
+                .publisher_certificates
+                .iter()
+                .map(|(id, fp)| (id.clone(), fp.to_ascii_lowercase()))
+                .collect(),
+            remotes: self
+                .publish_remotes
+                .iter()
+                .map(|(k, v)| Ok((k.clone(), v.remote(self)?)))
+                .collect::<Result<_, &str>>()?,
         };
         let service = Service {
             instance: node.instance_id,
@@ -110,6 +133,7 @@ impl Config {
                     .add_service(
                         RtcPreviewServer::new(service).max_decoding_message_size(70 * 1024),
                     )
+                    .add_service(gmv_protocol::stream::v1::publish_ingress_server::PublishIngressServer::new(publish.clone()).max_decoding_message_size(70*1024))
                     .add_service(PublishControlServer::new(publish).max_decoding_message_size(4096))
                     .serve_with_incoming_shutdown(incoming, async move { cancel.cancelled().await })
                     .await
@@ -203,6 +227,7 @@ impl Service {
         r: &RtcRequest,
         action: RtcAction,
         revoked: Option<tokio::sync::watch::Receiver<bool>>,
+        publication: Option<uplink::Link>,
     ) -> Result<Option<mpsc::Sender<Command>>, Status> {
         let mut peers = self.peers.lock();
         let now = Instant::now();
@@ -235,13 +260,18 @@ impl Service {
             && r.output_id.is_empty()
             && r.sequence == 1
         {
-            let observation = Register::stream_runtime_observation(&r.stream_id)
-                .filter(|s| !s.closing)
-                .ok_or_else(deny)?;
-            let generation = observation.lifecycle_generation;
-            let (video, frames) = feed::subscribe(&r.stream_id, generation)
-                .ok_or_else(|| Status::failed_precondition("rtc_video_pending"))?;
-            let mut revoked = revoked.ok_or_else(deny)?;
+            let (generation, video, frames, mut revoked) = if let Some(link) = publication {
+                let (video, frames, revoked) = link.subscribe(&snapshot)?;
+                (link.negotiation, video, frames, revoked)
+            } else {
+                let observation = Register::stream_runtime_observation(&r.stream_id)
+                    .filter(|s| !s.closing)
+                    .ok_or_else(deny)?;
+                let generation = observation.lifecycle_generation;
+                let (video, frames) = feed::subscribe(&r.stream_id, generation)
+                    .ok_or_else(|| Status::failed_precondition("rtc_video_pending"))?;
+                (generation, video, frames, revoked.ok_or_else(deny)?)
+            };
             let cancel = self.runtime.cancel.clone();
             let ip = self.media_ip;
             let id = r.stream_id.clone();
@@ -253,8 +283,9 @@ impl Service {
                         biased;
                         _=revoked.changed()=>{},
                         _=cancel.cancelled()=>{},
-                        result=peer.run(ip,frames,rx,view)=>if result.is_err() {peer.emit_event("webrtc.failed");},
+                        result=peer.run(ip,frames,rx,view.clone())=>if result.is_err() {peer.emit_event("webrtc.failed");},
                     }
+                    *view.lock()=RtcOutputSnapshot::default();
                     if let Some(reply) = peer.terminal() {
                         finish.send_replace(Some(reply));
                     }
@@ -345,7 +376,27 @@ impl RtcPreview for Service {
         {
             return Err(deny());
         }
-        let revoked = if action == RtcAction::Offer && r.negotiation == 1 {
+        let initial = action == RtcAction::Offer && r.negotiation == 1;
+        let publication = if let Some(name) = r.stream_id.strip_prefix("publish:")
+            && action != RtcAction::Close
+        {
+            let (target, id) = name.split_once(':').ok_or_else(deny)?;
+            let link = self.control.publication_viewer(id).await.ok_or_else(deny)?;
+            if link
+                .binding
+                .key
+                .as_ref()
+                .is_none_or(|key| key.target_id != target)
+                || r.expires_at_ms > link.until()
+                || r.subscription_id != r.peer_id
+            {
+                return Err(deny());
+            }
+            Some(link)
+        } else {
+            None
+        };
+        let revoked = if initial && publication.is_none() {
             Some(
                 self.control
                     .watch_rtc_subscription(&r.stream_id, &r.subscription_id)
@@ -355,7 +406,7 @@ impl RtcPreview for Service {
         } else {
             None
         };
-        let Some(tx) = self.dispatch(&r, action, revoked)? else {
+        let Some(tx) = self.dispatch(&r, action, revoked, publication)? else {
             return self.closed_reply(&r).await;
         };
         let close = (action == RtcAction::Close).then(|| r.clone());

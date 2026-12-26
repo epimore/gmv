@@ -1,7 +1,7 @@
 <template>
   <div class="page-grid viewport-card-page is-single-card-page" v-loading="loading">
     <GlassPanel class="span-12 fill-panel">
-      <div class="toolbar stream-toolbar">
+      <div v-if="activeTab !== 'publication'" class="toolbar stream-toolbar">
         <div class="stream-filter-row">
           <el-select v-model="sessionNodeId" placeholder="请选择 Session 节点（必选）" clearable filterable @change="resetAndLoad">
             <el-option v-for="node in sessionNodes" :key="node.node_id" :label="sessionNodeLabel(node)" :value="node.node_id" :disabled="!isNodeOnline(node)">
@@ -76,6 +76,42 @@
               :page-sizes="[10, 20, 50, 100]" layout="total, sizes, prev, pager, next, jumper"
               @current-change="loadHistoryPage" @size-change="handleHistoryPageSizeChange" />
           </div>
+        </el-tab-pane>
+        <el-tab-pane label="公网发布" name="publication" lazy>
+          <div v-if="activeTab === 'publication'" class="stream-filter-row">
+            <el-input v-model.trim="targetId" placeholder="逻辑目标 ID" clearable />
+            <el-input v-model.trim="publishId" placeholder="发布 ID" clearable @keyup.enter="inspectPublication" />
+            <div class="stream-filter-actions">
+              <el-button type="primary" :disabled="!targetId || !publishId" @click="inspectPublication">查看发布</el-button>
+            </div>
+          </div>
+          <el-alert v-if="publicationError" type="warning" :title="publicationError" :closable="false" />
+          <section v-if="publication" class="stream-detail-section">
+            <el-descriptions :column="2" border>
+              <el-descriptions-item label="发布">{{ publication.target_id }} · {{ publication.publish_id }}</el-descriptions-item>
+              <el-descriptions-item label="观测时间">{{ formatDateTime(publication.observed_at_ms) }}</el-descriptions-item>
+              <el-descriptions-item label="发布实例">{{ publication.publisher_instance_id }}</el-descriptions-item>
+              <el-descriptions-item label="接收实例">{{ publication.receiver_instance_id }}</el-descriptions-item>
+              <el-descriptions-item label="接收授权">{{ publication.state === 'reserved' ? '已预留' : publication.state === 'expired' ? '已到期' : '已撤销' }} · {{ formatDateTime(publication.media?.authorized_until_ms || publication.expires_at_ms) }}</el-descriptions-item>
+              <el-descriptions-item label="源代次">{{ publication.source_generation }}</el-descriptions-item>
+              <template v-if="publication.media">
+                <el-descriptions-item label="上行">{{ publication.media.path === 'direct' ? '直连' : '未连接' }} · {{ publication.media.video_codec }} · 第 {{ publication.media.negotiation }} 代</el-descriptions-item>
+                <el-descriptions-item label="接收状态">{{ publication.media.receiving ? '持续接收' : publication.media.reason || '待确认' }} · {{ publication.media.video_frames }} 帧</el-descriptions-item>
+                <el-descriptions-item label="首帧解码">{{ publication.media.first_decoded_at_ms ? formatDateTime(publication.media.first_decoded_at_ms) : '未知' }}</el-descriptions-item>
+                <el-descriptions-item label="最近媒体">{{ publication.media.last_media_at_ms ? formatDateTime(publication.media.last_media_at_ms) : '未知' }}</el-descriptions-item>
+              </template>
+            </el-descriptions>
+            <template v-if="publication.media">
+              <h4>观看连接 · {{ publication.media.viewers.length }}</h4>
+              <el-table :data="publication.media.viewers" empty-text="暂无观看连接">
+                <el-table-column prop="output_id" label="观看输出" min-width="220" />
+                <el-table-column label="下行路径"><template #default="{ row }">{{ row.player?.path || '未知' }}</template></el-table-column>
+                <el-table-column label="传输"><template #default="{ row }">{{ row.connected ? '已连接' : '未连接' }} · {{ row.video_frames }} 帧</template></el-table-column>
+                <el-table-column label="播放端回报"><template #default="{ row }">{{ row.player && row.player_at && publication.observed_at_ms - row.player_at < 15000 ? row.player.frames + ' 帧' : '未知' }}</template></el-table-column>
+              </el-table>
+            </template>
+            <el-empty v-else description="暂无媒体观测" />
+          </section>
         </el-tab-pane>
       </el-tabs>
     </GlassPanel>
@@ -157,14 +193,45 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { ApiError, errorMessage, getActiveStreamManagement, getRtcObservations, listActiveStreamMonitor, listNodes, listStreamHistoryMonitor, stopMonitoredStream, type ActiveStreamDialogItem, type ActiveStreamMonitorItem, type RtcOutputView, type NodeInfo, type StreamHistoryMonitorItem, type StreamMonitorQuery } from '@/api/client';
+import { getPublication, type PublicationView, ApiError, errorMessage, getActiveStreamManagement, getRtcObservations, listActiveStreamMonitor, listNodes, listStreamHistoryMonitor, stopMonitoredStream, type ActiveStreamDialogItem, type ActiveStreamMonitorItem, type RtcOutputView, type NodeInfo, type StreamHistoryMonitorItem, type StreamMonitorQuery } from '@/api/client';
 import GlassPanel from '@/components/GlassPanel.vue';
 import StatusPill from '@/components/StatusPill.vue';
 import { useAuthStore } from '@/stores/auth';
 import { formatDateTime } from '@/utils/dateTime';
 
 const auth = useAuthStore();
-const activeTab = ref<'current' | 'history'>('current');
+const activeTab = ref<'current' | 'history' | 'publication'>('current');
+const targetId = ref('');
+const publishId = ref('');
+const publication = ref<PublicationView>();
+const publicationError = ref('');
+const inspection = ref(0);
+function inspectPublication() {
+  if (targetId.value && publishId.value) inspection.value++;
+}
+watch([activeTab, targetId, publishId], () => { inspection.value = 0; publication.value = undefined; publicationError.value = ''; });
+watch(inspection, (run, _, onCleanup) => {
+  if (!run) return;
+  let disposed = false;
+  let timer: number;
+  async function refresh() {
+    try {
+      const result = await getPublication(targetId.value, publishId.value);
+      if (disposed) return;
+      publication.value = result;
+      publicationError.value = '';
+      if (result.state !== 'reserved') return;
+    } catch {
+      if (disposed) return;
+      publication.value = undefined;
+      publicationError.value = '当前发布状态未知，请核对目标、发布 ID 和接收节点';
+      return;
+    }
+    timer = window.setTimeout(refresh, 2000);
+  }
+  onCleanup(() => { disposed = true; window.clearTimeout(timer); });
+  void refresh();
+});
 const nodes = ref<NodeInfo[]>([]);
 const sessionNodeId = ref('');
 const loading = ref(false);
@@ -286,6 +353,7 @@ function search() { resetActivePage(); load(); }
 function resetFilters() { Object.assign(filters, { stream_id: '', stream_node_id: '', device_id: '', channel_id: '', ssrc: '', state: '' }); search(); }
 function resetAndLoad() { resetPagination(); clearRows(); load(); }
 function tabChanged() {
+  if (activeTab.value === 'publication') return;
   filters.state = '';
   if (activeTab.value === 'current') currentPage.value = 1;
   else historyPage.value = 1;
@@ -352,7 +420,7 @@ onMounted(async () => { try { nodes.value = await listNodes(); } catch (error) {
 .stream-tabs :deep(.el-tabs__content) { flex: 1; min-height: 0; }
 .stream-tabs :deep(.el-tab-pane) { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .stream-table { flex: 1; min-height: 0; }
-.stream-detail-section { margin-top: 18px; }
+.stream-detail-section { margin-top: 18px; overflow: auto; }
 .stream-detail-section h4 { margin: 0 0 10px; font-size: 14px; font-weight: 600; }
 @media (max-width: 1000px) { .stream-filter-row { grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; } }
 @media (max-width: 900px) {

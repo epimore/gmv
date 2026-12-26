@@ -707,7 +707,12 @@ async fn verify_owner_recovery(
     Ok(())
 }
 
-async fn await_window(client: &Guard, task: &str, mode: &str, terminal: bool) -> Result<Value> {
+pub(super) async fn await_window(
+    client: &Guard,
+    task: &str,
+    mode: &str,
+    terminal: bool,
+) -> Result<Value> {
     timeout(Duration::from_secs(18), async {
         loop {
             let result = client.get(&format!("/api/v2/ai/tasks/{task}")).await?;
@@ -731,7 +736,7 @@ async fn await_window(client: &Guard, task: &str, mode: &str, terminal: bool) ->
     .context("no durable temporal result")?
 }
 
-fn prepare_avai(deployment: &mut Deployment<'_>, use_local: bool) -> Result<Value> {
+pub(super) fn prepare_avai(deployment: &mut Deployment<'_>, use_local: bool) -> Result<Value> {
     let [grpc_port, upload_port, consumer_port] = support::ports();
     let directory = deployment.directory.path();
     let binary = env::var_os("GMV_TEST_BIN_DIR")
@@ -825,7 +830,7 @@ async fn model_management_channel(
     .context("AVAI did not start the local model management socket")
 }
 
-async fn install_temporal_model(directory: &std::path::Path) -> Result<()> {
+pub(super) async fn install_temporal_model(directory: &std::path::Path) -> Result<()> {
     use gmv_protocol::{
         avai::model_management::v1::{
             ActivateModelRequest, ImportStagedModelRequest, ModelIdentity, ModelOperationOutcome,

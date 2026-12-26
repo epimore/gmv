@@ -2640,6 +2640,8 @@ fn publish_control_is_separate_and_binds_only_logical_identities() {
         ("ReservePublish", "PublishBinding"),
         ("QueryPublish", "PublishKey"),
         ("ClosePublish", "PublishBinding"),
+        ("PublishOutput", "PublishOutputRequest"),
+        ("RenewPublish", "PublishRenewal"),
     ] {
         let m = service.method.iter().find(|m| m.name() == name).unwrap();
         assert_eq!(m.input_type(), format!(".gmv.stream.v1.{request}"));
@@ -2669,9 +2671,30 @@ fn publish_control_is_separate_and_binds_only_logical_identities() {
                 "expires_at_ms",
             ][..],
         ),
+        ("PublishOffer", &["binding", "negotiation", "offer"][..]),
+        (
+            "PublishAnswer",
+            &["publish_id", "negotiation", "answer"][..],
+        ),
+        (
+            "PublishOutputRequest",
+            &[
+                "binding",
+                "stream_id",
+                "subscription_id",
+                "negotiation",
+                "action",
+                "subscription_expires_at_ms",
+                "renew_until_ms",
+            ][..],
+        ),
+        (
+            "PublishRenewal",
+            &["binding", "negotiation", "renew_until_ms"][..],
+        ),
         (
             "PublishSnapshot",
-            &["binding", "state", "observed_at_ms"][..],
+            &["binding", "state", "observed_at_ms", "media"][..],
         ),
     ] {
         let message = descriptor_message(file, name);
@@ -2679,6 +2702,41 @@ fn publish_control_is_separate_and_binds_only_logical_identities() {
         for (i, field) in fields.iter().enumerate() {
             assert_eq!(descriptor_field_number(message, field), Some(i as i32 + 1));
         }
+    }
+    let ingress = file
+        .service
+        .iter()
+        .find(|svc| svc.name() == "PublishIngress")
+        .unwrap();
+    assert_eq!(ingress.method.len(), 2);
+    assert_eq!(
+        ingress.method[1].input_type(),
+        ".gmv.stream.v1.PublishCheck"
+    );
+    assert_eq!(
+        ingress.method[1].output_type(),
+        ".gmv.stream.v1.PublishPermit"
+    );
+    assert_eq!(
+        ingress.method[0].input_type(),
+        ".gmv.stream.v1.PublishOffer"
+    );
+    assert_eq!(
+        ingress.method[0].output_type(),
+        ".gmv.stream.v1.PublishAnswer"
+    );
+    for (i, action) in ["UNSPECIFIED", "START", "STOP", "INSPECT", "RENEW"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(
+            descriptor_enum_value_number(
+                file,
+                "PublishOutputAction",
+                &format!("PUBLISH_OUTPUT_ACTION_{action}")
+            ),
+            Some(i as i32)
+        );
     }
     for (i, state) in ["UNSPECIFIED", "RESERVED", "CLOSED", "EXPIRED"]
         .iter()

@@ -118,6 +118,8 @@ pub const MQTT_COMMAND_ACTIONS: &[&str] = &[
     "playback.speed.set",
     "playback.state.set",
     "playback.presence.heartbeat",
+    "stream.publish.source",
+    "stream.publish.output",
     "stream.publish.reserve",
     "stream.publish.query",
     "stream.publish.close",
@@ -167,9 +169,11 @@ pub fn mqtt_action_scope(action: &str) -> Option<&'static str> {
         | "broadcast.get"
         | "broadcast.stop_target"
         | "broadcast.stop_all" => Some("audio:control"),
-        "stream.publish.reserve" | "stream.publish.query" | "stream.publish.close" => {
-            Some("streams:publish")
-        }
+        "stream.publish.reserve"
+        | "stream.publish.query"
+        | "stream.publish.close"
+        | "stream.publish.source"
+        | "stream.publish.output" => Some("streams:publish"),
         "stream.start" | "stream.renew" => Some("streams:preview"),
         "stream.playback"
         | "playback.seek"
@@ -196,6 +200,8 @@ pub fn mqtt_action_scope(action: &str) -> Option<&'static str> {
 
 pub fn mqtt_action_for_http(method: &str, path: &str) -> Option<&'static str> {
     match (method, path) {
+        ("post", "/publications/output") => Some("stream.publish.output"),
+        ("get", "/publications/source") => Some("stream.publish.source"),
         ("post", "/publications/reserve") => Some("stream.publish.reserve"),
         ("get", "/publications/query") => Some("stream.publish.query"),
         ("post", "/publications/close") => Some("stream.publish.close"),

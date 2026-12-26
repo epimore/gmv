@@ -97,7 +97,7 @@ async function run(chromium, createInterface, code, peer, codec, mode, channel) 
           if (!failed || !(await closed)?.closed || video.srcObject || progress.negotiation !== 2 || progress.phase !== 'closed') throw Error();
           return;
         }
-        while (!failed && (progress?.phase !== 'recovered' || progress.audioPackets <= before)) await frame();
+        while (!failed && (progress?.phase !== 'recovered' || (mode !== 'video' && progress.audioPackets <= before))) await frame();
       }
       else if (!initialOutage) await player.restart();
       while (!failed && progress?.phase !== 'recovered') await frame();

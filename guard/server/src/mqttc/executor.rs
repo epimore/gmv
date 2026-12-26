@@ -459,13 +459,23 @@ impl MqttCommandExecutor {
         command: &RoutedCommand,
     ) -> GuardResult<Value> {
         match action {
-            "stream.publish.reserve" | "stream.publish.query" | "stream.publish.close" => {
+            "stream.publish.reserve"
+            | "stream.publish.query"
+            | "stream.publish.close"
+            | "stream.publish.source"
+            | "stream.publish.output" => {
                 let (dispatch, repo) = self
                     .rtc
                     .as_ref()
                     .ok_or_else(|| GuardError::InvalidConfig("publish control disabled".into()))?;
                 dispatch
-                    .publication_mqtt(&self.control, repo, command)
+                    .publication_mqtt(
+                        &self.control,
+                        repo,
+                        command,
+                        self.store.clone(),
+                        self.onvif.clone(),
+                    )
                     .await
             }
             "system.dashboard.get" => {

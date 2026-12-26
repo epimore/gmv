@@ -287,6 +287,30 @@ impl<'a> RpcEdge<'a> {
 }
 
 impl BusinessControl {
+    pub(crate) async fn publish_generation(
+        &self,
+        stream_id: &str,
+        node_id: &str,
+        instance: &str,
+    ) -> GuardResult<u64> {
+        let node = self
+            .store
+            .get_node(node_id)
+            .filter(|n| n.identity.instance_id == instance)
+            .ok_or_else(|| GuardError::StaleInstance("publication publisher unavailable".into()))?;
+        let observed = StreamControlClient::new(connect_rpc(&grpc_uri(&node)?, "stream").await?)
+            .query_stream(gmv_protocol::stream::v1::QueryStreamRequest {
+                stream_id: stream_id.to_string(),
+            })
+            .await
+            .map_err(|_| GuardError::Conflict("publication input unavailable".into()))?
+            .into_inner();
+        if observed.stream_id != stream_id || observed.lifecycle_generation == 0 {
+            return Err(GuardError::Conflict("publication input not ready".into()));
+        }
+        Ok(observed.lifecycle_generation)
+    }
+
     pub(crate) fn publish_receiver(
         &self,
         node_id: &str,

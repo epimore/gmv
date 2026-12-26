@@ -318,6 +318,10 @@ pub fn router(state: HttpState) -> Router {
         .route("/streams/{stream_id}/release", post(release_stream))
         .merge(rtc::router())
         .route("/rtc/observations/{stream}", get(rtc::observations))
+        .route(
+            "/rtc/publications/{target}/{publish}",
+            get(rtc::publication::monitor),
+        )
         .route("/streams/{stream_id}/speed", post(set_playback_speed))
         .route("/playbacks/{playback_id}/seek", post(seek_playback))
         .route(
@@ -489,6 +493,8 @@ const OPEN_BUSINESS_OPERATIONS: &[(&str, &[&str])] = &[
     ("/playbacks/{playback_id}/state", &["post"]),
     ("/playbacks/presence/heartbeat", &["post"]),
     ("/playback-tickets/{token}/renew", &["post"]),
+    ("/publications/output", &["post"]),
+    ("/publications/source", &["get"]),
     ("/publications/reserve", &["post"]),
     ("/publications/query", &["get"]),
     ("/publications/close", &["post"]),
@@ -1206,6 +1212,8 @@ fn openapi_operation_summary(method: &str, path: &str) -> &'static str {
         ("post", "/playbacks/{playback_id}/state") => "暂停或继续回放",
         ("post", "/playbacks/presence/heartbeat") => "上报回放观看心跳",
         ("post", "/playback-tickets/{token}/renew") => "确认续期第三方播放票据",
+        ("post", "/publications/output") => "启动、回查、续租或停止边缘发布输出",
+        ("get", "/publications/source") => "核对发布输入订阅及真实代次",
         ("post", "/publications/reserve") => "预留公网发布接收实例",
         ("get", "/publications/query") => "查询公网发布预留状态",
         ("post", "/publications/close") => "撤销公网发布预留",
@@ -1226,6 +1234,12 @@ fn openapi_operation_summary(method: &str, path: &str) -> &'static str {
 
 fn openapi_query_fields(path: &str) -> &'static [(&'static str, bool)] {
     match path {
+        "/publications/source" => &[
+            ("publish_id", true),
+            ("target_id", true),
+            ("stream_id", true),
+            ("subscription_id", true),
+        ],
         "/publications/query" => &[
             ("publish_id", true),
             ("target_id", true),
@@ -1302,7 +1316,30 @@ fn openapi_request_fields(method: &str, path: &str) -> &'static [(&'static str, 
         return &[];
     }
     match path {
-        "/publications/reserve" | "/publications/close" => &[
+        "/publications/output" => &[
+            ("publish_id", true),
+            ("target_id", true),
+            ("stream_id", true),
+            ("subscription_id", true),
+            ("publisher_instance_id", true),
+            ("receiver_instance_id", true),
+            ("source_generation", true),
+            ("expires_at_ms", true),
+            ("negotiation", true),
+            ("operation", true),
+            ("renew_until_ms", false),
+        ],
+        "/publications/reserve" => &[
+            ("publish_id", true),
+            ("target_id", true),
+            ("publisher_instance_id", true),
+            ("receiver_instance_id", true),
+            ("source_generation", true),
+            ("expires_at_ms", true),
+            ("negotiation", false),
+            ("renew_until_ms", false),
+        ],
+        "/publications/close" => &[
             ("publish_id", true),
             ("target_id", true),
             ("receiver_instance_id", true),
@@ -2066,7 +2103,7 @@ fn openapi_success_response_kind(method: &str, path: &str) -> (&'static str, &'s
 
 fn openapi_success_schema(method: &str, path: &str, summary: &str) -> base::serde_json::Value {
     if path.starts_with("/publications/") {
-        return rtc::publication::result_schema();
+        return rtc::publication::result_schema(path);
     }
     let fields: &[&str] = match path {
         "/dashboard" => &["node_count", "event_count", "next_after_id"],
@@ -3357,6 +3394,41 @@ fn mqtt_action_payload_schemas() -> base::serde_json::Value {
             existing["example"] = example;
         }
     }
+    let mut publish = mqtt_payload_schema_from_http("stream.publish.output");
+    publish["description"] = base::serde_json::json!(
+        "边缘视频发布，target 使用 stream_id，同时要求 streams:write 和 streams:publish。"
+    );
+    publish["x-gmv-target"] = base::serde_json::json!("stream_id");
+    publish["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("operation");
+    publish["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("renew_until_ms");
+    publish["properties"]["output_type"] = base::serde_json::json!({"const":"publish"});
+    publish["required"] = base::serde_json::json!([
+        "output_type",
+        "publish_id",
+        "target_id",
+        "subscription_id",
+        "receiver_instance_id",
+        "publisher_instance_id",
+        "source_generation",
+        "expires_at_ms",
+        "negotiation"
+    ]);
+    let create = object
+        .get_mut(&mqtt_payload_schema_name("stream.output.create"))
+        .unwrap();
+    create["anyOf"].as_array_mut().unwrap().push(publish);
+    create["properties"]["output_type"] =
+        base::serde_json::json!({"enum":["flv","fmp4","hls","ll_hls","publish"]});
+    let result = object
+        .get_mut(&mqtt_result_schema_name("stream.output.create"))
+        .unwrap();
+    *result = base::serde_json::json!({"anyOf":[result.clone(),rtc::publication::result_schema("/publications/output")]});
     for (action, legacy) in [
         ("stream.start", object["StreamCommandResult"].clone()),
         (
@@ -3465,6 +3537,9 @@ fn mqtt_payload_schema_from_http(action: &str) -> base::serde_json::Value {
                     .map(str::to_string),
             );
         }
+    }
+    if action.starts_with("stream.publish.") {
+        required.retain(|field| field != "publish_id");
     }
     required.sort();
     required.dedup();
@@ -3613,7 +3688,11 @@ fn mqtt_target_field(action: &str) -> &'static str {
         "media.operation.get" | "media.operation.continue" | "media.operation.cancel" => {
             "operation_id"
         }
-        "stream.publish.reserve" | "stream.publish.query" | "stream.publish.close" => "publish_id",
+        "stream.publish.reserve"
+        | "stream.publish.query"
+        | "stream.publish.close"
+        | "stream.publish.source"
+        | "stream.publish.output" => "publish_id",
         "stream.output.close" => "output_id",
         "stream.renew" => "subscription_id",
         "stream.stop"
@@ -4095,6 +4174,8 @@ fn open_business_router(state: HttpState) -> Router<HttpState> {
         .route("/ai/tasks/{task_id}", get(ai_task))
         .route("/ai/tasks/{task_id}/cancel", post(cancel_ai_task))
         .route("/runtime/status", get(runtime_status))
+        .route("/publications/source", get(rtc::publication::source))
+        .route("/publications/output", post(rtc::publication::output))
         .route("/publications/reserve", post(rtc::publication::reserve))
         .route("/publications/query", get(rtc::publication::query))
         .route("/publications/close", post(rtc::publication::close))
@@ -4274,7 +4355,10 @@ async fn authenticate_open_business_request_inner(
             HttpCommandClaim::Completed { .. } | HttpCommandClaim::Pending { .. }
                 if matches!(
                     parts.uri.path(),
-                    "/rtc" | "/publications/reserve" | "/publications/close"
+                    "/rtc"
+                        | "/publications/output"
+                        | "/publications/reserve"
+                        | "/publications/close"
                 ) =>
             {
                 None
@@ -4363,8 +4447,8 @@ fn open_business_scope(method: &Method, path: &str) -> Option<&'static str> {
         (method, path),
         (
             &Method::POST,
-            "/publications/reserve" | "/publications/close"
-        ) | (&Method::GET, "/publications/query")
+            "/publications/reserve" | "/publications/close" | "/publications/output"
+        ) | (&Method::GET, "/publications/query" | "/publications/source")
     ) {
         return Some("streams:publish");
     }
@@ -11883,7 +11967,7 @@ mod tests {
 
     #[test]
     fn public_contract_has_explicit_success_and_nested_request_schemas() {
-        assert_eq!(OPEN_BUSINESS_OPERATIONS.len(), 64);
+        assert_eq!(OPEN_BUSINESS_OPERATIONS.len(), 66);
         for (path, methods) in OPEN_BUSINESS_OPERATIONS {
             for method in *methods {
                 let schema =
@@ -12153,7 +12237,7 @@ mod tests {
             }
         }
 
-        assert_eq!(operation_count, 71);
+        assert_eq!(operation_count, 73);
         assert!(action_usage.contains_key("gb.image.status"));
         assert!(action_usage.contains_key("ai.get"));
         assert_eq!(special_count, 2);

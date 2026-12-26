@@ -258,6 +258,21 @@ export const renewOnvifPreview = (node: string, id: string, openOutput: boolean)
 export const stopOnvifPreview = (node: string, id: string) => request<OnvifLiveReply>(
   onvifPath(node) + '/live/' + encodeURIComponent(id) + '/stop', { method: 'POST', keepalive: true },
 );
+export interface PublicationView {
+  publish_id: string; target_id: string; state: 'reserved' | 'closed' | 'expired';
+  publisher_instance_id: string; receiver_instance_id: string; source_generation: number;
+  observed_at_ms: number; expires_at_ms: number;
+  media: null | {
+    negotiation: number; connected: boolean; receiving: boolean; video_codec: string; video_frames: number;
+    video_bytes: number; first_decoded_at_ms: number; last_media_at_ms: number; authorized_until_ms: number;
+    path: 'direct' | null; reason: string;
+    viewers: { output_id: string; connected: boolean; video_frames: number; negotiation: number;
+      player_at: number | null; player: RtcProgress | null }[];
+  };
+}
+export const getPublication = (target: string, id: string) =>
+  request<PublicationView>('/rtc/publications/' + encodeURIComponent(target) + '/' + encodeURIComponent(id), { cache: 'no-store' }, true, 5000);
+
 export interface RtcObservation {
   at: number; policy: 'AUTO' | 'DIRECT_ONLY'; generation: number; connected: boolean; closed: boolean; video: number; audio: number; audio_codec: string; audio_clock: string; player: RtcProgress[];
 }

@@ -405,6 +405,10 @@ impl StreamControlRpc {
         }
     }
 
+    pub(crate) async fn publication_viewer(&self, id: &str) -> Option<crate::rtc::uplink::Link> {
+        self.inner.lock().await.publications.viewer(id, now_ms())
+    }
+
     pub(crate) async fn watch_rtc_subscription(
         &self,
         stream: &str,

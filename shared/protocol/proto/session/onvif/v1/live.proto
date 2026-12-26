@@ -62,6 +62,7 @@ message LiveSubscription {
   int64 expires_at_epoch_ms = 8;
   string codec = 9;
   DeviceTeardown device_teardown = 10;
+  SourceSelection source = 11;
 }
 message PullBinding {
   string grant_id = 1;

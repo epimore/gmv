@@ -181,7 +181,7 @@ impl MqttCommandPolicy {
         repository: &CommandIdRepository,
         integrations: &IntegrationRepository,
     ) -> GuardResult<Option<RoutedCommand>> {
-        let (command, routed) = match self.validate_command(payload, now_ms) {
+        let (command, mut routed) = match self.validate_command(payload, now_ms) {
             Ok(value) => value,
             Err(error) => {
                 base::log::warn!(
@@ -205,6 +205,33 @@ impl MqttCommandPolicy {
                 );
             }
             return Err(error);
+        }
+        if command.action == "stream.output.create" && command.payload["output_type"] == "publish" {
+            integrations
+                .authorize_mqtt_command(
+                    topic,
+                    &command.integration_id,
+                    "stream.publish.output",
+                    now_ms,
+                )
+                .await?;
+            let invalid = || GuardError::InvalidConfig("invalid publish output".into());
+            let fields = routed.payload.as_object_mut().ok_or_else(invalid)?;
+            fields.remove("output_type");
+            if fields.contains_key("operation")
+                || fields
+                    .get("stream_id")
+                    .is_some_and(|v| v != &command.target)
+            {
+                return Err(invalid());
+            }
+            fields.insert("operation".into(), "start".into());
+            fields.insert("stream_id".into(), command.target.clone().into());
+            routed.target = fields
+                .remove("publish_id")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .ok_or_else(invalid)?;
+            routed.action = CommandAction::Business("stream.publish.output");
         }
         Self::claim_command(repository, &command, routed, now_ms).await
     }

@@ -187,3 +187,6 @@ async fn mqtt_publication() -> Result<()> {
     broker.kill().await?;
     Ok(())
 }
+
+#[path = "distribution.rs"]
+mod distribution;

@@ -406,66 +406,131 @@ impl Dispatch {
         {
             return Err(HttpError::bad_request("invalid RTC request"));
         }
-        let owner = if r.session_node_id.is_empty() {
-            None
-        } else {
-            let control = LiveControl {
-                connection: catalog.ok_or_else(forbidden)?,
-                store: store.clone(),
-            };
-            Some(
-                control
-                    .query(
-                        &r.session_node_id,
-                        SubscriptionRequest {
-                            subscription_id: r.subscription_id.clone(),
-                            consumer_id: username.into(),
-                        },
-                    )
-                    .await?,
-            )
-        };
-        let (lease, route) =
-            BusinessControl::new(store.clone()).output_allocation(&r.stream_id, owner.as_ref())?;
         let now = http_now_ms()?;
         let mut ticket = None;
         let binding = (r.stream_id.clone(), r.subscription_id.clone());
-        let expires = if let Some(owner) = owner {
-            owner.expires_at_epoch_ms
-        } else if let Some(live) = self.mqtt_live.lock().get(&binding) {
-            if live.owner != username
-                || live.route != route.route_id
-                || live.lease != lease.lease_id
+        let publication = r.stream_id.strip_prefix("publish:");
+        let (node_id, instance_id, route_id, lease_id, expires) = if let Some(name) = publication {
+            let (target_id, id) = name.split_once(':').ok_or_else(forbidden)?;
+            let target = self
+                .publish_targets
+                .get(target_id)
+                .filter(|t| username.strip_prefix("integration:") == Some(&t.integration_id))
+                .ok_or_else(forbidden)?;
+            if !r.session_node_id.is_empty()
+                || r.subscription_id != r.peer_id
+                || Uuid::parse_str(id).is_err()
             {
                 return Err(forbidden());
             }
-            live.until
-        } else {
-            let proof = store
-                .playback_tickets_for_subscription(&r.stream_id, &r.subscription_id)
-                .into_iter()
-                .filter(|t| {
-                    t.playback_id.is_empty()
-                        && t.playback_start_time_sec == 0
-                        && t.playback_end_time_sec == 0
-                        && t.output_id.is_empty()
-                        && t.route_id == route.route_id
-                        && t.lease_id == lease.lease_id
-                        && playback_control_owner_matches(t, username, session)
-                })
-                .max_by_key(|t| t.expires_at_ms)
+            let node = store.get_node(&target.receiver).ok_or_else(forbidden)?;
+            let control = BusinessControl::new(store.clone());
+            let receiver =
+                control.publish_receiver(&target.receiver, &node.identity.instance_id, false)?;
+            let key = gmv_protocol::stream::v1::PublishKey {
+                receiver: Some(receiver),
+                publish_id: id.into(),
+                target_id: target_id.into(),
+                owner_digest: body_sha256(target.integration_id.as_bytes()),
+            };
+            let channel = base_rpc::connect_channel(
+                self.streams.get(&target.receiver).ok_or_else(forbidden)?,
+            )
+            .await
+            .map_err(|_| forbidden())?;
+            let result =
+                gmv_protocol::stream::v1::publish_control_client::PublishControlClient::new(
+                    channel,
+                )
+                .query_publish(key.clone())
+                .await
+                .map_err(|_| forbidden())?
+                .into_inner();
+            let active = result.state() == gmv_protocol::stream::v1::PublishState::Reserved;
+            let actual = result
+                .binding
+                .filter(|v| v.key.as_ref() == Some(&key) && target.matches(v))
                 .ok_or_else(forbidden)?;
-            let expires = proof.expires_at_ms;
-            ticket = Some(proof);
-            expires
+            if !active || result.observed_at_ms.abs_diff(http_now_ms()?) > 3000 {
+                return Err(forbidden());
+            }
+            let deadline = result
+                .media
+                .as_ref()
+                .map_or(actual.expires_at_ms, |m| m.authorized_until_ms);
+            (
+                target.receiver.clone(),
+                node.identity.instance_id,
+                id.to_owned(),
+                String::new(),
+                deadline,
+            )
+        } else {
+            let owner = if r.session_node_id.is_empty() {
+                None
+            } else {
+                let control = LiveControl {
+                    connection: catalog.ok_or_else(forbidden)?,
+                    store: store.clone(),
+                };
+                Some(
+                    control
+                        .query(
+                            &r.session_node_id,
+                            SubscriptionRequest {
+                                subscription_id: r.subscription_id.clone(),
+                                consumer_id: username.into(),
+                            },
+                        )
+                        .await?,
+                )
+            };
+            let (lease, route) = BusinessControl::new(store.clone())
+                .output_allocation(&r.stream_id, owner.as_ref())?;
+            let expires = if let Some(owner) = owner {
+                owner.expires_at_epoch_ms
+            } else if let Some(live) = self.mqtt_live.lock().get(&binding) {
+                if live.owner != username
+                    || live.route != route.route_id
+                    || live.lease != lease.lease_id
+                {
+                    return Err(forbidden());
+                }
+                live.until
+            } else {
+                let proof = store
+                    .playback_tickets_for_subscription(&r.stream_id, &r.subscription_id)
+                    .into_iter()
+                    .filter(|t| {
+                        t.playback_id.is_empty()
+                            && t.playback_start_time_sec == 0
+                            && t.playback_end_time_sec == 0
+                            && t.output_id.is_empty()
+                            && t.route_id == route.route_id
+                            && t.lease_id == lease.lease_id
+                            && playback_control_owner_matches(t, username, session)
+                    })
+                    .max_by_key(|t| t.expires_at_ms)
+                    .ok_or_else(forbidden)?;
+                let expires = proof.expires_at_ms;
+                ticket = Some(proof);
+                expires
+            };
+            (
+                route.node_id,
+                route.instance_id,
+                route.route_id,
+                lease.lease_id,
+                expires,
+            )
         };
         if expires <= now {
             return Err(forbidden());
         }
         let node = store
-            .get_node(&route.node_id)
+            .get_node(&node_id)
             .filter(|n| {
-                n.identity.instance_id == route.instance_id
+                n.identity.instance_id == instance_id
                     && n.connection == ConnectionState::Connected
                     && n.capabilities.iter().any(|v| v == "rtc.preview")
             })
@@ -479,7 +544,7 @@ impl Dispatch {
         })?;
         let reply = RtcPreviewClient::new(channel)
             .exchange(RtcRequest {
-                stream_instance_id: route.instance_id.clone(),
+                stream_instance_id: instance_id.clone(),
                 stream_id: r.stream_id.clone(),
                 subscription_id: r.subscription_id.clone(),
                 peer_id: r.peer_id.clone(),
@@ -502,7 +567,11 @@ impl Dispatch {
                 _ => HttpError::from(GuardError::Conflict("RTC 连接未就绪或已结束".into())),
             })?
             .into_inner();
-        if action == RtcAction::Renew && !reply.closed && r.session_node_id.is_empty() {
+        if action == RtcAction::Renew
+            && !reply.closed
+            && r.session_node_id.is_empty()
+            && publication.is_none()
+        {
             let at = http_now_ms()?;
             if let Some(ticket) = ticket {
                 if !store.update_playback_expiry(
@@ -520,8 +589,8 @@ impl Dispatch {
                     .filter(|live| {
                         live.until > at
                             && live.owner == username
-                            && live.lease == lease.lease_id
-                            && live.route == route.route_id
+                            && live.lease == lease_id
+                            && live.route == route_id
                     })
                     .ok_or_else(forbidden)?;
                 live.until = (at + INTEGRATION_PLAYBACK_TOKEN_TTL_MS).min(live.limit);
@@ -541,8 +610,8 @@ impl Dispatch {
                         player_at: None,
                         transport: Default::default(),
                         stream: r.stream_id,
-                        instance: route.instance_id,
-                        route: route.route_id,
+                        instance: instance_id,
+                        route: route_id,
                         truncated: r.negotiation > 1 || r.sequence > 1,
                         seq: 0,
                         until: 0,

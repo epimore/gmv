@@ -165,6 +165,7 @@ pub(super) struct Deployment<'a> {
     pub(super) stream: Value,
     pub(super) bus_cut: Option<tokio::sync::watch::Sender<bool>>,
     pub(super) avai_fingerprint: String,
+    pub(super) stream_fingerprint: String,
     pub admin_password: String,
     pub device_password: String,
 }
@@ -198,13 +199,13 @@ impl<'a> Deployment<'a> {
         let session_endpoint = format!("https://{}:{catalog}", network.session);
         let stream_endpoint = format!("https://{}:{pull}", network.stream);
         let stream_origin = format!("http://{}:{http}", network.stream);
-        let log = json!({"file": false, "level": "warn"});
+
         let guard_bus = if network.namespace.is_some() {
             "0.0.0.0"
         } else {
             "127.0.0.1"
         };
-        let mut guard = json!({"log": log, "guard": {
+        let mut guard = json!({"log": {"file":false,"level":"warn"}, "guard": {
             "http": {"bind_addr": format!("127.0.0.1:{web}"), "origins": [origin], "tls": {"enabled": false},
                 "ui_dist_dir": root().join("guard/ui/dist"),
                 "onvif_catalog": {"ca_certificate": "ca.pem", "client_certificate": "guard.pem",
@@ -216,7 +217,7 @@ impl<'a> Deployment<'a> {
             "database": {"backend": "sqlite", "sqlite": {"path": path.join("guard.db")}},
             "bootstrap": {"admin": {"username": ADMIN, "pass": admin_password, "local_login_only": true}}
         }});
-        let mut session = json!({"log": log, "onvif": {
+        let mut session = json!({"log": {"file":false,"level":"warn"}, "onvif": {
             "node_id": "camera-lab", "zone": "lab", "listen": format!("{}:{catalog}", network.session),
             "advertised_host": network.session, "advertised_port": catalog, "guard_endpoint": format!("http://127.0.0.1:{bus}"),
             "server_certificate": "onvif.pem", "server_private_key": "onvif.key", "client_ca": "ca.pem",
@@ -229,7 +230,7 @@ impl<'a> Deployment<'a> {
                 "allow_legacy_md5": enabled("GMV_ONVIF_LEGACY_MD5"),
                 "streams": {"stream-lab": {"endpoint": stream_endpoint, "certificate_sha256": stream_fingerprint}}});
         }
-        let mut stream = json!({"log": log, "stream": {}, "guard": {"endpoint": format!("http://{}:{bus}", network.session)}, "server": {
+        let mut stream = json!({"log": {"file":false,"level":"warn"}, "stream": {}, "guard": {"endpoint": format!("http://{}:{bus}", network.session)}, "server": {
             "installation_id": "onvif-smoke", "name": "stream-lab",
             "http": {"listen_addr": format!("{}:{http}", network.stream), "public_url": stream_origin, "allowed_origins": [origin]},
             "grpc": {"listen_addr": format!("{}:{stream_rpc}", network.stream), "advertised_url": format!("http://{}:{stream_rpc}", network.stream)},
@@ -268,6 +269,7 @@ impl<'a> Deployment<'a> {
             session,
             stream,
             bus_cut: None,
+            stream_fingerprint,
             avai_fingerprint,
             admin_password,
             device_password,
