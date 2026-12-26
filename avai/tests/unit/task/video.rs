@@ -678,7 +678,13 @@ async fn video_submission_fence_and_finite_window_success_have_one_winner() {
     repository.close().await;
     let repository = TaskRepository::open(&path.0).await.unwrap();
     assert!(repository.get("abandoned").await.unwrap().is_none());
-    assert!(repository.list().await.unwrap().is_empty());
+    assert!(
+        repository
+            .snapshot_resources(&NodeIdentity::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(repository.nonterminal_task_count().await.unwrap(), 0);
     assert_eq!(
         repository

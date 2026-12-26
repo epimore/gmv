@@ -435,7 +435,14 @@ async fn concurrent_idempotent_inserts_resolve_to_one_durable_task() {
     let second = second.unwrap();
     assert_ne!(first.created, second.created);
     assert_eq!(first.record.task_id, second.record.task_id);
-    assert_eq!(repository.list().await.unwrap().len(), 1);
+    assert_eq!(
+        repository
+            .snapshot_resources(&NodeIdentity::default())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     repository.pool.close().await;
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -846,6 +853,48 @@ async fn local_object_url_and_session_owned_sources_share_the_same_pipeline() {
         session_uds_server.await.unwrap();
     }
 
+    manager.close_and_wait().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn snapshot_filters_owner_and_never_decodes_result_payloads() {
+    let (manager, root) = test_manager().await;
+    for id in ["b", "a", "foreign", "local"] {
+        let mut request = test_request(id);
+        if id != "local" {
+            request.route_id = format!("route-{id}");
+        }
+        if matches!(id, "foreign" | "local") {
+            request.expected_avai.as_mut().unwrap().instance_id = "previous".into();
+        }
+        manager
+            .repository
+            .insert_or_get(&request, &request_hash(&request), 1)
+            .await
+            .unwrap();
+    }
+    base_db::sqlx::query("UPDATE avai_task SET result=zeroblob(1048576),state=?")
+        .bind(AiTaskState::Succeeded as i32)
+        .execute(&manager.repository.pool)
+        .await
+        .unwrap();
+    let snapshot = manager.resource_snapshot().await;
+    assert!(snapshot.full);
+    assert_eq!(
+        snapshot
+            .resources
+            .iter()
+            .map(|r| r.resource.as_ref().unwrap().resource_id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "local"]
+    );
+    assert!(
+        snapshot
+            .resources
+            .iter()
+            .all(|r| r.labels["task_state"] == "succeeded")
+    );
     manager.close_and_wait().await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

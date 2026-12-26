@@ -105,6 +105,8 @@ impl TaskRepository {
              request BLOB,
              capability TEXT,
              route_id TEXT,
+             owner_node_id TEXT,
+             owner_instance_id TEXT,
              state INTEGER,
              execution_binding BLOB,
              result BLOB,
@@ -115,6 +117,7 @@ impl TaskRepository {
              terminal_at_ms INTEGER,
              fenced INTEGER NOT NULL DEFAULT 0,
              CHECK ((fenced=1 AND idempotency_key IS NULL AND request_hash IS NULL AND request IS NULL
+             AND owner_node_id IS NULL AND owner_instance_id IS NULL
              AND capability IS NULL AND route_id IS NULL AND state IS NULL AND execution_binding IS NULL
              AND result IS NULL AND error_code IS NULL AND error_message IS NULL AND created_at_ms IS NULL
              AND updated_at_ms IS NULL AND terminal_at_ms IS NULL) OR
@@ -199,7 +202,7 @@ impl TaskRepository {
         let operation = request.operation.as_ref().expect("validated operation");
         let encoded = request.encode_to_vec();
         let inserted = base_db::sqlx::query(
-            "INSERT OR IGNORE INTO avai_task(task_id,idempotency_key,request_hash,request,capability,route_id,state,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO avai_task(task_id,idempotency_key,request_hash,request,capability,route_id,owner_node_id,owner_instance_id,state,created_at_ms,updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(&request.task_id)
         .bind(&operation.idempotency_key)
@@ -207,6 +210,8 @@ impl TaskRepository {
         .bind(encoded)
         .bind(&request.capability)
         .bind(&request.route_id)
+        .bind(request.expected_avai.as_ref().map(|owner| &owner.node_id))
+        .bind(request.expected_avai.as_ref().map(|owner| &owner.instance_id))
         .bind(AiTaskState::Pending as i32)
         .bind(now_epoch_ms)
         .bind(now_epoch_ms)
@@ -264,12 +269,38 @@ impl TaskRepository {
             .transpose()
     }
 
-    pub(super) async fn list(&self) -> Result<Vec<TaskRecord>, TaskError> {
-        let rows = base_db::sqlx::query(SELECT_ALL_TASKS)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|error| TaskError::internal("list_tasks", error))?;
-        rows.into_iter().map(decode_task_row).collect()
+    pub(super) async fn snapshot_resources(
+        &self,
+        owner: &NodeIdentity,
+    ) -> Result<Vec<ResourceReport>, TaskError> {
+        let rows = base_db::sqlx::query_as::<_, (String, i32, String, String)>(
+            "SELECT task_id,state,capability,route_id FROM avai_task WHERE fenced=0
+             AND (route_id='' OR (owner_node_id=? AND owner_instance_id=?))
+             ORDER BY created_at_ms,task_id",
+        )
+        .bind(&owner.node_id)
+        .bind(&owner.instance_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| TaskError::internal("list_tasks", error))?;
+        Ok(rows
+            .into_iter()
+            .map(|(task_id, state, capability, route_id)| {
+                let state = AiTaskState::try_from(state).unwrap_or(AiTaskState::Failed);
+                ResourceReport {
+                    resource: Some(ResourceRef {
+                        resource_id: task_id,
+                        resource_type: "ai_task".to_string(),
+                    }),
+                    state: resource_state(state) as i32,
+                    labels: HashMap::from([
+                        ("task_state".to_string(), state_name(state).to_owned()),
+                        ("capability".to_string(), capability),
+                        ("route_id".to_string(), route_id),
+                    ]),
+                }
+            })
+            .collect())
     }
 
     pub(super) async fn claim(
@@ -557,7 +588,6 @@ pub(super) fn existing_outcome(
 
 const SELECT_TASK_BY_ID: &str = "SELECT task_id,idempotency_key,request_hash,request,capability,route_id,state,execution_binding,result,error_code,error_message,created_at_ms,terminal_at_ms FROM avai_task WHERE task_id=? AND fenced=0";
 const SELECT_TASK_BY_IDEMPOTENCY: &str = "SELECT task_id,idempotency_key,request_hash,request,capability,route_id,state,execution_binding,result,error_code,error_message,created_at_ms,terminal_at_ms FROM avai_task WHERE idempotency_key=?";
-const SELECT_ALL_TASKS: &str = "SELECT task_id,idempotency_key,request_hash,request,capability,route_id,state,execution_binding,result,error_code,error_message,created_at_ms,terminal_at_ms FROM avai_task WHERE fenced=0 ORDER BY created_at_ms,task_id";
 
 fn decode_task_row(row: base_db::sqlx::sqlite::SqliteRow) -> Result<TaskRecord, TaskError> {
     let state: i32 = row

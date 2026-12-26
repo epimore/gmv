@@ -1566,3 +1566,67 @@ async fn byte_bound_and_source_failure_leave_task_truth_authoritative() {
     manager.close_and_wait().await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn confirmed_feedback_is_not_requeued_and_replay_cleans_only_matching_evidence() {
+    let fixture = fixture().await;
+    let manager = &fixture.manager;
+    let id = manager
+        .prepare(material(b"evidence"))
+        .await
+        .unwrap()
+        .unwrap();
+    let pool = base_db::dbx::sqlitex::build_sqlite_pool(
+        SqliteConnectionConfig::new(&fixture.database),
+        DatabasePoolConfig::default(),
+    )
+    .unwrap();
+    sqlx::query("UPDATE avai_task SET state=3 WHERE task_id='task-1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    manager.promote(&id).await.unwrap();
+    let package = list(manager).await.packages.remove(0);
+    let path = fixture
+        .config
+        .spool_root
+        .join(format!("{}_{}.evidence", id, package.evidence_sha256));
+    let ack = rpc::AckFeedbackRequest {
+        feedback_id: id.clone(),
+        content_hash: package.content_hash.clone(),
+        terminal_outcome: rpc::FeedbackTerminalOutcome::Accepted as i32,
+    };
+    let service = rpc(manager);
+    sqlx::query("INSERT INTO avai_feedback_outbox(is_receipt,feedback_id,content_hash,terminal_outcome,acked_at_ms,expires_at_ms) VALUES(1,?,?,?,?,?)")
+        .bind(&id).bind(&ack.content_hash).bind(ack.terminal_outcome).bind(package.created_at_epoch_ms).bind(package.expires_at_epoch_ms).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE avai_feedback_outbox SET content_hash='different' WHERE is_receipt=0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        service
+            .ack_feedback(Request::new(ack.clone()))
+            .await
+            .is_err()
+    );
+    assert!(path.exists());
+    sqlx::query("UPDATE avai_feedback_outbox SET content_hash=? WHERE is_receipt=0")
+        .bind(&ack.content_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        service
+            .ack_feedback(Request::new(ack))
+            .await
+            .unwrap()
+            .into_inner()
+            .replayed
+    );
+    assert!(!path.exists());
+    assert_eq!(manager.prepare(material(b"evidence")).await.unwrap(), None);
+    assert!(manager.prepare(material(b"other")).await.is_err());
+    assert!(list(manager).await.packages.is_empty());
+    assert!(!path.exists());
+    pool.close().await;
+}
