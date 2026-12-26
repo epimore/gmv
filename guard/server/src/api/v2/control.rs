@@ -287,6 +287,27 @@ impl<'a> RpcEdge<'a> {
 }
 
 impl BusinessControl {
+    pub(crate) fn publish_receiver(
+        &self,
+        node_id: &str,
+        instance: &str,
+        reserve: bool,
+    ) -> GuardResult<ProtoIdentity> {
+        self.store
+            .get_node(node_id)
+            .filter(|node| {
+                node.identity.kind == NodeKind::Stream
+                    && node.identity.instance_id == instance
+                    && node.connection == ConnectionState::Connected
+                    && node.capabilities.iter().any(|c| c == "rtc.publish.reserve")
+                    && (!reserve
+                        || (node.scheduling == SchedulingState::Enabled
+                            && node.health == crate::core::HealthState::Ready))
+            })
+            .map(|node| proto_identity(&node.identity))
+            .ok_or_else(|| GuardError::StaleInstance("publication receiver unavailable".into()))
+    }
+
     pub async fn create_cloud_recording(
         &self,
         request: CreateCloudRecordingRequest,
@@ -4832,7 +4853,7 @@ fn detail_pairs<const N: usize>(pairs: [(&str, &str); N]) -> BTreeMap<String, St
         .collect()
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| {

@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod publication;
 use base::serde::Deserialize;
 use base::serde_json::{Value, json};
 use base_rpc::{RpcChannelConfig, TlsFileConfig};
@@ -17,6 +18,8 @@ pub struct Config {
     private_key: PathBuf,
     streams: BTreeMap<String, String>,
     turn: Option<TurnConfig>,
+    #[serde(default)]
+    publish_targets: BTreeMap<String, publication::Target>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -49,6 +52,7 @@ impl Turn {
 pub(crate) struct Dispatch {
     streams: BTreeMap<String, RpcChannelConfig>,
     turn: Option<Turn>,
+    publish_targets: std::sync::Arc<BTreeMap<String, publication::Target>>,
     mqtt_live: std::sync::Arc<parking_lot::Mutex<BTreeMap<(String, String), MqttLive>>>,
     reconciling: std::sync::Arc<parking_lot::Mutex<BTreeMap<String, u64>>>,
     samples: std::sync::Arc<parking_lot::Mutex<BTreeMap<String, Sample>>>,
@@ -250,7 +254,12 @@ impl Config {
             cfg.request_timeout = Duration::from_secs(4);
             streams.insert(id.clone(), cfg);
         }
-        if streams.is_empty() {
+        if streams.is_empty()
+            || self
+                .publish_targets
+                .iter()
+                .any(|(id, target)| !target.valid(id, &streams))
+        {
             return Err(invalid());
         }
         let turn = if let Some(config) = &self.turn {
@@ -274,6 +283,7 @@ impl Config {
             None
         };
         Ok(Dispatch {
+            publish_targets: std::sync::Arc::new(self.publish_targets.clone()),
             turn,
             streams,
             samples: Default::default(),

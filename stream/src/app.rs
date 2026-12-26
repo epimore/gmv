@@ -170,6 +170,7 @@ impl Daemon<StreamBootstrap> for App {
                     control_rpc.clone(),
                 )?);
                 node.capabilities.push("rtc.preview".into());
+                node.capabilities.push("rtc.publish.reserve".into());
             }
             if let Some(config) = &self.conf.analysis {
                 node.endpoints

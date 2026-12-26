@@ -489,6 +489,9 @@ const OPEN_BUSINESS_OPERATIONS: &[(&str, &[&str])] = &[
     ("/playbacks/{playback_id}/state", &["post"]),
     ("/playbacks/presence/heartbeat", &["post"]),
     ("/playback-tickets/{token}/renew", &["post"]),
+    ("/publications/reserve", &["post"]),
+    ("/publications/query", &["get"]),
+    ("/publications/close", &["post"]),
     ("/streams/{stream_id}/outputs", &["get", "post"]),
     ("/streams/{stream_id}/outputs/{output_id}/close", &["post"]),
     ("/ai/tasks", &["get", "post"]),
@@ -1203,6 +1206,9 @@ fn openapi_operation_summary(method: &str, path: &str) -> &'static str {
         ("post", "/playbacks/{playback_id}/state") => "暂停或继续回放",
         ("post", "/playbacks/presence/heartbeat") => "上报回放观看心跳",
         ("post", "/playback-tickets/{token}/renew") => "确认续期第三方播放票据",
+        ("post", "/publications/reserve") => "预留公网发布接收实例",
+        ("get", "/publications/query") => "查询公网发布预留状态",
+        ("post", "/publications/close") => "撤销公网发布预留",
         ("get", "/streams/{stream_id}/outputs") => "查询媒体流输出",
         ("post", "/streams/{stream_id}/outputs") => "创建媒体流输出",
         ("post", "/streams/{stream_id}/outputs/{output_id}/close") => "关闭媒体流输出",
@@ -1220,6 +1226,11 @@ fn openapi_operation_summary(method: &str, path: &str) -> &'static str {
 
 fn openapi_query_fields(path: &str) -> &'static [(&'static str, bool)] {
     match path {
+        "/publications/query" => &[
+            ("publish_id", true),
+            ("target_id", true),
+            ("receiver_instance_id", true),
+        ],
         "/media/operations" => &[("ids", false)],
         "/streams/{stream_id}/outputs" => &[("subscription_id", false)],
         "/events" => &[
@@ -1291,6 +1302,14 @@ fn openapi_request_fields(method: &str, path: &str) -> &'static [(&'static str, 
         return &[];
     }
     match path {
+        "/publications/reserve" | "/publications/close" => &[
+            ("publish_id", true),
+            ("target_id", true),
+            ("receiver_instance_id", true),
+            ("publisher_instance_id", true),
+            ("source_generation", true),
+            ("expires_at_ms", true),
+        ],
         "/gb28181/devices" | "/gb28181/devices/{device_id}" => &[
             ("device_id", false),
             ("session_node_id", false),
@@ -1700,6 +1719,9 @@ fn openapi_field_schema(name: &str) -> base::serde_json::Value {
 }
 
 fn openapi_request_field_schema(path: &str, name: &str) -> base::serde_json::Value {
+    if path.starts_with("/publications/") {
+        return rtc::publication::field_schema(name);
+    }
     if name == "live_video" {
         return live_video_request_schema();
     }
@@ -1824,6 +1846,9 @@ fn openapi_field_type(name: &str) -> &'static str {
 
 fn openapi_field_description(name: &str) -> &'static str {
     match name {
+        "publish_id" => "发布预留的稳定标识。",
+        "target_id" => "Guard 本地配置的逻辑发布目标。",
+        "receiver_instance_id" => "接收端 Stream 的当前注册实例标识。",
         "broadcast_id" => "语音广播父任务唯一标识。",
         "leg_id" => "语音广播目标媒体 leg 唯一标识。",
         "targets" => "语音广播目标列表，每项包含设备、通道、Session 与可选传输模式。",
@@ -2040,6 +2065,9 @@ fn openapi_success_response_kind(method: &str, path: &str) -> (&'static str, &'s
 }
 
 fn openapi_success_schema(method: &str, path: &str, summary: &str) -> base::serde_json::Value {
+    if path.starts_with("/publications/") {
+        return rtc::publication::result_schema();
+    }
     let fields: &[&str] = match path {
         "/dashboard" => &["node_count", "event_count", "next_after_id"],
         "/media/transport" => &["scheme", "http_version", "multi_view_limit"],
@@ -3561,6 +3589,7 @@ fn mqtt_command_example(
 
 fn mqtt_target_example(action: &str) -> &'static str {
     match mqtt_target_field(action) {
+        "publish_id" => "01993cfd-85d6-76cf-9922-d05238ecaa01",
         "operation_id" => "operation-001",
         "output_id" => "output-001",
         "subscription_id" => "01993cfd-85d6-76cf-9922-d05238ecaa01",
@@ -3584,6 +3613,7 @@ fn mqtt_target_field(action: &str) -> &'static str {
         "media.operation.get" | "media.operation.continue" | "media.operation.cancel" => {
             "operation_id"
         }
+        "stream.publish.reserve" | "stream.publish.query" | "stream.publish.close" => "publish_id",
         "stream.output.close" => "output_id",
         "stream.renew" => "subscription_id",
         "stream.stop"
@@ -3899,7 +3929,7 @@ pub fn api_manifest_contract() -> base::serde_json::Value {
         "version": env!("CARGO_PKG_VERSION"),
         "http": {"base_path": "/openapi/v1", "methods": ["GET", "POST"], "auth": "GMV-HMAC-SHA256-V1", "request_id_header": REQUEST_ID_HEADER, "idempotency_window_ms": HTTP_IDEMPOTENCY_TTL_MS},
         "mqtt": {"protocol_versions": ["v3", "v5"], "default": "v3", "qos": 1, "command_actions": crate::integration::model::MQTT_COMMAND_ACTIONS},
-        "scopes": ["*", "devices:read", "devices:write", "devices:control", "images:read", "audio:control", "streams:read", "streams:write", "streams:preview", "streams:playback", "recordings:read", "recordings:write", "events:read", "ai:read", "ai:write", "nodes:read", "leases:read", "runtime:read"],
+        "scopes": ["*", "devices:read", "devices:write", "devices:control", "images:read", "audio:control", "streams:read", "streams:write", "streams:preview", "streams:publish", "streams:playback", "recordings:read", "recordings:write", "events:read", "ai:read", "ai:write", "nodes:read", "leases:read", "runtime:read"],
         "capabilities": integration_capabilities_contract()
     })
 }
@@ -4065,6 +4095,9 @@ fn open_business_router(state: HttpState) -> Router<HttpState> {
         .route("/ai/tasks/{task_id}", get(ai_task))
         .route("/ai/tasks/{task_id}/cancel", post(cancel_ai_task))
         .route("/runtime/status", get(runtime_status))
+        .route("/publications/reserve", post(rtc::publication::reserve))
+        .route("/publications/query", get(rtc::publication::query))
+        .route("/publications/close", post(rtc::publication::close))
         .merge(onvif::live_router())
         .layer(middleware::from_fn_with_state(
             auth_state,
@@ -4239,7 +4272,10 @@ async fn authenticate_open_business_request_inner(
         {
             HttpCommandClaim::Claimed { command_id, .. } => Some(command_id),
             HttpCommandClaim::Completed { .. } | HttpCommandClaim::Pending { .. }
-                if parts.uri.path() == "/rtc" =>
+                if matches!(
+                    parts.uri.path(),
+                    "/rtc" | "/publications/reserve" | "/publications/close"
+                ) =>
             {
                 None
             }
@@ -4323,6 +4359,15 @@ fn required_header(headers: &HeaderMap, name: &'static str) -> Result<String, Ht
 }
 
 fn open_business_scope(method: &Method, path: &str) -> Option<&'static str> {
+    if matches!(
+        (method, path),
+        (
+            &Method::POST,
+            "/publications/reserve" | "/publications/close"
+        ) | (&Method::GET, "/publications/query")
+    ) {
+        return Some("streams:publish");
+    }
     if (path == "/rtc" && *method == Method::POST)
         || (path == "/rtc/answer" && *method == Method::GET)
     {
@@ -11838,7 +11883,7 @@ mod tests {
 
     #[test]
     fn public_contract_has_explicit_success_and_nested_request_schemas() {
-        assert_eq!(OPEN_BUSINESS_OPERATIONS.len(), 61);
+        assert_eq!(OPEN_BUSINESS_OPERATIONS.len(), 64);
         for (path, methods) in OPEN_BUSINESS_OPERATIONS {
             for method in *methods {
                 let schema =
@@ -12108,7 +12153,7 @@ mod tests {
             }
         }
 
-        assert_eq!(operation_count, 68);
+        assert_eq!(operation_count, 71);
         assert!(action_usage.contains_key("gb.image.status"));
         assert!(action_usage.contains_key("ai.get"));
         assert_eq!(special_count, 2);

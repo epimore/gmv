@@ -7,6 +7,8 @@ mod video;
 
 #[path = "process_smoke/mqtt.rs"]
 mod mqtt;
+#[path = "process_smoke/publication.rs"]
+mod publication;
 #[path = "process_smoke/preview_driver.rs"]
 mod rtc;
 #[path = "process_smoke/rtsp.rs"]

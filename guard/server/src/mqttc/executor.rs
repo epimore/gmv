@@ -459,6 +459,15 @@ impl MqttCommandExecutor {
         command: &RoutedCommand,
     ) -> GuardResult<Value> {
         match action {
+            "stream.publish.reserve" | "stream.publish.query" | "stream.publish.close" => {
+                let (dispatch, repo) = self
+                    .rtc
+                    .as_ref()
+                    .ok_or_else(|| GuardError::InvalidConfig("publish control disabled".into()))?;
+                dispatch
+                    .publication_mqtt(&self.control, repo, command)
+                    .await
+            }
             "system.dashboard.get" => {
                 let events = self.api.poll_events(EventQuery::default())?;
                 Ok(base::serde_json::json!({

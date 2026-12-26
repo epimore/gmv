@@ -360,3 +360,40 @@ message RtcReply {
   // Last submitted audio timestamp source. This is not a playback sync measurement.
   string audio_clock = 11;
 }
+
+// Guard-only mTLS. An instance change invalidates the entire reservation.
+service PublishControl {
+  rpc ReservePublish(PublishBinding) returns (PublishSnapshot);
+  rpc QueryPublish(PublishKey) returns (PublishSnapshot);
+  rpc ClosePublish(PublishBinding) returns (PublishSnapshot);
+}
+
+message PublishKey {
+  string publish_id = 1;
+  string target_id = 2;
+  gmv.common.v1.NodeIdentity receiver = 3;
+  string owner_digest = 4;
+}
+
+// Close carries the same binding so a cancellation can precede Reserve.
+message PublishBinding {
+  PublishKey key = 1;
+  gmv.common.v1.NodeIdentity publisher = 2;
+  string source_id = 3;
+  string media_profile = 4;
+  uint64 source_generation = 5;
+  int64 expires_at_ms = 6;
+}
+
+enum PublishState {
+  PUBLISH_STATE_UNSPECIFIED = 0;
+  PUBLISH_STATE_RESERVED = 1;
+  PUBLISH_STATE_CLOSED = 2;
+  PUBLISH_STATE_EXPIRED = 3;
+}
+
+message PublishSnapshot {
+  PublishBinding binding = 1;
+  PublishState state = 2;
+  int64 observed_at_ms = 3;
+}

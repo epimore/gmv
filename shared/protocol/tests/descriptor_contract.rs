@@ -2622,3 +2622,71 @@ fn rtc_descriptions_stay_on_dedicated_exchange() {
             .all(|f| !matches!(f.name(), "offer" | "answer" | "candidate"))
     );
 }
+
+#[test]
+fn publish_control_is_separate_and_binds_only_logical_identities() {
+    let d = descriptor();
+    let file = d
+        .file
+        .iter()
+        .find(|f| f.name() == "stream/v1/control.proto")
+        .unwrap();
+    let service = file
+        .service
+        .iter()
+        .find(|s| s.name() == "PublishControl")
+        .unwrap();
+    for (name, request) in [
+        ("ReservePublish", "PublishBinding"),
+        ("QueryPublish", "PublishKey"),
+        ("ClosePublish", "PublishBinding"),
+    ] {
+        let m = service.method.iter().find(|m| m.name() == name).unwrap();
+        assert_eq!(m.input_type(), format!(".gmv.stream.v1.{request}"));
+        assert_eq!(m.output_type(), ".gmv.stream.v1.PublishSnapshot");
+        assert!(
+            !file
+                .service
+                .iter()
+                .filter(|s| s.name() == "StreamControl")
+                .flat_map(|s| &s.method)
+                .any(|m| m.name() == name)
+        );
+    }
+    for (name, fields) in [
+        (
+            "PublishKey",
+            &["publish_id", "target_id", "receiver", "owner_digest"][..],
+        ),
+        (
+            "PublishBinding",
+            &[
+                "key",
+                "publisher",
+                "source_id",
+                "media_profile",
+                "source_generation",
+                "expires_at_ms",
+            ][..],
+        ),
+        (
+            "PublishSnapshot",
+            &["binding", "state", "observed_at_ms"][..],
+        ),
+    ] {
+        let message = descriptor_message(file, name);
+        assert_eq!(message.field.len(), fields.len());
+        for (i, field) in fields.iter().enumerate() {
+            assert_eq!(descriptor_field_number(message, field), Some(i as i32 + 1));
+        }
+    }
+    for (i, state) in ["UNSPECIFIED", "RESERVED", "CLOSED", "EXPIRED"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(
+            descriptor_enum_value_number(file, "PublishState", &format!("PUBLISH_STATE_{state}")),
+            Some(i as i32)
+        );
+    }
+}

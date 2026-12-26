@@ -18,6 +18,7 @@ use gmv_protocol::{
     common::v1::{Endpoint, EndpointMode, NodeIdentity},
     stream::v1::{
         RtcAction, RtcOutputSnapshot, RtcReply, RtcRequest, RtcSnapshot, RtcSnapshotRequest,
+        publish_control_server::PublishControlServer,
         rtc_preview_server::{RtcPreview, RtcPreviewServer},
     },
 };
@@ -89,6 +90,10 @@ impl Config {
         let listener = TcpListener::bind(self.listen).map_err(|_| "cannot bind RTC service")?;
         let incoming =
             base_rpc::tcp_incoming_from_std(listener).map_err(|_| "cannot start RTC listener")?;
+        let publish = crate::guard_integration::publish::PublishRpc {
+            guard: self.guard_certificate_sha256.to_ascii_lowercase(),
+            control: control.clone(),
+        };
         let service = Service {
             instance: node.instance_id,
             guard: self.guard_certificate_sha256.to_ascii_lowercase(),
@@ -105,6 +110,7 @@ impl Config {
                     .add_service(
                         RtcPreviewServer::new(service).max_decoding_message_size(70 * 1024),
                     )
+                    .add_service(PublishControlServer::new(publish).max_decoding_message_size(4096))
                     .serve_with_incoming_shutdown(incoming, async move { cancel.cancelled().await })
                     .await
                     .is_err()
@@ -273,18 +279,16 @@ impl Service {
     }
 }
 
-impl Service {
-    fn authenticate<T>(&self, request: &Request<T>) -> Result<(), Status> {
-        let certs = request.peer_certs().ok_or_else(deny)?;
-        if format!(
-            "{:x}",
-            Sha256::digest(certs.first().ok_or_else(deny)?.as_ref())
-        ) != self.guard
-        {
-            return Err(deny());
-        }
-        Ok(())
+pub(crate) fn authenticate<T>(guard: &str, request: &Request<T>) -> Result<(), Status> {
+    let certs = request.peer_certs().ok_or_else(deny)?;
+    if format!(
+        "{:x}",
+        Sha256::digest(certs.first().ok_or_else(deny)?.as_ref())
+    ) != guard
+    {
+        return Err(deny());
     }
+    Ok(())
 }
 
 #[tonic::async_trait]
@@ -293,7 +297,7 @@ impl RtcPreview for Service {
         &self,
         request: Request<RtcSnapshotRequest>,
     ) -> Result<Response<RtcSnapshot>, Status> {
-        self.authenticate(&request)?;
+        authenticate(&self.guard, &request)?;
         let r = request.into_inner();
         if r.stream_instance_id != self.instance
             || r.stream_id.is_empty()
@@ -323,7 +327,7 @@ impl RtcPreview for Service {
         Ok(Response::new(RtcSnapshot { outputs }))
     }
     async fn exchange(&self, request: Request<RtcRequest>) -> Result<Response<RtcReply>, Status> {
-        self.authenticate(&request)?;
+        authenticate(&self.guard, &request)?;
         let r = request.into_inner();
         let action = RtcAction::try_from(r.action).map_err(|_| deny())?;
         if action == RtcAction::Unspecified

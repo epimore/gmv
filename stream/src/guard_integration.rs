@@ -54,6 +54,8 @@ use crate::state::register::{
     Register, StreamOnlineStatus, StreamRuntimeObservation,
 };
 
+pub(crate) mod publish;
+
 static GUARD_EVENT_SENDER: OnceLock<NodeEventSender> = OnceLock::new();
 static GUARD_CHANNEL: OnceLock<RpcChannelConfig> = OnceLock::new();
 static GUARD_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -531,8 +533,10 @@ impl ComponentDrainBehavior for StreamDrainBehavior {
 
     async fn is_drained(&self) -> bool {
         let control_empty = {
-            let control = self.control.inner.lock().await;
-            control.streams.is_empty() && control.outputs.is_empty()
+            let mut control = self.control.inner.lock().await;
+            control.streams.is_empty()
+                && control.outputs.is_empty()
+                && !control.publications.active(now_ms())
         };
         let stats = self.media_endpoints.stats_snapshot();
         control_empty
@@ -556,6 +560,7 @@ impl ComponentDrainBehavior for StreamDrainBehavior {
             let ids = control.streams.keys().cloned().collect::<Vec<_>>();
             control.streams.clear();
             control.outputs.clear();
+            control.publications.drain(now_ms());
             ids
         };
         for stream_id in stream_ids {
@@ -895,6 +900,7 @@ pub struct StreamControlAdapter {
     receive_endpoint: Endpoint,
     streams: HashMap<String, StreamRuntime>,
     outputs: HashMap<String, OutputRuntime>,
+    publications: publish::Reservations,
     terminal_subscriptions: HashMap<(String, String), i64>,
     rtc_subscriptions: HashMap<(String, String), base::tokio::sync::watch::Sender<bool>>,
     finalized_streams: HashMap<String, FinalizedStreamRuntime>,
@@ -1019,6 +1025,7 @@ impl StreamControlAdapter {
             receive_endpoint,
             streams: HashMap::new(),
             outputs: HashMap::new(),
+            publications: Default::default(),
             terminal_subscriptions: HashMap::new(),
             rtc_subscriptions: HashMap::new(),
             finalized_streams: HashMap::new(),
