@@ -97,6 +97,7 @@ pub async fn serve(
     event_forwarder: Option<EventForwarder>,
     node_control: NodeControlHub,
     mqtt_publisher: MqttPublisher,
+    drain: gmv_nodec::component_management::RequestDrain,
     cancel: CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     config.validate()?;
@@ -156,6 +157,7 @@ pub async fn serve(
     } else {
         app
     };
+    let app = app.layer(drain);
     listener.set_nonblocking(true)?;
     let handle = axum_server::Handle::new();
     let shutdown = handle.clone();

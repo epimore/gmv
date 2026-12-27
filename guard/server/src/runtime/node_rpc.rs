@@ -91,6 +91,9 @@ pub struct NodeControlHub {
 }
 
 impl NodeControlHub {
+    pub(crate) fn idle(&self) -> bool {
+        self.pending.lock().is_empty()
+    }
     pub async fn query_gmv_center_agent_status(
         &self,
         node_id: &str,
@@ -603,6 +606,7 @@ pub async fn serve(
     config: NodeRpcConfig,
     listener: StdTcpListener,
     state: NodeRpcState,
+    drain: gmv_nodec::component_management::RequestDrain,
     cancel: CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     base::log::debug!(
@@ -633,6 +637,7 @@ pub async fn serve(
     }
     let incoming = base_rpc::tcp_incoming_from_std(listener)?;
     base_rpc::build_server(&server_config)?
+        .layer(drain)
         .add_service(GuardNodeControlServer::new(node_service))
         .add_service(GuardControlServer::new(control_service))
         .serve_with_incoming_shutdown(incoming, async move { cancel.cancelled().await })

@@ -154,6 +154,13 @@ pub struct BroadcastCloseInfo {
 }
 
 impl Cache {
+    pub(crate) fn management_idle() -> bool {
+        let shared = &GENERAL_CACHE.shared;
+        shared.stream_input_waits.is_empty()
+            && shared.stream_map.is_empty()
+            && shared.broadcast_map.is_empty()
+            && crate::service::dialog_recovery::runtime_dialog_conflict_count() == 0
+    }
     pub fn stream_map_order_node() -> BTreeSet<(u16, String)> {
         let mut map = HashMap::<String, u16>::new();
         let mut dash_iter = GENERAL_CACHE.shared.stream_map.iter();

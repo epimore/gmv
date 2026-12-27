@@ -16,7 +16,7 @@ use crate::guard_integration::{
     init_guard_event_sender,
 };
 use crate::register::core::Register;
-use gmv_nodec::component_management::{UnsupportedDrainOwner, serve_local};
+use gmv_nodec::component_management::{ManagedDrainOwner, RequestDrain, serve_local};
 use gmv_nodec::{NodeReporter, NodeReporterConfig, generate_instance_id};
 use gmv_protocol::common::v1::{Endpoint, EndpointMode};
 use gmv_protocol::guard::v1::NodeResourceSnapshot;
@@ -130,8 +130,14 @@ impl
         let network_rt = GlobalRuntime::register_default(RuntimeType::CommonNetwork)?;
         let service_rt = network_rt.clone();
         network_rt.spawn("session-service", async move {
+            let drain = RequestDrain::new(|| {
+                std::future::ready(crate::state::session::Cache::management_idle())
+            });
             if let Some(socket) = management_socket {
-                let owner = Arc::new(UnsupportedDrainOwner::new(management_component_id));
+                let owner = Arc::new(ManagedDrainOwner::new(
+                    management_component_id,
+                    Arc::new(drain.clone()),
+                ));
                 let management_cancel = service_rt.cancel.clone();
                 if let Err(err) = service_rt.spawn("session-component-management", async move {
                     if let Err(error) = serve_local(&socket, owner, management_cancel).await {
@@ -175,7 +181,10 @@ impl
             let control_addr = grpc.listen_addr;
             let control_cancel = service_rt.cancel.clone();
             let control_shutdown = control_cancel.clone();
+            let rpc_drain = drain.clone();
+            let rpc_guard = drain.register_critical();
             if let Err(err) = service_rt.spawn("session-control-rpc", async move {
+                let _guard = rpc_guard;
                 base::log::debug!(
                     "session rpc service inbound: node_id={}, bind_addr={}, tls={}",
                     control_node_id,
@@ -208,7 +217,7 @@ impl
                         return;
                     }
                 };
-                let mut server = match base_rpc::build_server(&server_config) {
+                let server = match base_rpc::build_server(&server_config) {
                     Ok(server) => server,
                     Err(err) => {
                         error!("session control RPC server build failed: {err}");
@@ -217,6 +226,7 @@ impl
                     }
                 };
                 if let Err(err) = server
+                    .layer(rpc_drain)
                     .add_service(SessionControlServer::new(rpc))
                     .add_service(SessionHookServer::new(SessionHookRpc))
                     .serve_with_incoming_shutdown(incoming, async move {
@@ -278,7 +288,12 @@ impl
                 }
             };
             init_guard_event_sender(event_sender);
-            match http.run(http_listener, service_rt.cancel.clone()).await {
+            let _guard = drain.register_critical();
+            drain.mark_ready();
+            match http
+                .run(http_listener, drain, service_rt.cancel.clone())
+                .await
+            {
                 Ok(()) if service_rt.cancel.is_cancelled() => {
                     base::log::debug!("HTTP service returned after cancellation")
                 }

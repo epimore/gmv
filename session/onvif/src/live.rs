@@ -188,6 +188,14 @@ impl Live {
         Ok(live)
     }
 
+    pub(crate) async fn management_idle(&self) -> bool {
+        matches!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM onvif_input WHERE state IN (1,2,5)")
+                .fetch_one(self.pool())
+                .await,
+            Ok(0)
+        )
+    }
     fn pool(&self) -> &SqlitePool {
         self.0.catalog.catalog.pool()
     }

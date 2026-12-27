@@ -193,12 +193,13 @@ impl Http {
     pub async fn run(
         &self,
         listener: std::net::TcpListener,
+        drain: gmv_nodec::component_management::RequestDrain,
         cancel_token: CancellationToken,
     ) -> GlobalResult<()> {
         listener
             .set_nonblocking(true)
             .hand_log(|msg| error!("{msg}"))?;
-        let app = routes();
+        let app = routes().layer(drain);
         let service = app.into_make_service_with_connect_info::<SocketAddr>();
         let handle = axum_server::Handle::new();
         let shutdown = handle.clone();

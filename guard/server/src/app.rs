@@ -9,7 +9,7 @@ use base::log::{debug, error, info, warn};
 use base::logger;
 use base::logger::episode::{EpisodeDecision, FailureEpisode};
 use base::utils::rt::{GlobalRuntime, RuntimeType};
-use gmv_nodec::component_management::{UnsupportedDrainOwner, serve_local};
+use gmv_nodec::component_management::{ManagedDrainOwner, RequestDrain, serve_local};
 use sha2::{Digest, Sha256};
 
 use crate::api::v2::ApiV2;
@@ -100,9 +100,13 @@ pub async fn start_guard(
     listeners: GuardListeners,
     runtime: GlobalRuntime,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let node_control = node_rpc::NodeControlHub::default();
+    let hub = node_control.clone();
+    let drain = RequestDrain::new(move || std::future::ready(hub.idle()));
     if let Some(socket) = config.management_socket.clone() {
-        let owner = Arc::new(UnsupportedDrainOwner::new(
+        let owner = Arc::new(ManagedDrainOwner::new(
             config.management_component_id.clone(),
+            Arc::new(drain.clone()),
         ));
         let management_cancel = runtime.cancel.clone();
         runtime.spawn("guard-component-management", async move {
@@ -251,7 +255,7 @@ pub async fn start_guard(
         "outbox-worker",
         spawn_outbox_worker(&runtime, persistent.outbox_repository(), delivery)?,
     ));
-    let node_control = node_rpc::NodeControlHub::default();
+
     let rtc = web_config.rtc.clone();
     let web = web::serve(
         web_config,
@@ -266,6 +270,7 @@ pub async fn start_guard(
         event_forwarder.clone(),
         node_control.clone(),
         mqtt_publisher,
+        drain.clone(),
         runtime.cancel.clone(),
     );
     let rpc = node_rpc::serve(
@@ -279,10 +284,13 @@ pub async fn start_guard(
             forwarder: event_forwarder,
             control_hub: node_control,
         },
+        drain.clone(),
         runtime.cancel.clone(),
     );
     let web_cancel = runtime.cancel.clone();
-    let web = async {
+    let web_guard = drain.register_critical();
+    let web = async move {
+        let _guard = web_guard;
         let result = web.await;
         if result.is_err() {
             GlobalRuntime::request_shutdown_with_error();
@@ -293,7 +301,9 @@ pub async fn start_guard(
         result
     };
     let rpc_cancel = runtime.cancel.clone();
-    let rpc = async {
+    let rpc_guard = drain.register_critical();
+    let rpc = async move {
+        let _guard = rpc_guard;
         let result = rpc.await;
         if result.is_err() {
             GlobalRuntime::request_shutdown_with_error();
@@ -303,6 +313,7 @@ pub async fn start_guard(
         }
         result
     };
+    drain.mark_ready();
     let (web_result, rpc_result) = base::tokio::join!(web, rpc);
     for (name, task) in background_tasks {
         match task.await {

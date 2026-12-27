@@ -1,7 +1,9 @@
 #[cfg(unix)]
 use std::path::PathBuf;
 
+mod admission;
 pub mod local_transport;
+pub use admission::RequestDrain;
 
 use std::{
     path::Path,

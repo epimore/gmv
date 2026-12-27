@@ -1,3 +1,4 @@
+use gmv_nodec::component_management::{ManagedDrainOwner, RequestDrain, serve_local};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,6 +27,10 @@ use crate::rpc::CatalogRpc;
 #[serde(crate = "base::serde", deny_unknown_fields)]
 #[conf(prefix = "onvif")]
 struct Config {
+    #[serde(default)]
+    management_socket: Option<PathBuf>,
+    #[serde(default)]
+    management_component_id: Option<String>,
     node_id: String,
     zone: String,
     listen: SocketAddr,
@@ -174,7 +179,7 @@ impl Daemon<TcpListener> for App {
 
 impl App {
     async fn serve(self, listener: TcpListener, runtime: &GlobalRuntime) -> GlobalResult<()> {
-        let mut server = base_rpc::build_server(&self.server)
+        let server = base_rpc::build_server(&self.server)
             .map_err(|_| startup_error("cannot configure ONVIF catalog TLS server"))?;
         let incoming = base_rpc::tcp_incoming_from_std(listener)
             .map_err(|_| startup_error("cannot start ONVIF catalog listener"))?;
@@ -240,7 +245,16 @@ impl App {
             None => None,
         };
         NodeReporter::spawn_managed(runtime, reporter, cancel.clone())?;
+        let drain = management(
+            runtime,
+            live.clone(),
+            self.config.management_socket,
+            self.config.management_component_id,
+        )?;
+        let _guard = drain.register_critical();
+        drain.mark_ready();
         let result = server
+            .layer(drain)
             .add_service(OnvifCatalogServer::new(rpc))
             .add_optional_service(live.clone().map(OnvifLiveServer::new))
             .add_optional_service(live.map(PullAuthorityServer::new))
@@ -268,4 +282,39 @@ pub(crate) fn decode_fingerprint(value: &str) -> Option<[u8; 32]> {
 
 fn startup_error(message: &str) -> GlobalError {
     GlobalError::new_sys_error(message, |event| base::log::error!("{event}"))
+}
+
+fn management(
+    runtime: &GlobalRuntime,
+    active: Option<crate::live::Live>,
+    socket: Option<PathBuf>,
+    component_id: Option<String>,
+) -> GlobalResult<RequestDrain> {
+    let drain = RequestDrain::new(move || {
+        let live = active.clone();
+        async move {
+            match live {
+                Some(owner) => owner.management_idle().await,
+                None => true,
+            }
+        }
+    });
+    if let Some(socket) = socket {
+        let id = component_id.unwrap_or_else(|| "session-onvif".into());
+        if !socket.is_absolute() || id.trim().is_empty() {
+            return Err(startup_error("invalid ONVIF management endpoint"));
+        }
+        let owner = Arc::new(ManagedDrainOwner::new(id, Arc::new(drain.clone())));
+        let management_cancel = runtime.cancel.clone();
+        runtime.spawn("onvif-component-management", async move {
+            if serve_local(&socket, owner, management_cancel)
+                .await
+                .is_err()
+            {
+                GlobalRuntime::request_shutdown_with_error();
+            }
+        })?;
+    }
+
+    Ok(drain)
 }

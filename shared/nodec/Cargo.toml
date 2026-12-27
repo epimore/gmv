@@ -10,6 +10,7 @@ base_rpc.workspace = true
 gmv-protocol = { path = "../protocol" }
 sys_metrics.workspace = true
 tonic = "0.14"
+tower.workspace = true
 tokio-stream = "0.1"
 uuid = { version = "1.23", features = ["v7"] }
 
