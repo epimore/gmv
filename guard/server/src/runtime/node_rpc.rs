@@ -90,6 +90,17 @@ pub struct NodeControlHub {
     pending: Arc<Mutex<HashMap<String, PendingCommand>>>,
 }
 
+struct PendingRequest<'a> {
+    hub: &'a NodeControlHub,
+    id: &'a str,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.hub.pending.lock().remove(self.id);
+    }
+}
+
 impl NodeControlHub {
     pub(crate) fn idle(&self) -> bool {
         self.pending.lock().is_empty()
@@ -184,6 +195,10 @@ impl NodeControlHub {
                 sender,
             },
         );
+        let _pending = PendingRequest {
+            hub: self,
+            id: &command_id,
+        };
         let message = GuardToNodeMessage {
             message_id: command_id.clone(),
             sent_at_epoch_ms: now_ms(),
@@ -201,14 +216,12 @@ impl NodeControlHub {
             base::tokio::time::timeout(timeout, connection.sender.send(Ok(message))).await,
             Ok(Ok(()))
         ) {
-            self.pending.lock().remove(&command_id);
             return Err("gmv-center-agent control stream closed".to_string());
         }
         let result = match base::tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => return Err("gmv-center-agent control response was cancelled".to_string()),
             Err(_) => {
-                self.pending.lock().remove(&command_id);
                 return Err("gmv-center-agent control response timed out".to_string());
             }
         };
@@ -1157,6 +1170,30 @@ mod tests {
             CenterConnectionState::Connected as i32
         );
         assert!(hub.pending.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_agent_request_no_longer_blocks_drain() {
+        let hub = NodeControlHub::default();
+        let (sender, mut receiver) = mpsc::channel(1);
+        hub.attach(&owner(), sender);
+        let query_hub = hub.clone();
+        let query = base::tokio::spawn(async move {
+            query_hub
+                .query_gmv_center_agent_status(
+                    "gmv-center-agent-1",
+                    "instance-1",
+                    "installation-1",
+                    "host-1",
+                    Duration::from_secs(30),
+                )
+                .await
+        });
+        receiver.recv().await.unwrap().unwrap();
+        assert!(!hub.idle());
+        query.abort();
+        assert!(query.await.unwrap_err().is_cancelled());
+        assert!(hub.idle());
     }
 
     #[tokio::test]
